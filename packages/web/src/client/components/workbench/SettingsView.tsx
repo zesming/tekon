@@ -17,6 +17,7 @@ import {
   type HubProjectItem,
 } from './HubPanels.js';
 import { AnywhereSettingsPanel } from './AnywherePanels.js';
+import { WorkersSettingsPanel } from './WorkersPanel.js';
 
 type DiscoveredAgent = z.infer<typeof discoveredAgentSchema>;
 type AgentSnapshot = z.infer<typeof agentDiscoverySnapshotSchema>;
@@ -25,7 +26,7 @@ type WorkflowRecord = z.infer<typeof linearWorkflowRecordSchema>;
 type WorkflowNode = z.infer<typeof linearWorkflowNodeSchema>;
 type WorkbenchPrefs = z.infer<typeof workbenchPreferencesSchema>;
 
-export type SettingsTab = 'workflows' | 'roles' | 'agents' | 'tools' | 'tokens' | 'anywhere';
+export type SettingsTab = 'workflows' | 'roles' | 'agents' | 'tools' | 'tokens' | 'anywhere' | 'workers';
 
 function isExecutableAgent(agent: DiscoveredAgent | undefined): boolean {
   return Boolean(agent && agent.status === 'ready' && agent.executable !== false);
@@ -579,6 +580,15 @@ export function SettingsView({
           onClick={() => onTabChange('anywhere')}
         >
           设备与 IM
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'workers'}
+          className={`wb-s-tab ${tab === 'workers' ? 'active' : ''}`}
+          onClick={() => onTabChange('workers')}
+        >
+          执行节点
         </button>
       </div>
 
@@ -1337,6 +1347,11 @@ export function SettingsView({
           {/* ── Tab 6: Anywhere Control (Pairing, PWA Push, Feishu IM, Passkey) ── */}
           {tab === 'anywhere' ? (
             <AnywhereSettingsPanel projects={projects} onNotify={onNotify} />
+          ) : null}
+
+          {/* ── Tab 7: Cross-Device Execution Mesh (Workers & L2 Tool Sync) ── */}
+          {tab === 'workers' ? (
+            <WorkersSettingsPanel projects={projects} onNotify={onNotify} />
           ) : null}
         </div>
       </div>

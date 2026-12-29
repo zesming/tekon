@@ -273,6 +273,7 @@ export const externalTaskSchema = z.object({
 export const externalHandoffViewSchema = z.object({
   task: externalTaskSchema,
   copyablePrompt: z.string(),
+  executionPrompt: z.string().optional(),
   bundleDir: z.string(),
   handoffToken: z.string().optional(),
   evidenceItems: z.array(evidenceItemSchema),
@@ -363,6 +364,8 @@ export const taskNodeViewSchema = z.object({
   contextMode: z.enum(['auto', 'full', 'isolated', 'reuse']),
   executionTarget: nodeExecutionTargetSchema.default('local'),
   resolvedExecutionTarget: nodeExecutionTargetSchema.optional(),
+  workspace: z.enum(['worktree', 'none']).optional(),
+  requiresWrite: z.boolean().optional(),
   requiresCapabilities: z.array(z.string()).default([]),
   docKey: z.string().nullable(),
   expectedDoc: z.string().nullable(),
@@ -1388,5 +1391,142 @@ export const workbenchProcedureSpecs = {
       message: z.string().max(500).optional(),
     }),
     output: z.object({ messageId: z.string().optional(), sent: z.boolean() }),
+  },
+
+  // ── M2: Cross-Device Worker Mesh & L2 Tool Sync ──
+  'worker.list': {
+    auth: 'session' as const,
+    input: z.object({ includeRevoked: z.boolean().optional() }).optional(),
+    output: z.object({ workers: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'worker.createEnrollment': {
+    auth: 'session' as const,
+    input: z.object({
+      label: z.string().min(1).max(80),
+      projectIds: z.array(z.string().min(1)).min(1).optional(),
+      trustZone: z.string().min(1).max(64).optional(),
+      ttlMinutes: z.number().int().min(1).max(60).optional(),
+    }),
+    output: z.object({
+      enrollment: z.record(z.string(), z.unknown()),
+      enrollmentCode: z.string(),
+      enrollCommand: z.string(),
+    }),
+  },
+  'worker.drain': {
+    auth: 'session' as const,
+    input: z.object({ workerId: z.string().min(1) }),
+    output: z.object({ worker: z.record(z.string(), z.unknown()) }),
+  },
+  'worker.resume': {
+    auth: 'session' as const,
+    input: z.object({ workerId: z.string().min(1) }),
+    output: z.object({ worker: z.record(z.string(), z.unknown()) }),
+  },
+  'worker.revoke': {
+    auth: 'session' as const,
+    input: z.object({ workerId: z.string().min(1) }),
+    output: z.object({ workerId: z.string(), interruptedJobs: z.number() }),
+  },
+  'worker.listJobs': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        projectId: z.string().min(1).optional(),
+        runId: z.string().min(1).optional(),
+        status: z
+          .enum(['queued', 'leased', 'running', 'completed', 'failed', 'interrupted', 'cancelled'])
+          .optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      })
+      .optional(),
+    output: z.object({ jobs: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'worker.enqueueJob': {
+    auth: 'session' as const,
+    input: z.object({
+      projectId: z.string().min(1).optional(),
+      runId: z.string().min(1),
+      nodeId: z.string().min(1),
+      requestId: z.string().min(1).optional(),
+      jobKind: z.enum(['node_exec', 'handoff_claim']).default('node_exec'),
+      targetWorkerId: z.string().min(1).nullable().optional(),
+      requiresCapabilities: z.array(z.string().min(1)).optional(),
+      requiresWrite: z.boolean().optional(),
+      targetOs: z.string().min(1).nullable().optional(),
+      payload: z.record(z.string(), z.unknown()).default({}),
+    }),
+    output: z.object({
+      job: z.record(z.string(), z.unknown()),
+      routeDecision: z.record(z.string(), z.unknown()),
+    }),
+  },
+  'worker.approveCrossBoundary': {
+    auth: 'session' as const,
+    input: z.object({
+      jobId: z.string().min(1),
+      targetWorkerId: z.string().min(1).optional(),
+      trustZone: z.string().min(1).max(64).optional(),
+    }),
+    output: z.object({ job: z.record(z.string(), z.unknown()) }),
+  },
+  'worker.resumeJob': {
+    auth: 'session' as const,
+    input: z.object({
+      jobId: z.string().min(1),
+      targetWorkerId: z.string().min(1).nullable().optional(),
+    }),
+    output: z.object({
+      job: z.record(z.string(), z.unknown()),
+      reconciled: z.boolean().optional(),
+    }),
+  },
+  'worker.routePreview': {
+    auth: 'session' as const,
+    input: z.object({
+      projectId: z.string().min(1).optional(),
+      targetWorkerId: z.string().min(1).optional(),
+      requiresCapabilities: z.array(z.string().min(1)).optional(),
+      targetOs: z.string().min(1).optional(),
+      driver: z.string().min(1).optional(),
+      preferredLabels: z.array(z.string().min(1)).optional(),
+      requiresWrite: z.boolean().optional(),
+    }),
+    output: z.object({ decision: z.record(z.string(), z.unknown()) }),
+  },
+  'worker.sweepLeases': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({
+      offlineWorkers: z.array(z.string()),
+      interruptedJobIds: z.array(z.string()),
+    }),
+  },
+  'tool.listCli': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ tools: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'tool.addCli': {
+    auth: 'session' as const,
+    input: z.object({
+      id: z.string().min(1).max(64),
+      binary: z.string().min(1).max(64),
+      packageManager: z.enum(['brew', 'apt', 'winget', 'npm', 'cargo', 'manual']),
+      packageName: z.string().min(1).max(128),
+      versionConstraint: z.string().max(64).optional(),
+      description: z.string().max(240).optional(),
+    }),
+    output: z.object({ tool: z.record(z.string(), z.unknown()) }),
+  },
+  'tool.removeCli': {
+    auth: 'session' as const,
+    input: z.object({ id: z.string().min(1).max(64) }),
+    output: z.object({ removed: z.boolean() }),
+  },
+  'tool.syncPlan': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ plan: z.record(z.string(), z.unknown()) }),
   },
 } as const;

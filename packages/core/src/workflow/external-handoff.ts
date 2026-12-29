@@ -83,6 +83,8 @@ export interface ExternalTaskRecord {
 export interface ExternalHandoffView {
   task: ExternalTaskRecord;
   copyablePrompt: string;
+  /** P0-06: Sanitized execution prompt strictly WITHOUT `handoffToken` or CLI submission commands, safe to dispatch to remote Workers. */
+  executionPrompt?: string;
   bundleDir: string;
   /** Token is only shown from local bundle file (0o600) so authorized local user/CLI can copy it. */
   handoffToken?: string;
@@ -598,10 +600,12 @@ export function createExternalHandoffManager(options: {
 
   function readBundlePrompt(bundleDir: string): {
     copyablePrompt: string;
+    executionPrompt: string;
     requestJson: Record<string, unknown>;
     manifestJson: Record<string, unknown>;
   } {
     const taskMdAbs = resolveSafeTekonPath(repoPath, `${bundleDir}/task.md`);
+    const promptTxtAbs = resolveSafeTekonPath(repoPath, `${bundleDir}/prompt.txt`);
     const reqAbs = resolveSafeTekonPath(repoPath, `${bundleDir}/handoff-request.json`);
     const manAbs = resolveSafeTekonPath(repoPath, `${bundleDir}/context-manifest.json`);
     const copyablePrompt = existsSync(taskMdAbs) ? readFileSync(taskMdAbs, 'utf8') : '';
@@ -611,7 +615,16 @@ export function createExternalHandoffManager(options: {
     const manifestJson = existsSync(manAbs)
       ? (JSON.parse(readFileSync(manAbs, 'utf8')) as Record<string, unknown>)
       : {};
-    return { copyablePrompt, requestJson, manifestJson };
+    let executionPrompt = existsSync(promptTxtAbs) ? readFileSync(promptTxtAbs, 'utf8').trim() : '';
+    if (!executionPrompt && copyablePrompt) {
+      // Backwards-compatible fallback for older bundles: strip CLI submit block & any token!
+      const stripped = copyablePrompt.split(/\n## 完成后的回传方式/u)[0] ?? copyablePrompt;
+      const tokenStr = typeof requestJson.handoffToken === 'string' ? requestJson.handoffToken : '';
+      executionPrompt = redactSecrets(
+        tokenStr ? stripped.split(tokenStr).join('[REDACTED]') : stripped,
+      ).content.trim();
+    }
+    return { copyablePrompt, executionPrompt, requestJson, manifestJson };
   }
 
   return {
@@ -683,6 +696,7 @@ export function createExternalHandoffManager(options: {
       };
 
       const taskMdPath = resolveSafeTekonPath(repoPath, `${bundleDir}/task.md`);
+      const promptTxtPath = resolveSafeTekonPath(repoPath, `${bundleDir}/prompt.txt`);
       const reqJsonPath = resolveSafeTekonPath(
         repoPath,
         `${bundleDir}/handoff-request.json`,
@@ -693,11 +707,14 @@ export function createExternalHandoffManager(options: {
       );
 
       writeFileAtomically(taskMdPath, copyablePrompt);
+      // P0-06: Store standalone sanitized, token-free execution prompt for cross-device Workers
+      writeFileAtomically(promptTxtPath, redactedPrompt);
       writeFileAtomically(reqJsonPath, JSON.stringify(requestPayload, null, 2));
       writeFileAtomically(manJsonPath, manifestStr);
       try {
         chmodSync(reqJsonPath, 0o600);
         chmodSync(taskMdPath, 0o600);
+        chmodSync(promptTxtPath, 0o600);
       } catch {
         // ignore chmod failures on non-POSIX filesystems
       }
@@ -759,6 +776,7 @@ export function createExternalHandoffManager(options: {
       return {
         task,
         copyablePrompt: bundle.copyablePrompt,
+        executionPrompt: bundle.executionPrompt,
         bundleDir: task.bundleDir,
         ...(handoffToken ? { handoffToken } : {}),
         evidenceItems: evidenceStore.listEvidence(runId, task.id),

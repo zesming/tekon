@@ -1339,3 +1339,39 @@ WantedBy=default.target
      tekon im send-test --chat-id oc_xxx
      ```
    - 支持指令 `/list`、`/status [runId]`、`/run <模板> <需求>`、`/pause <runId>`、`/resume <runId>`、`/approve <runId> v<N>`、`/approve-plan <runId> v<N>`、`/steer <runId> <约束>` 及飞书 Card 2.0 按钮回调；**高危动作（创建 PR / push / merge / 逃生舱）在 IM 端硬拒绝**，卡片仅提供跳转强认证 Web/PWA 的安全深链。
+
+### 13.10 M2 跨设备执行节点（`tekon worker`）与 L2 工具同步（v0.46.0）
+
+1. **纯出站跨 OS 执行节点注册与启动（macOS / Linux / Windows，零入站端口）**：
+   - 在 Hub 本机或 Web「设置 → 执行节点」生成一次性注册码（`wrk_...`，单次 CAS 消费、默认 `remote-worker` 信任域）：
+     ```bash
+     # 在 Hub 上生成注册码
+     tekon worker token-create --label "Mac mini iOS" --projects "*" --ttl-minutes 10
+     # 在目标执行机（macOS / Linux / Windows）执行纯出站注册与启动（非回环 Hub 强制 https://）
+     tekon worker enroll --hub https://tekon.tailnet.ts.net --code <wrk_...> [--read-only] [--max-concurrency 2]
+     tekon worker start
+     ```
+   - Worker 使用专用 `kind: 'worker'` 凭据（严格拒绝访问控制面 `/api/rpc` 与 SSE，仅限 `/api/worker/*`），凭据文件采用 `0o600` 原子替换且拒绝符号链接；注册时指定的 `--read-only` / `--max-concurrency` 约束持久生效，重启无法弱化。
+   - Worker 本机硬策略文件 `~/.tekon/worker.yaml` 可声明 `allowedProjectIds`、`allowedExecutors`（空数组拒绝一切执行）、`allowedTools`、`allowedInstallSpecs`（4 元组 `<id>:<binary>:<pm>:<pkg>` 安装白名单，默认空）、`readOnly`、`maxConcurrency` 与 `labels`，Hub 无法越权突破。
+2. **4 级能力路由、Ed25519 签名信封与跨信任域审批**：
+   - 当节点声明 `executionTarget: external` 或 `requiresCapabilities` 时，Hub 按 **显式绑定 (`targetWorkerId`) → 动态能力/OS/标签/负载匹配 → 跨信任域显式审批 → 自动回退 P1-A 外部交接** 路由；`human` 节点绝不自动派发给 Worker。
+   - 跨信任域审批严格区分 **Worker 级** 与 **信任域级**（二者互斥），且绑定具体 `attempt`；任务信封全部权限与路由字段均经 Hub Ed25519 签名，Worker 仅消费验签后的对象；需要仓库代码上下文时，Hub 经鉴权端点 `POST /api/worker/job/bundle` 按受控临时具名引用打包目标提交（含历史 `sourceCommit`、流式 20 MiB 限流、SHA-256 与提交双校验，缺失或失败按 fail-closed 拒跑）。
+3. **节点生命周期管理与故障安全收敛**：
+   - 在 Web「设置 → 执行节点」或 CLI 执行节点运维与断点恢复：
+     ```bash
+     tekon worker list
+     tekon worker drain <workerId>     # 排空，不再接新单
+     tekon worker resume <workerId>    # 恢复接单
+     tekon worker revoke <workerId>    # 立即吊销并中断在途任务
+     tekon worker jobs [--status interrupted]
+     tekon worker resume-job <jobId> [--worker <workerId>]
+     ```
+   - 租约过期或 Worker 失联时本地截止计时器确定性中止执行，Hub 将任务转入 `interrupted` 永不静默重跑；对 `handoff_claim` 任务恢复时，CLI 与 Web 共用跨库三态对账（`committed` / `not_committed` / `unknown`），仅对确认终态且幂等键匹配者收敛，对 `submitted`/`verified`/不可达态一律拒绝重跑。
+4. **L2 系统 CLI 工具跨设备对齐（`tools.lock.json` + `tekon tool`）**：
+   - 在 Hub Web「设置 → 执行节点」或 CLI 登记团队必需的 CLI 工具与官方 SemVer 范围约束，在各 Worker 执行 `tekon tool sync` 自动拉取脱敏清单并比对版本漂移：
+     ```bash
+     tekon tool add ripgrep --bin rg --pm brew --pkg ripgrep --version ">=13.0.0"
+     tekon tool list
+     tekon tool sync                  # 默认仅预览；需本机 allowedInstallSpecs 或本地锁匹配 4 元组后加 --apply 安装
+     tekon tool remove ripgrep
+     ```
