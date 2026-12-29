@@ -1,0 +1,45 @@
+id: devflow
+name: DevFlow 全流程研发
+description: 产品方案 → 技术实现方案 → 方案对抗审阅（确认点）→ 代码实现与自测 → 独立代码评审与验收
+version: 2
+nodes:
+  - id: n1
+    name: 产品方案与验收标准
+    role: designer
+    workspace: none
+    contextMode: auto
+    docKey: product-spec
+    expectedDoc: 产品方案与验收标准
+    confirmAfter: false
+  - id: n2
+    name: 技术与交互实现方案
+    role: architect
+    workspace: none
+    contextMode: full
+    docKey: tech-design
+    expectedDoc: 技术与交互实现方案
+    confirmAfter: false
+  - id: n3
+    name: 方案对抗审查
+    role: reviewer
+    workspace: none
+    contextMode: isolated
+    docKey: design-review
+    expectedDoc: 方案对抗审查意见
+    confirmAfter: true
+  - id: n4
+    name: 代码实现与自测
+    role: coder
+    workspace: worktree
+    contextMode: full
+    docKey: impl-summary
+    expectedDoc: 代码实现与自测说明
+    confirmAfter: false
+  - id: n5
+    name: 独立代码评审与验收
+    role: reviewer
+    workspace: none
+    contextMode: isolated
+    docKey: code-review
+    expectedDoc: 独立评审与验收报告
+    confirmAfter: true

@@ -46,12 +46,31 @@ export const prefsGetOutputSchema = z.object({
 
 export const prefsUpdateInputSchema = workbenchPreferencesSchema.partial();
 
+export const roleMcpRefSchema = z.object({
+  id: z.string().min(1),
+  required: z.boolean().default(false),
+});
+
+export const roleFallbackCandidateSchema = z.object({
+  driver: z.string().min(1),
+  model: z.string().min(1),
+  effort: z.string().optional(),
+});
+
+export const fallbackPolicySchema = z.enum([
+  'cross_provider',
+  'same_provider',
+  'pin',
+  'ask',
+]);
+
 export const roleRecordSchema = z.object({
   id: z.string(),
   name: z.string(),
   description: z.string(),
   builtIn: z.boolean(),
   overridden: z.boolean(),
+  source: z.enum(['built-in', 'user', 'project']).optional(),
   category: z.enum(['general', 'delivery']),
   driver: z.string(),
   model: z.string(),
@@ -59,6 +78,12 @@ export const roleRecordSchema = z.object({
   isolated: z.boolean(),
   executionTarget: z.enum(['local', 'external', 'human']).optional(),
   capabilities: z.array(z.string()).optional(),
+  skills: z.array(z.string()).optional(),
+  mcps: z.array(roleMcpRefSchema).optional(),
+  fallbacks: z.array(roleFallbackCandidateSchema).optional(),
+  fallbackPolicy: fallbackPolicySchema.optional(),
+  fallbackOnAuthError: z.boolean().optional(),
+  maxCostMultiplier: z.number().optional(),
   systemPrompt: z.string(),
 });
 
@@ -69,6 +94,7 @@ export const linearWorkflowNodeSchema = z.object({
   workspace: z.enum(['worktree', 'in-place', 'none']).optional(),
   docKey: z.string().optional(),
   expectedDoc: z.string().optional(),
+  overrideDriver: z.string().optional(),
   overrideModel: z.string().optional(),
   overrideEffort: z.string().optional(),
   overridePrompt: z.string().optional(),
@@ -76,6 +102,10 @@ export const linearWorkflowNodeSchema = z.object({
   confirmAfter: z.boolean().optional(),
   executionTarget: z.enum(['local', 'external', 'human']).optional(),
   requires: z.array(z.string()).optional(),
+  dependsOn: z.array(z.string()).optional(),
+  writeScope: z.array(z.string()).optional(),
+  merge: z.boolean().optional(),
+  fallbackPolicy: fallbackPolicySchema.optional(),
 });
 
 export const linearWorkflowRecordSchema = z.object({
@@ -172,11 +202,24 @@ export const dynamicBlueprintNodeRpcSchema = z.object({
   expectedDoc: z.string().optional(),
   reason: z.string().optional(),
   confirmAfter: z.boolean().optional(),
+  overrideDriver: z.string().optional(),
   overrideModel: z.string().optional(),
   overrideEffort: z.string().optional(),
   contextMode: z.enum(['auto', 'full', 'isolated', 'reuse']).optional(),
   executionTarget: z.enum(['local', 'external', 'human']).optional(),
   requires: z.array(z.string()).optional(),
+  dependsOn: z.array(z.string()).optional(),
+  writeScope: z.array(z.string()).optional(),
+  merge: z.boolean().optional(),
+  fallbackPolicy: fallbackPolicySchema.optional(),
+  recommendation: z
+    .object({
+      driver: z.string().optional(),
+      model: z.string().optional(),
+      effort: z.string().optional(),
+      reason: z.string().optional(),
+    })
+    .optional(),
 });
 
 export const evidenceItemSchema = z.object({
@@ -339,6 +382,43 @@ export const taskNodeViewSchema = z.object({
   errorMessage: z.string().nullable(),
   reuseAnchorOrder: z.number().nullable(),
   reuseMode: z.enum(['new', 'isolated', 'reuse', 'reset']),
+  dependencies: z.array(z.string()).optional(),
+  writeScope: z.array(z.string()).optional(),
+  isMergeNode: z.boolean().optional(),
+  branchName: z.string().nullable().optional(),
+  commitSha: z.string().nullable().optional(),
+  fallbackState: z.record(z.string(), z.unknown()).nullable().optional(),
+});
+
+export const persistedMergeStateSchema = z.object({
+  mergeNodeId: z.string(),
+  deliveryRef: z.string(),
+  baseSha: z.string(),
+  tempHeadSha: z.string(),
+  worktreePath: z.string(),
+  completedBranches: z.array(
+    z.object({
+      nodeId: z.string(),
+      branchName: z.string(),
+      commitSha: z.string(),
+    }),
+  ),
+  conflictingBranch: z
+    .object({
+      nodeId: z.string(),
+      branchName: z.string(),
+      commitSha: z.string(),
+    })
+    .nullable(),
+  remainingBranches: z.array(
+    z.object({
+      nodeId: z.string(),
+      branchName: z.string(),
+      commitSha: z.string(),
+    }),
+  ),
+  conflictFiles: z.array(z.string()),
+  decisionVersion: z.number(),
 });
 
 export const taskDetailViewSchema = z.object({
@@ -355,6 +435,8 @@ export const taskDetailViewSchema = z.object({
   pauseReason: z.string().nullable(),
   decisionVersion: z.number().default(0),
   sourceCommit: z.string().nullable().optional(),
+  mergeConflict: persistedMergeStateSchema.nullable().optional(),
+  activeWorktreePath: z.string().nullable().optional(),
   blueprintStatus: z.string().nullable(),
   blueprint: z
     .object({
@@ -461,6 +543,13 @@ export const workbenchProcedureSpecs = {
       isolated: z.boolean().optional(),
       executionTarget: z.enum(['local', 'external', 'human']).optional(),
       capabilities: z.array(z.string()).optional(),
+      scope: z.enum(['global', 'project']).optional(),
+      skills: z.array(z.string()).optional(),
+      mcps: z.array(roleMcpRefSchema).optional(),
+      fallbacks: z.array(roleFallbackCandidateSchema).optional(),
+      fallbackPolicy: fallbackPolicySchema.optional(),
+      fallbackOnAuthError: z.boolean().optional(),
+      maxCostMultiplier: z.number().positive().optional(),
       systemPrompt: z.string().min(1),
     }),
     output: z.object({
@@ -838,6 +927,287 @@ export const workbenchProcedureSpecs = {
       runId: z.string().min(1),
       requestId: z.string().optional(),
       reason: z.string().min(1),
+    }),
+    output: z.object({ task: taskDetailViewSchema }),
+  },
+
+  // ── M1a D1: Hub & Multi-Project & Scoped Tokens ──
+  'hub.listProjects': {
+    auth: 'session' as const,
+    input: z.object({ refresh: z.boolean().optional() }).optional(),
+    output: z.object({
+      defaultProjectId: z.string(),
+      projects: z.array(
+        z.object({
+          id: z.string(),
+          name: z.string(),
+          repoPath: z.string(),
+          gitFingerprint: z.string().nullable(),
+          status: z.enum(['available', 'unavailable', 'uninitialized', 'repo_mismatch']),
+          lastCheckedAt: z.string(),
+          createdAt: z.string(),
+          updatedAt: z.string(),
+        }),
+      ),
+    }),
+  },
+  'hub.addProject': {
+    auth: 'session' as const,
+    input: z.object({ repoPath: z.string().min(1), name: z.string().optional() }),
+    output: z.object({ project: z.record(z.string(), z.unknown()) }),
+  },
+  'hub.renameProject': {
+    auth: 'session' as const,
+    input: z.object({ projectId: z.string().min(1), name: z.string().min(1) }),
+    output: z.object({ project: z.record(z.string(), z.unknown()) }),
+  },
+  'hub.rebindProject': {
+    auth: 'session' as const,
+    input: z.object({ projectId: z.string().min(1), repoPath: z.string().min(1) }),
+    output: z.object({ project: z.record(z.string(), z.unknown()) }),
+  },
+  'hub.removeProject': {
+    auth: 'session' as const,
+    input: z.object({ projectId: z.string().min(1) }),
+    output: z.object({ removed: z.boolean() }),
+  },
+  'hub.getSettings': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ settings: z.record(z.string(), z.unknown()) }),
+  },
+  'hub.updateSettings': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        idePreset: z.enum(['vscode', 'cursor', 'zed', 'antigravity', 'custom']).optional(),
+        terminalPreset: z.enum(['terminal', 'iterm', 'warp', 'custom']).optional(),
+        customIdeCommand: z.string().max(256).optional(),
+        customIdeArgs: z.array(z.string().max(256)).max(16).optional(),
+        customTerminalCommand: z.string().max(256).optional(),
+        customTerminalArgs: z.array(z.string().max(256)).max(16).optional(),
+        sshHostAlias: z.string().max(128).regex(/^[A-Za-z0-9._@-]*$/u, 'INVALID_SSH_ALIAS').optional(),
+        maxHubConcurrency: z.number().int().min(1).max(16).optional(),
+        maxDriverConcurrency: z.number().int().min(1).max(8).optional(),
+      })
+      .strict(),
+    output: z.object({ settings: z.record(z.string(), z.unknown()) }),
+  },
+  'token.list': {
+    auth: 'session' as const,
+    input: z.object({ includeRevoked: z.boolean().optional() }).optional(),
+    output: z.object({ principals: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'token.create': {
+    auth: 'session' as const,
+    input: z.object({
+      label: z.string().min(1),
+      scopes: z.array(z.enum(['read', 'operate', 'approve', 'admin'])).min(1),
+      projectIds: z.array(z.string().min(1)).min(1),
+      ttlDays: z.number().int().positive().max(90).optional(),
+    }),
+    output: z.object({
+      principal: z.record(z.string(), z.unknown()),
+      plaintextToken: z.string(),
+    }),
+  },
+  'token.revoke': {
+    auth: 'session' as const,
+    input: z.object({ principalId: z.string().min(1) }),
+    output: z.object({ revoked: z.boolean() }),
+  },
+
+  // ── M1a D2: L1 Global Skills & Trusted MCP Registry ──
+  'tool.listSkills': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ skills: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'tool.addSkill': {
+    auth: 'session' as const,
+    input: z.object({ sourceDir: z.string().min(1), id: z.string().optional() }),
+    output: z.object({ skill: z.record(z.string(), z.unknown()) }),
+  },
+  'tool.removeSkill': {
+    auth: 'session' as const,
+    input: z.object({ id: z.string().min(1) }),
+    output: z.object({ removed: z.boolean() }),
+  },
+  'tool.listMcps': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ servers: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'tool.addMcp': {
+    auth: 'session' as const,
+    input: z.object({
+      id: z.string().min(1),
+      name: z.string().optional(),
+      command: z.string().min(1),
+      args: z.array(z.string()).optional(),
+      envNames: z.array(z.string()).optional(),
+      readOnlySafe: z.boolean().optional(),
+    }),
+    output: z.object({ server: z.record(z.string(), z.unknown()) }),
+  },
+  'tool.removeMcp': {
+    auth: 'session' as const,
+    input: z.object({ id: z.string().min(1) }),
+    output: z.object({ removed: z.boolean() }),
+  },
+  'tool.doctorMcps': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ checks: z.array(z.record(z.string(), z.unknown())) }),
+  },
+
+  // ── M1a D3: Failover Circuit Breaker Inspection & Manual Reset ──
+  'failover.listCircuitBreakers': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ entries: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'failover.resetCircuitBreaker': {
+    auth: 'session' as const,
+    input: z.object({
+      driver: z.string().optional(),
+      model: z.string().optional(),
+      all: z.boolean().optional(),
+    }),
+    output: z.object({ resetCount: z.number() }),
+  },
+
+  // ── M1a D4: Code Diff, Line-Level Review & Escape Hatch ──
+  'diff.summary': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      scopeKind: z.enum(['run', 'node', 'live']).optional(),
+      nodeId: z.string().optional(),
+      ignoreWhitespace: z.boolean().optional(),
+    }),
+    output: z.record(z.string(), z.unknown()),
+  },
+  'diff.file': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      filePath: z.string().min(1),
+      scopeKind: z.enum(['run', 'node', 'live']).optional(),
+      nodeId: z.string().optional(),
+      contextLines: z.number().int().min(0).max(20).optional(),
+      ignoreWhitespace: z.boolean().optional(),
+      maxLines: z.number().int().positive().max(20000).optional(),
+    }),
+    output: z.record(z.string(), z.unknown()),
+  },
+  'diff.listComments': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      filePath: z.string().optional(),
+      status: z.enum(['draft', 'open', 'resolved', 'migrated', 'outdated']).optional(),
+      principalId: z.string().optional(),
+    }),
+    output: z.object({ comments: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'diff.createComment': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      scopeKind: z.enum(['run', 'node', 'live']),
+      nodeId: z.string().nullable().optional(),
+      baseSha: z.string().min(1),
+      headSha: z.string().min(1),
+      liveDigest: z.string().nullable().optional(),
+      filePath: z.string().min(1),
+      side: z.enum(['old', 'new']),
+      startLine: z.number().int().positive(),
+      endLine: z.number().int().positive(),
+      snippet: z.string(),
+      body: z.string().min(1),
+      principalId: z.string().optional(),
+    }),
+    output: z.object({ comment: z.record(z.string(), z.unknown()) }),
+  },
+  'diff.updateComment': {
+    auth: 'session' as const,
+    input: z.object({
+      commentId: z.string().min(1),
+      body: z.string().min(1),
+      principalId: z.string().optional(),
+    }),
+    output: z.object({ comment: z.record(z.string(), z.unknown()) }),
+  },
+  'diff.deleteComment': {
+    auth: 'session' as const,
+    input: z.object({
+      commentId: z.string().min(1),
+      principalId: z.string().optional(),
+    }),
+    output: z.object({ deleted: z.boolean() }),
+  },
+  'diff.resolveComment': {
+    auth: 'session' as const,
+    input: z.object({
+      commentId: z.string().min(1),
+      principalId: z.string().optional(),
+    }),
+    output: z.object({ comment: z.record(z.string(), z.unknown()) }),
+  },
+  'diff.listBatches': {
+    auth: 'session' as const,
+    input: z.object({ runId: z.string().min(1) }),
+    output: z.object({ batches: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'diff.submitReview': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      targetNodeId: z.string().min(1),
+      scopeKind: z.enum(['run', 'node', 'live']),
+      baseSha: z.string().min(1),
+      headSha: z.string().min(1),
+      liveDigest: z.string().nullable().optional(),
+      action: z.enum(['rework', 'record']),
+      summaryNote: z.string().optional(),
+      idempotencyKey: z.string().optional(),
+      expectedDecisionVersion: z.number().int().nonnegative().optional(),
+      commentIds: z.array(z.string()).optional(),
+      principalId: z.string().optional(),
+    }),
+    output: z.object({
+      batch: z.record(z.string(), z.unknown()),
+      comments: z.array(z.record(z.string(), z.unknown())),
+      replayed: z.boolean(),
+      task: taskDetailViewSchema,
+    }),
+  },
+  'escape.links': {
+    auth: 'session' as const,
+    input: z.object({ runId: z.string().min(1), nodeId: z.string().optional() }),
+    output: z.record(z.string(), z.unknown()),
+  },
+  'escape.open': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      nodeId: z.string().optional(),
+      target: z.enum(['ide', 'terminal']),
+    }),
+    output: z.object({
+      command: z.string(),
+      args: z.array(z.string()),
+      worktreePath: z.string(),
+    }),
+  },
+
+  // ── M1a D5: Fan-In Merge Conflict Resolution (MF-17: decisionVersion required for CAS) ──
+  'task.resolveMergeConflict': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      expectedDecisionVersion: z.number().int().nonnegative(),
     }),
     output: z.object({ task: taskDetailViewSchema }),
   },

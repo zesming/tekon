@@ -26,7 +26,7 @@ describe('web read API', () => {
       audit: 3,
       pendingApprovals: 1,
       // 内置角色（含通用角色 explorer/designer/coder/orchestrator）与项目 rd 去重后的并集口径。
-      roles: 10,
+      roles: 11,
     });
     expect(overview.counts.workflows).toBeGreaterThanOrEqual(2);
     await expect(
@@ -176,8 +176,8 @@ describe('web read API', () => {
 
     const result = await api.role.list();
 
-    // 并集 10 个角色（内置 10 含通用角色 + 项目 rd 覆盖去重）。
-    expect(result.roles).toHaveLength(10);
+    // 并集 11 个角色（内置 11 含 architect 等通用角色 + 项目 rd 覆盖去重）。
+    expect(result.roles).toHaveLength(11);
     const rd = result.roles.find((role) => role.id === 'rd');
     expect(rd).toMatchObject({ id: 'rd', name: 'RD', source: 'project' });
 

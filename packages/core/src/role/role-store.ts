@@ -24,7 +24,10 @@ import {
   cleanupWorkflowOverridesForRole,
   findWorkflowsReferencingRole,
 } from '../workflow/template-store.js';
-import { listRoleIds, loadRole, type LoadedRole } from './loader.js';
+import { listRoleIds, loadRole, type LoadedRole, type RoleSource } from './loader.js';
+import type { FallbackPolicy, FallbackCandidate } from '../workflow/failover-executor.js';
+import type { RoleMcpRef } from '../tools/mcp-registry.js';
+import { ensurePrivateDir, resolveTekonHome } from '../hub/hub-db.js';
 import {
   assertValidRolePrompt,
   materializeProjectRole,
@@ -36,6 +39,8 @@ export interface RoleRecord {
   description: string;
   builtIn: boolean;
   overridden: boolean;
+  source: RoleSource;
+  overriddenSources: RoleSource[];
   category: 'general' | 'delivery';
   driver: string;
   model: string;
@@ -43,6 +48,12 @@ export interface RoleRecord {
   isolated: boolean;
   executionTarget?: NodeExecutionTarget;
   capabilities?: string[];
+  skills?: string[];
+  mcps?: RoleMcpRef[];
+  fallbacks?: FallbackCandidate[];
+  fallbackPolicy?: FallbackPolicy;
+  fallbackOnAuthError?: boolean;
+  maxCostMultiplier?: number;
   systemPrompt: string;
 }
 
@@ -55,6 +66,7 @@ export interface RoleStoreContext {
 
 export interface SaveRoleInput {
   id: Role;
+  scope?: 'project' | 'global';
   name?: string;
   description?: string;
   driver?: string;
@@ -63,6 +75,12 @@ export interface SaveRoleInput {
   isolated?: boolean;
   executionTarget?: NodeExecutionTarget;
   capabilities?: string[];
+  skills?: string[];
+  mcps?: RoleMcpRef[];
+  fallbacks?: FallbackCandidate[];
+  fallbackPolicy?: FallbackPolicy;
+  fallbackOnAuthError?: boolean;
+  maxCostMultiplier?: number;
   systemPrompt: string;
 }
 
@@ -83,6 +101,8 @@ function toRoleRecord(
     description: loaded.agent.description ?? '',
     builtIn: meta.builtIn,
     overridden: meta.overridden,
+    source: loaded.source,
+    overriddenSources: loaded.overriddenSources,
     category,
     driver: loaded.agent.driver ?? '',
     model: loaded.agent.model ?? '',
@@ -94,6 +114,24 @@ function toRoleRecord(
     ...(loaded.agent.capabilities?.length
       ? { capabilities: [...loaded.agent.capabilities] }
       : {}),
+    ...(loaded.agent.skills?.length
+      ? { skills: [...loaded.agent.skills] }
+      : {}),
+    ...(loaded.agent.mcps?.length
+      ? { mcps: loaded.agent.mcps.map((m) => ({ ...m })) }
+      : {}),
+    ...(loaded.agent.fallbacks?.length
+      ? { fallbacks: loaded.agent.fallbacks.map((f) => ({ ...f })) }
+      : {}),
+    ...(loaded.agent.fallbackPolicy
+      ? { fallbackPolicy: loaded.agent.fallbackPolicy }
+      : {}),
+    ...(loaded.agent.fallbackOnAuthError !== undefined
+      ? { fallbackOnAuthError: loaded.agent.fallbackOnAuthError }
+      : {}),
+    ...(loaded.agent.maxCostMultiplier !== undefined
+      ? { maxCostMultiplier: loaded.agent.maxCostMultiplier }
+      : {}),
     systemPrompt: loaded.systemPrompt,
   };
 }
@@ -103,13 +141,19 @@ export function listRolesDetailed(
   options: { includeDelivery?: boolean } = {},
 ): RoleRecord[] {
   const builtInIds = new Set(listRoleIds(ctx.builtInRolesDir));
+  const userRolesDir = join(resolveTekonHome(ctx.userHome), 'roles');
+  const userIds = new Set(
+    listRoleIds(userRolesDir).filter((id) =>
+      existsSync(join(userRolesDir, id, 'agent.yaml')),
+    ),
+  );
   const projectRolesDir = join(ctx.repoPath, '.tekon', 'roles');
   const projectIds = new Set(
     listRoleIds(projectRolesDir).filter((id) =>
       existsSync(join(projectRolesDir, id, 'agent.yaml')),
     ),
   );
-  const allIds = new Set([...builtInIds, ...projectIds]);
+  const allIds = new Set([...builtInIds, ...userIds, ...projectIds]);
 
   const records: RoleRecord[] = [];
   for (const id of allIds) {
@@ -122,7 +166,9 @@ export function listRolesDetailed(
       });
       const rec = toRoleRecord(loaded, {
         builtIn: builtInIds.has(id),
-        overridden: builtInIds.has(id) && projectIds.has(id),
+        overridden:
+          (builtInIds.has(id) && (projectIds.has(id) || userIds.has(id))) ||
+          (userIds.has(id) && projectIds.has(id)),
       });
       if (!options.includeDelivery && rec.category === 'delivery') {
         continue;
@@ -133,7 +179,7 @@ export function listRolesDetailed(
     }
   }
 
-  const order = ['explorer', 'designer', 'reviewer', 'coder', 'orchestrator'];
+  const order: readonly string[] = GENERAL_ROLE_IDS;
   return records.sort((a, b) => {
     const ai = order.indexOf(a.id);
     const bi = order.indexOf(b.id);
@@ -151,67 +197,110 @@ export function saveRoleConfig(
 ): { role: RoleRecord; cleanedWorkflows: string[] } {
   const roleId = roleSchema.parse(input.id);
   assertValidRolePrompt(input.systemPrompt);
+  const targetScope = input.scope ?? 'project';
 
-  // Ensure project override directory exists safely (copies built-in or scaffolds)
-  materializeProjectRole({
-    role: roleId,
-    repoPath: ctx.repoPath,
-    builtInRolesDir: ctx.builtInRolesDir,
-  });
+  let existing: LoadedRole | null = null;
+  if (targetScope === 'project') {
+    // Ensure project override directory exists safely (copies built-in or scaffolds)
+    materializeProjectRole({
+      role: roleId,
+      repoPath: ctx.repoPath,
+      builtInRolesDir: ctx.builtInRolesDir,
+    });
+  }
+  try {
+    existing = loadRole({
+      role: roleId,
+      repoPath: ctx.repoPath,
+      builtInRolesDir: ctx.builtInRolesDir,
+      userHome: ctx.userHome,
+    });
+  } catch {
+    existing = null;
+  }
 
-  const existing = loadRole({
-    role: roleId,
-    repoPath: ctx.repoPath,
-    builtInRolesDir: ctx.builtInRolesDir,
-    userHome: ctx.userHome,
-  });
+  const effectiveSkills =
+    input.skills !== undefined ? input.skills : existing?.agent.skills;
+  const effectiveMcps =
+    input.mcps !== undefined ? input.mcps : existing?.agent.mcps;
+  const effectiveFallbacks =
+    input.fallbacks !== undefined ? input.fallbacks : existing?.agent.fallbacks;
+  const effectiveFallbackPolicy =
+    input.fallbackPolicy !== undefined
+      ? input.fallbackPolicy
+      : existing?.agent.fallbackPolicy;
+  const effectiveFallbackOnAuth =
+    input.fallbackOnAuthError !== undefined
+      ? input.fallbackOnAuthError
+      : existing?.agent.fallbackOnAuthError;
+  const effectiveMaxCost =
+    input.maxCostMultiplier !== undefined
+      ? input.maxCostMultiplier
+      : existing?.agent.maxCostMultiplier;
 
   const agentYamlObj: Record<string, unknown> = {
     role: roleId,
-    name: input.name?.trim() || existing.agent.name || roleId,
+    name: input.name?.trim() || existing?.agent.name || roleId,
     ...(input.description !== undefined
       ? input.description.trim()
         ? { description: input.description.trim() }
         : {}
-      : existing.agent.description
+      : existing?.agent.description
         ? { description: existing.agent.description }
         : {}),
     ...(input.driver?.trim() ? { driver: input.driver.trim() } : {}),
     ...(input.model?.trim() ? { model: input.model.trim() } : {}),
     ...(input.effort?.trim() ? { effort: input.effort.trim() } : {}),
-    isolated: input.isolated ?? existing.agent.isolated ?? false,
-    ...(input.executionTarget ?? existing.agent.executionTarget
+    isolated: input.isolated ?? existing?.agent.isolated ?? false,
+    ...(input.executionTarget ?? existing?.agent.executionTarget
       ? {
           executionTarget:
-            input.executionTarget ?? existing.agent.executionTarget,
+            input.executionTarget ?? existing?.agent.executionTarget,
         }
       : {}),
     ...(input.capabilities !== undefined
       ? input.capabilities.length > 0
         ? { capabilities: input.capabilities }
         : {}
-      : existing.agent.capabilities?.length
+      : existing?.agent.capabilities?.length
         ? { capabilities: existing.agent.capabilities }
         : {}),
-    category: existing.agent.category ?? 'general',
-    injectMode: existing.agent.injectMode,
-    priority: existing.agent.priority,
-    ...(existing.agent.maxSkills !== undefined
+    ...(effectiveSkills?.length ? { skills: effectiveSkills } : {}),
+    ...(effectiveMcps?.length ? { mcps: effectiveMcps } : {}),
+    ...(effectiveFallbacks?.length ? { fallbacks: effectiveFallbacks } : {}),
+    ...(effectiveFallbackPolicy ? { fallbackPolicy: effectiveFallbackPolicy } : {}),
+    ...(effectiveFallbackOnAuth !== undefined
+      ? { fallbackOnAuthError: effectiveFallbackOnAuth }
+      : {}),
+    ...(effectiveMaxCost !== undefined ? { maxCostMultiplier: effectiveMaxCost } : {}),
+    category: existing?.agent.category ?? 'general',
+    injectMode: existing?.agent.injectMode ?? 'prepend',
+    priority: existing?.agent.priority ?? 65,
+    ...(existing?.agent.maxSkills !== undefined
       ? { maxSkills: existing.agent.maxSkills }
       : {}),
-    ...(existing.agent.knowledgeFiles.length > 0
+    ...(existing?.agent.knowledgeFiles.length
       ? { knowledgeFiles: existing.agent.knowledgeFiles }
       : {}),
   };
 
-  const agentYamlPath = resolveSafeTekonPath(
-    ctx.repoPath,
-    `.tekon/roles/${roleId}/agent.yaml`,
-  );
-  const systemMdPath = resolveSafeTekonPath(
-    ctx.repoPath,
-    `.tekon/roles/${roleId}/system.md`,
-  );
+  let agentYamlPath: string;
+  let systemMdPath: string;
+  if (targetScope === 'global') {
+    const globalDir = join(resolveTekonHome(ctx.userHome), 'roles', roleId);
+    ensurePrivateDir(globalDir);
+    agentYamlPath = join(globalDir, 'agent.yaml');
+    systemMdPath = join(globalDir, 'system.md');
+  } else {
+    agentYamlPath = resolveSafeTekonPath(
+      ctx.repoPath,
+      `.tekon/roles/${roleId}/agent.yaml`,
+    );
+    systemMdPath = resolveSafeTekonPath(
+      ctx.repoPath,
+      `.tekon/roles/${roleId}/system.md`,
+    );
+  }
 
   writeFileAtomically(agentYamlPath, stringifyYaml(agentYamlObj));
   writeFileAtomically(systemMdPath, input.systemPrompt);

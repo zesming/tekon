@@ -1,10 +1,10 @@
 # 天工 Tekon
 
-**自托管的跨设备 × 跨 Agent 多角色工作流 ADE 控制面（当前基线 `v0.43.0`：本地多 Agent 工作台 + 跨 Agent 交接，正在向随身控制与跨设备执行网演进）。**
+**自托管的跨设备 × 跨 Agent 多角色工作流 ADE 控制面（当前基线 `v0.44.0`：M1a 本地 ADE 核心闭环已完成，含多项目 Hub、L1 工具链、自动容灾、Code Diff 审阅与并行 DAG，正在向随身控制与跨设备执行网演进）。**
 
-Tekon 将异构 Agent（原生支持 `claude-code`、`codex`、`agy` 及外部能力交接）按静态模板或动态蓝图编入可追溯的角色工作流：通过**双层上下文传递**（通用上下文交接 + 固化 Markdown 文档版本/Diff/置顶 + 严格 4 条件复用与自动压缩）、**Schema v9 复盘与防篡改哈希审计链**及**门禁/人工确认点**实现受控交付。当前默认 `127.0.0.1` 单项目本地运行，push、创建 PR、合入和上线保留人工控制；跨设备随身控制与分布式 Worker 规划见[ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md)。
+Tekon 将异构 Agent（原生支持 `claude-code`、`codex`、`agy` 及外部能力交接）按静态模板、并行 DAG 或动态蓝图编入可追溯的角色工作流：通过**单进程多项目 Hub 与作用域令牌**、**L1 统一 Skills/MCP 工具链与角色 Persona**、**模型自动容灾与无损脏工作树重置**、**Code Diff 行级批注打回与 IDE/终端逃生舱**、**双层上下文传递**及**Schema v10 复盘与防篡改哈希审计链**实现受控交付。当前默认 `127.0.0.1` 本地 Hub 运行，push、创建 PR、合入和上线保留人工控制；后续随身控制（M1b）与分布式 Worker（M2/M3）规划见[ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md)。
 
-[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [现行产品范围](docs/product/tekon-current-product-scope.md) · [ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md) · [v0.43.0 三端原生验收](docs/reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md) · [更新记录](CHANGELOG.md)
+[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [现行产品范围](docs/product/tekon-current-product-scope.md) · [ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md) · [v0.44.0 M1a 验收](docs/reviews/2026-12-29-v0.44.0-m1a-acceptance.md) · [更新记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -39,6 +39,7 @@ flowchart LR
 
 | 你要做什么 | 选择的模板 / 模式 |
 | --- | --- |
+| 完整研发自举闭环（调研→架构→实现→对抗评审） | `devflow`（内置 4 节点 ADE 研发模板，配备 `architect` 角色） |
 | 深度技术调研与方案产出（调研→初稿→独立评审→终稿） | `deep-research`（内置 4 节点通用模板，支持跨 Provider 与同角色续接） |
 | 快速研发实现与复核 | `quick-dev`（内置线性研发模板） |
 | 需求不固定，让编排者自动规划并确认执行步骤 | Web 首页选择 **✦ 动态编排**（支持编辑、重试与另存为模板） |
@@ -46,11 +47,12 @@ flowchart LR
 | 完整研发交付、需要可审 PR 与 QA 签署 | `standard-delivery`（显式选择） |
 | 开发功能 / 修复缺陷 / 补测试 / 改文档 / 只做方案 | `standard-feature` / `bugfix` / `test-improvement` / `docs-update` / `plan-only` |
 
-### 多 Agent 工作台与本机部署
+### 多项目 Hub、ADE 核心能力与本机部署
 
-- **桌面双栏交互**：Semi Design 浅色/深色双主题（持久化）、3 档内容宽度（正常 760px / 宽 1080px / 全宽 100%，窄屏自动收窄零横向溢出）、默认收起的顶部点线进度（可应用内一键切换右侧竖向进度轨）、带品牌图标的本机 Agent 级联选择器。
-- **双层上下文与可控协同**：节点间经通用交接摘要 + 固化文档（版本 Diff / Pin / 安全导出）传递；同角色复用默认无状态、显式 `reuse` 按四条件走增量 Delta Prompt，支持 `workspace: none` 真只读沙箱与 `sourceCommit` 只读代码快照、确认点 CAS + 定点上游返工、执行回溯（`prompt.redacted.md` + 审计哈希链）以及完成后多轮增量追问。
-- **跨 Agent 能力交接**：支持节点声明 `requires` / `executionTarget`（如 `computer_use`），自动生成外部交接包（`task.md` / `handoff-request.json`）并暂停在 `awaiting_external`，可通过 Web 工作台或 `tekon handoff show|export|submit|reject` 回传结果与截图/录屏/日志二进制证据后自动续跑下游节点。
+- **单进程多项目 Hub 与作用域令牌**：通过 `~/.tekon/hub/hub.sqlite` 统一纳管多个 Git 仓库，Web 左下角一键切换或注册项目；支持签发/吊销带权限域（`read/operate/approve/admin`）与项目范围的作用域令牌，本地逃生舱严格限制为 `ownerSessionOnly`。
+- **L1 统一工具链、角色 Persona 与自动容灾**：在 `设置 → 工具/角色` 或 `tekon skill|mcp` 统一管理 Skills 与 MCP（写入 `tools.lock.json` 并按准入冻结）；每个角色可绑定专属技能/MCP 及备选模型链，遇到 429/503/限额时自动触发熔断与备选切换（脏工作树先完成字节级严格 UTF-8 校验与 `0o600` 无损归档再重置，人工接管修改受保护）。
+- **Code Diff 行级批注、逃生舱与并行 DAG**：Web 内置结构化 Code Diff 审阅器（行级批注草稿、原子批次打回、返工后行号自动迁移）与本机/SSH 远程 IDE/终端逃生舱；支持写域互斥校验的并行 `worktree` DAG 波次与隔离 detached Fan-in 合并。
+- **桌面双栏交互与跨 Agent 交接**：Semi Design 浅色/深色双主题、3 档内容宽度、默认收起的顶部点线进度（可切换右侧竖向进度轨）、带品牌图标的本机 Agent 级联选择器、安全 Markdown 渲染、截断日志友好格式化以及跨 Agent 外部任务交接（`tekon handoff`）。
 - **部署与常驻**：支持 `scripts/install.sh` 一键安装、`pnpm build` 源码生产部署、macOS `launchd` / Linux `systemd` 后台常驻与 SSH 端口转发，详见[部署指南（手册 §13）](docs/manual/tekon-user-manual.md#13-多-agent-工作台与部署指南)。
 
 v0.41.0 已完成全仓自动化测试、Chromium Playwright 9 项全流程 E2E 及真实本机 `claude-code` `2.1.327` 自举验证（运行 ID `run_2195c05b-218`），完整证据与未覆盖边界见[v0.41.0 自举验证报告](docs/reviews/2026-11-20-tekon-v2-bootstrap.md)。
@@ -65,6 +67,7 @@ v0.41.0 已完成全仓自动化测试、Chromium Playwright 9 项全流程 E2E 
 | 检查仓库命令 | `tekon workflow preflight` |
 | 看运行 / 审阅代码与证据 | `tekon status` / `tekon review` |
 | 批准等待中的人工 Gate | `tekon resume --approve-human` |
+| 管理多项目 Hub / 作用域令牌 / L1 工具链 | `tekon project list\|add\|remove` · `tekon token list\|create\|revoke` · `tekon skill\|mcp` |
 | 查看/导出/回传跨 Agent 外部交接任务 | `tekon handoff show\|export\|submit\|reject <runId>` |
 | 重试终态 failed 的运行（只重跑失败节点） | `tekon retry` |
 | 生成本地 PR 材料 | `tekon delivery prepare` |
@@ -80,7 +83,7 @@ v0.41.0 已完成全仓自动化测试、Chromium Playwright 9 项全流程 E2E 
 | 本地 CLI / Web、受控 workflow、结构化产物、检查与审计 | 支持运行完成后多轮追问；运行中 steer、持续协作与完整模型流式输出未开放 |
 | mock、Claude Code、Codex、Antigravity (`agy`) | `dsh-headless` 为实验性 Provider，默认关闭、网络不受限、仅 Goal 可用 |
 | 原请求重试、暂停与显式恢复 | 取消为不可恢复终态；Goal 不接交付流程，默认拒绝源码改动 |
-| 当前项目与历史运行查看、清理已结束运行的 worktree 和节点分支 | 无多 Workspace 管理；运行证据和审计不随清理删除 |
+| 多项目 Hub、作用域令牌、L1 工具链、自动容灾、Code Diff 行级打回与并行 DAG | 跨设备随身控制（PWA/配对/IM 网关）与跨 OS 分布式 Worker 尚未开放（M1b/M2 规划） |
 
 适合可回滚、可人工审阅的中小任务。完整权限、执行环境和交付限制见[产品范围](docs/product/tekon-current-product-scope.md)。
 

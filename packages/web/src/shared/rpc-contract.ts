@@ -994,12 +994,12 @@ export const sessionEventsOutputSchema = z.object({
 
 export const procedureSpecs = {
   'project.list': {
-    auth: 'none' as const,
+    auth: 'session' as const,
     input: z.undefined(),
     output: z.array(apiProjectSchema),
   },
   'project.overview': {
-    auth: 'none' as const,
+    auth: 'session' as const,
     input: z.undefined(),
     output: projectOverviewOutputSchema,
   },
@@ -1014,7 +1014,7 @@ export const procedureSpecs = {
     output: projectProviderHealthOutputSchema,
   },
   'project.detail': {
-    auth: 'none' as const,
+    auth: 'session' as const,
     input: projectDetailInputSchema,
     output: projectDetailOutputSchema,
   },
@@ -1144,12 +1144,12 @@ export const procedureSpecs = {
   },
 
   'role.list': {
-    auth: 'none' as const,
+    auth: 'session' as const,
     input: z.undefined(),
     output: roleListOutputSchema,
   },
   'role.get': {
-    auth: 'none' as const,
+    auth: 'session' as const,
     input: roleGetInputSchema,
     output: roleGetOutputSchema,
   },

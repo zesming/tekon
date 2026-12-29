@@ -551,5 +551,42 @@ describe('general-output security & Codex path contract', () => {
     expect(isSessionNotFoundFailure('session file not found')).toBe(false);
     expect(isSessionNotFoundFailure('session_not_found: invalid bearer token')).toBe(false);
     expect(isSessionNotFoundFailure('429 rate_limit_exceeded session_not_found')).toBe(false);
+
+    // AGY headless denied_actions with empty or 1-sentence aborted opener must fail closed (never fake success)
+    const agyDeniedEmpty = join(dir, 'agy-denied-empty.log');
+    writeFileSync(
+      agyDeniedEmpty,
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: 'c-denied-1',
+          status: 'SUCCESS',
+          response: '',
+          num_turns: 1,
+          denied_actions: [{ action: 'command', display_name: 'Bash' }],
+        },
+      }),
+      'utf8',
+    );
+    expect(parseProviderStdout('agy', agyDeniedEmpty).protocolError).toMatch(/AGY_ACTION_DENIED.*Bash/u);
+
+    const agyDeniedAborted = join(dir, 'agy-denied-aborted.log');
+    writeFileSync(
+      agyDeniedAborted,
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: 'c-denied-2',
+          status: 'SUCCESS',
+          response: "I'll start by reading the blueprint.",
+          num_turns: 1,
+          denied_actions: [{ action: 'command', display_name: 'Bash' }],
+        },
+      }),
+      'utf8',
+    );
+    const parsedAborted = parseProviderStdout('agy', agyDeniedAborted);
+    expect(parsedAborted.protocolError).toMatch(/AGY_ACTION_DENIED/u);
+    expect(parsedAborted.assistantText).toBeUndefined();
   });
 });

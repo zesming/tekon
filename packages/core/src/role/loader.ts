@@ -5,12 +5,92 @@ import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 
 import {
+  identifierSchema,
   nodeExecutionTargetSchema,
   roleSchema,
   type Role,
 } from '../types/domain.js';
 import { loadSkillsFromRoleDir, type RoleSkill } from './skill-loader.js';
 import type { RoleToolsConfig } from './tool-policy.js';
+
+const fallbackEntrySchema = z
+  .object({
+    driver: z.string().min(1).max(64),
+    model: z.string().min(1).max(128),
+    effort: z.string().min(1).max(32).default('default'),
+  })
+  .strict();
+
+const roleMcpRefSchema = z
+  .object({
+    id: identifierSchema,
+    required: z.boolean().default(false),
+  })
+  .strict();
+
+const FORBIDDEN_PROJECT_TOP_KEYS = new Set([
+  'mcpServers',
+  'mcp_servers',
+  'toolsExec',
+  'ideCommand',
+  'terminalCommand',
+  'command',
+  'exec',
+]);
+
+const FORBIDDEN_PROJECT_MCP_KEYS = new Set([
+  'command',
+  'args',
+  'env',
+  'url',
+  'script',
+  'cwd',
+]);
+
+/**
+ * Pure pre-probe anti-RCE guard (C-02 / I-03):
+ * Rejects any project-scoped role YAML attempting to inject executable commands,
+ * MCP server launch specifications, or host IDE commands before any discovery
+ * or provider subprocess is spawned.
+ */
+export function assertNoProjectRoleExecutableInjection(
+  rawObj: unknown,
+  roleId: string,
+): void {
+  if (!rawObj || typeof rawObj !== 'object' || Array.isArray(rawObj)) return;
+  const rec = rawObj as Record<string, unknown>;
+  for (const key of Object.keys(rec)) {
+    if (FORBIDDEN_PROJECT_TOP_KEYS.has(key)) {
+      throw new Error(
+        `PROJECT_EXEC_INJECTION_DENIED: 项目角色 '${roleId}' 禁止声明可执行字段 '${key}'；请在用户级 ~/.tekon/ 中受控注册。`,
+      );
+    }
+  }
+  if (Array.isArray(rec.mcps)) {
+    for (const item of rec.mcps) {
+      if (item && typeof item === 'object' && !Array.isArray(item)) {
+        for (const mk of Object.keys(item as Record<string, unknown>)) {
+          if (FORBIDDEN_PROJECT_MCP_KEYS.has(mk)) {
+            throw new Error(
+              `PROJECT_EXEC_INJECTION_DENIED: 项目角色 '${roleId}' 的 mcps 条目禁止内联可执行字段 '${mk}'，仅允许按 id 引用 ~/.tekon/tools/mcp-registry.json 中受信 MCP。`,
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
+export function assertAllProjectRolesSafe(repoPath: string): void {
+  const projectRolesRoot = join(repoPath, '.tekon', 'roles');
+  if (!existsSync(projectRolesRoot)) return;
+  for (const id of listRoleIds(projectRolesRoot)) {
+    const agentPath = join(projectRolesRoot, id, 'agent.yaml');
+    if (!existsSync(agentPath)) continue;
+    const raw = parseYaml(readFileSync(agentPath, 'utf8'));
+    assertNoProjectRoleExecutableInjection(raw, id);
+  }
+}
 
 const humanApprovalRuleSchema = z.object({
   filePatterns: z.array(z.string().min(1)).optional(),
@@ -47,6 +127,15 @@ const roleAgentConfigSchema = z.object({
   requiresHumanApprovalFor: z.array(humanApprovalRuleSchema).optional(),
   defaultTimeoutMs: z.number().int().positive().optional(),
   allowedGateTags: z.array(z.string().min(1)).optional(),
+  // M1a: Role as first-class Agent Persona (Skills, trusted MCP refs, availability failover)
+  skills: z.array(identifierSchema).max(32).optional(),
+  mcps: z.array(roleMcpRefSchema).max(16).optional(),
+  fallbacks: z.array(fallbackEntrySchema).max(8).optional(),
+  fallbackPolicy: z
+    .enum(['cross_provider', 'same_provider', 'pin', 'ask'])
+    .optional(),
+  fallbackOnAuthError: z.boolean().optional(),
+  maxCostMultiplier: z.number().positive().max(20).optional(),
 });
 
 const toolsConfigSchema = z.object({
@@ -88,6 +177,7 @@ export interface LoadedKnowledgeFile {
 export interface LoadedRole {
   role: Role;
   source: RoleSource;
+  overriddenSources: RoleSource[];
   roleDir: string;
   agent: RoleAgentConfig;
   systemPrompt: string;
@@ -117,7 +207,7 @@ export function loadRole(options: LoadRoleOptions): LoadedRole {
     throw new Error(`role not found: ${options.role}`);
   }
 
-  const agent = readAgentConfig(selected.roleDir, options.role);
+  const agent = readAgentConfig(selected.roleDir, options.role, selected.source);
   const systemPrompt = readTextFile(join(selected.roleDir, 'system.md'));
   const tools = readToolsConfig(selected.roleDir);
   const mergedSkills = mergeSkills(candidates);
@@ -129,6 +219,7 @@ export function loadRole(options: LoadRoleOptions): LoadedRole {
   return {
     role: options.role,
     source: selected.source,
+    overriddenSources: candidates.slice(0, -1).map((c) => c.source),
     roleDir: selected.roleDir,
     agent,
     systemPrompt,
@@ -158,9 +249,17 @@ function getRoleCandidates(options: LoadRoleOptions): RoleCandidate[] {
   ];
 }
 
-function readAgentConfig(roleDir: string, expectedRole: Role): RoleAgentConfig {
+function readAgentConfig(
+  roleDir: string,
+  expectedRole: Role,
+  source: RoleSource,
+): RoleAgentConfig {
   const raw = readTextFile(join(roleDir, 'agent.yaml'));
-  const parsed = roleAgentConfigSchema.parse(parseYaml(raw));
+  const rawParsed = parseYaml(raw);
+  if (source === 'project') {
+    assertNoProjectRoleExecutableInjection(rawParsed, expectedRole);
+  }
+  const parsed = roleAgentConfigSchema.parse(rawParsed);
   if (parsed.role !== expectedRole) {
     throw new Error(
       `agent.yaml role mismatch: expected ${expectedRole}, got ${parsed.role}`,

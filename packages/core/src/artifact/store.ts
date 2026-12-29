@@ -26,6 +26,8 @@ export interface CreateArtifactStoreOptions {
 }
 
 export interface WriteArtifactInput {
+  /** Optional caller-allocated deterministic artifact ID for idempotent crash-recovery writes. */
+  id?: string;
   runId: string;
   nodeId: string;
   type: ArtifactType;
@@ -197,7 +199,7 @@ export function createArtifactStore(
       writeFileAtomically(absolutePath, input.content);
 
       const artifact: Artifact = {
-        id: `artifact_${randomUUID()}`,
+        id: input.id?.trim() || `artifact_${randomUUID()}`,
         runId: input.runId,
         nodeId: input.nodeId,
         type: input.type,

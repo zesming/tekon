@@ -1,68 +1,42 @@
-<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Tekon 验收与发布证据索引</title>
-  <style>
-    :root{--ink:#19313b;--muted:#5b6f77;--line:#dce7e8;--accent:#126b62;--soft:#eef7f4;--page:#f5f8f7;--paper:#fff;--warn:#8b5b15}
-    *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.8 system-ui,-apple-system,"Noto Sans CJK SC","Microsoft YaHei",sans-serif}
-    .masthead{background:#163c43;color:#eaf7f4;padding:20px max(20px,calc((100vw - 1120px)/2));letter-spacing:.12em;font-size:12px}
-    main{max-width:1120px;margin:28px auto;padding:38px 50px 50px;background:var(--paper);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 35px rgba(23,57,61,.06)}
-    h1{margin:0 0 8px;color:#123f46;font-size:34px;line-height:1.35;letter-spacing:-.02em}h2{margin:42px 0 16px;padding-top:20px;border-top:2px solid var(--line);font-size:24px;line-height:1.45}h3{font-size:19px;margin:26px 0 10px}p{margin:12px 0 18px}a{color:var(--accent);text-underline-offset:3px;overflow-wrap:anywhere}a:focus-visible,summary:focus-visible,.scroll:focus-visible{outline:3px solid #c18b2d;outline-offset:3px}code{padding:2px 5px;border-radius:4px;background:#edf4f2;font:.88em ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}.scroll{overflow:auto;border:1px solid var(--line);border-radius:8px;margin:18px 0 22px}table{width:100%;min-width:700px;border-collapse:collapse;font-size:14px;line-height:1.7}th,td{padding:12px 15px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}th{background:#e9f4f1;color:#194c50}tr:nth-child(even) td{background:#fbfdfc}tr:last-child td{border-bottom:0}li{margin:8px 0}.toc{padding:15px 20px;background:var(--soft);border-left:4px solid #2d8a7c;border-radius:5px}.toc summary{cursor:pointer;font-weight:650}.toc ol{columns:2}.toc li{break-inside:avoid}.note{padding:14px 18px;background:#fff8e8;border-left:4px solid #bf8426}.foot{margin-top:35px;padding-top:17px;border-top:1px solid var(--line);color:var(--muted);font-size:13px;overflow-wrap:anywhere}.skip{position:absolute;left:-10000px}.skip:focus{position:static}@media(max-width:700px){body{font-size:15px}main{margin:12px;padding:25px 20px 34px}h1{font-size:27px}h2{font-size:21px}.toc ol{columns:1}}@media(max-width:360px){main{margin:8px;padding:22px 14px}.masthead{padding:15px 18px}h1{font-size:23px}table{min-width:620px}}@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}}@media print{body{background:#fff}main{max-width:none;margin:0;padding:0;border:0;box-shadow:none}.masthead,.toc,.skip{display:none}.scroll{overflow:visible}table{min-width:0;font-size:10pt}a{color:inherit}}
-  </style>
-</head>
-<body>
-  <a class="skip" href="#main">跳到正文</a>
-  <header class="masthead">TEKON / ACCEPTANCE &amp; RELEASE EVIDENCE / 2026-12-29</header>
-  <main id="main">
-    <h1>Tekon 验收与发布证据索引</h1>
-    <p>维护日期：2026-12-29 · 当前版本以根 <code>package.json</code> 为准</p>
-    <details class="toc"><summary>阅读目录</summary><ol><li><a href="#当前结论">当前结论</a></li><li><a href="#保留的正式验收与发布证据">保留的正式验收与发布证据</a></li><li><a href="#证据使用规则">证据使用规则</a></li><li><a href="#历史过程资料的归并">历史过程资料的归并</a></li><li><a href="#维护边界">维护边界</a></li></ol></details>
-    <p>这是 <code>docs/reviews/</code> 的固定入口。当前产品、交互和运行时口径见<a href="../README.md">文档总索引</a>；本页只登记正式验收、发布证据和仍需人工判断的边界。历史过程报告不再作为第二套规范。</p>
-
-    <h2 id="当前结论">当前结论</h2>
-    <p>v0.43.0 原生 Antigravity (<code>agy</code>) 适配器、Claude 只读输出契约、Web 安全 Markdown 渲染与外部交接身份统一已完成 <strong>Codex <code>gpt-6.3-astra</code> 5 轮独立对抗联审（<code>Must Fix: 0</code>）</strong>、全仓自动化回归（286/286 文件 3,016 passed、Playwright 10/10）及<strong>本机真机三端原生协同全局验收</strong>（<code>claude-code 2.1.352</code> + <code>codex 0.180.0-alpha.5.1</code> + 原生 <code>agy 1.6.5</code> + 内置浏览器，运行 ID <code>run_a77da32b-eb2</code>，结论 <code>PASS</code>），完整证据见<a href="2026-12-29-v0.43.0-native-tri-agent-acceptance.html">v0.43.0 三端原生协同全局验收归档</a>。</p>
-    <p>v0.42.0 上下文效率治理、复盘审计与跨 Agent 外部任务交接已完成全仓自动化验证（283/283 文件、Playwright 10/10）及<strong>本机真实三端协同全局黑盒验收</strong>（<code>claude-code 2.1.352</code> + ChatGPT Desktop <code>codex-cli 0.180.0-alpha.5.1</code> / <code>gpt-6.3-astra</code> + Antigravity Desktop <code>agy 1.6.0</code> 经 P1-A 外部交接 + 内置浏览器驱动 Web 管理端，运行 ID <code>run_458a12b3-56f</code>，结论 <code>CONDITIONAL_PASS</code>），完整证据与未覆盖边界见<a href="2026-12-29-v0.42.0-global-acceptance.html">v0.42.0 三端协同全局黑盒验收归档</a>。</p>
-    <p>v0.41.0 多 Agent 工作台重构已完成全仓自动化验证、Chromium Playwright E2E 及真实本机 <code>claude-code</code> <code>2.1.327</code> 自举验证（运行 ID <code>run_2195c05b-218</code>），完整证据与未覆盖边界见<a href="2026-11-20-tekon-v2-bootstrap.html">v0.41.0 自举验证与回归归档</a>。历史 2026-09-08 发布审核与补修验收继续保留为基线参考。</p>
-    <p>v0.26.0 的 PR #35 已合并。遗留问题的发布影响及 v0.26.1 产物诊断修复统一见<a href="2026-09-08-release-followup.html">发布影响评估与补修验收</a>；原审核的真实运行与源码证据不回填为补修后的真实 Provider 验收。</p>
-    <p>当前固定边界：</p>
-    <ul>
-      <li><code>Run</code>、<code>Node</code>、<code>Job</code>、<code>Artifact</code>、<code>Gate</code>、<code>Audit</code> 和 <code>Delivery</code> 的持久记录是领域事实源；<code>Session</code> feed 是观察投影。</li>
-      <li>push、创建 PR、合入、上线和权限扩大保留人工控制；<code>readiness=false</code> 可能只是缺少真实 PR/CI/QA/安全证据，不表示本地 workflow 一定失败。</li>
-      <li><code>roles/*/tools.yaml</code>、<code>permissionProfile</code> 和顶层 CommandGateway 不能扩大为 Provider 内部工具或 OS 沙箱。当前编译与顶层调用测试不足以证明阻断 Agent 内部自行执行 <code>git</code>、<code>gh</code> 或其他外部工具。</li>
-    </ul>
-
-    <h2 id="保留的正式验收与发布证据">保留的正式验收与发布证据</h2>
-    <div class="scroll" role="region" aria-label="正式验收与发布证据表格" tabindex="0"><table><thead><tr><th>记录</th><th>保留原因与证明范围</th></tr></thead><tbody>
-      <tr><td><a href="2026-12-29-v0.43.0-native-tri-agent-acceptance.md">2026-12-29 v0.43.0 三端原生协同验收（MD）</a> · <a href="2026-12-29-v0.43.0-native-tri-agent-acceptance.html">HTML</a></td><td>当前 v0.43.0 正式验收归档：记录原生 Claude CLI（<code>9.0s</code> 零权限报错）+ 原生 ChatGPT Codex（<code>gpt-6.3-astra</code>）+ 原生 AGY Desktop（<code>agy 1.6.5</code> <code>stream-json</code> stdin）实机协同（<code>run_a77da32b-eb2</code>）、Web 安全 Markdown 富文本渲染、Codex <code>gpt-6.3-astra</code> 5 轮联审清零（<code>Must Fix: 0</code>）及 286/286 全量通过。</td></tr>
-      <tr><td><a href="2026-12-29-v0.42.0-global-acceptance.md">2026-12-29 v0.42.0 三端协同全局黑盒验收（MD）</a> · <a href="2026-12-29-v0.42.0-global-acceptance.html">HTML</a></td><td>当前 v0.42.0 全局实机验收归档：记录真实本机 Claude CLI（<code>2.1.352</code>）+ ChatGPT Desktop Codex CLI（<code>gpt-6.3-astra</code>）+ AGY Desktop（<code>agy 1.6.0</code> 经 P1-A 外部交接）与内置浏览器驱动 Web 管理端全链路闭环（<code>run_458a12b3-56f</code>）、12 条完整哈希审计链、122KB <code>0o600</code> 二进制证据归档及原生 <code>agy</code> 驱动缺口等边界。</td></tr>
-      <tr><td><a href="2026-11-20-tekon-v2-bootstrap.md">2026-11-20 v0.41.0 多 Agent 工作台自举验证（MD）</a> · <a href="2026-11-20-tekon-v2-bootstrap.html">HTML</a></td><td>当前 v0.41.0 精简工作台正式自举验证与全量回归归档：记录真实本机 <code>claude-code</code> <code>2.1.327</code> 双节点执行（<code>run_2195c05b-218</code>）、权限沙箱与日志脱敏实测、Playwright 9 项 E2E、独立审查清零及未覆盖边界。</td></tr>
-      <tr><td><a href="2026-09-08-release-followup.md">2026-09-08 v0.26.1 影响评估与补修（MD）</a> · <a href="2026-09-08-release-followup.html">HTML</a></td><td>逐项说明发布影响、默认 Provider 验收缺口与历史租约处置；记录诊断补修、兼容回归、独立复核及新源码快照，证据见 <a href="evidence/2026-09-08-release-followup/"><code>evidence/2026-09-08-release-followup/</code></a>。</td></tr>
-      <tr><td><a href="2026-09-08-release-audit.md">2026-09-08 发布前全面审核（MD）</a> · <a href="2026-09-08-release-audit.html">HTML</a></td><td>当前发布审核；记录全量测试、CLI/Chromium e2e、构建/类型/lint/audit、72 张图像与专项交互证据、真实 Claude 生命周期和外部 Provider 验证缺口。摘要、运行记录、源码哈希、日志和截图见 <a href="evidence/2026-09-08-release/"><code>evidence/2026-09-08-release/</code></a>。</td></tr>
-      <tr><td><a href="2026-09-06-r27-delivery-acceptance.md">R27 排队恢复、Gate 关停与交付验收（MD）</a> · <a href="2026-09-06-r27-delivery-acceptance.html">HTML</a></td><td>历史最近专项验收；包含独立宿主恢复、真实 Claude 交付、四档视口、控制反馈和证据边界。原始 JSON、截图和验证摘要见 <a href="evidence/2026-09-06-r27/"><code>evidence/2026-09-06-r27/</code></a>。</td></tr>
-      <tr><td><a href="2026-09-06-r26-recovery-acceptance.md">R26 取消恢复与安全重启验收（MD）</a> · <a href="2026-09-06-r26-recovery-acceptance.html">HTML</a></td><td>正式记录取消补偿、退出证据、owner fence、显式恢复和跨宿主 Claude 生命周期；证据见 <a href="evidence/2026-09-06-r26/"><code>evidence/2026-09-06-r26/</code></a>。</td></tr>
-      <tr><td><a href="2026-06-12-tekon-final-self-bootstrap-delivery.md">最终自举交付归档（MD）</a> · <a href="2026-06-12-tekon-final-self-bootstrap-delivery.html">HTML</a></td><td>早期标准交付自举与真实 PR #5 的历史正式证据；保留原始运行、QA signoff、PR/CI 和人工控制边界，不代表当前版本。</td></tr>
-      <tr><td><a href="2026-06-10-tekon-codex-self-bootstrap-report.md">Codex 自举闭环归档（MD）</a> · <a href="2026-06-10-tekon-codex-self-bootstrap-report.html">HTML</a></td><td>早期真实 Codex provider → PR #2 闭环证据；保留 provider 认证、artifact、Gate、PR/CI 和 readiness 局限，不代表当前版本。</td></tr>
-    </tbody></table></div>
-    <p>R23–R25 的视觉证据资产仍保留，报告正文已归并并删除：</p>
-    <ul>
-      <li><a href="assets/r23-v0.22.0/"><code>assets/r23-v0.22.0/</code></a>：Provider/受理/目录未就绪/错误状态的 320/390/700/1440px 截图。</li>
-      <li><a href="assets/r24-v0.23.0/"><code>assets/r24-v0.23.0/</code></a>：简单/高级入口和 Session/Run 恢复身份绑定截图。</li>
-      <li><a href="assets/r25-v0.23.1/"><code>assets/r25-v0.23.1/</code></a>：受理回执与 recovery-required 状态截图及 <a href="assets/r25-v0.23.1/evidence.json"><code>evidence.json</code></a>。</li>
-    </ul>
-
-    <h2 id="证据使用规则">证据使用规则</h2>
-    <p>证据声明必须写清代码或文档快照、运行环境、实际命令/Provider、结果和未覆盖范围。单元测试、SQLite 竞争、真实进程 e2e、Chromium 截图和真实 Provider 任务各自只证明对应范围；mock 或只读 smoke 不能替代真实交付。截图需结合人工查看，不能仅用整页宽度或自动化计数推导无裁切、无重叠或可访问性通过。</p>
-    <p class="note">正式证据中的真实 ID、日志、截图和上游资料保持原始时点，不回填为当前状态。新一轮发布审计应创建新的正式记录，并在本页登记；旧记录不因新版本自动获得更宽证明范围。</p>
-
-    <h2 id="历史过程资料的归并">历史过程资料的归并</h2>
-    <p>历史增量报告、方案批注、多轮复审正文以及 PR #37 过程性审查清单（<code>2026-11-05-project-audit</code>、<code>2026-11-14-claude-provider-acceptance</code>）的有效结论均已归并至<a href="../product/tekon-current-product-scope.md">产品范围</a>、<a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a>、<a href="../design/tekon-run-control-design.md">运行控制设计</a>、<a href="../technical/tekon-runtime-contract.md">运行时合同</a>与<a href="../manual/tekon-user-manual.md">用户手册</a>，重复过程正文已从工作树移除，历史原文可随时从 Git 历史检索；正式验收归档与证据资产保留在 <code>docs/reviews/</code>。</p>
-
-    <h2 id="维护边界">维护边界</h2>
-    <p>本页不保存新的过程日志或临时运行态。正式验收、发布决策或用户要求归档时，才在 <code>docs/reviews/</code> 增加记录和证据资产；日常实现结论先更新固定产品/设计/技术/手册入口，再由这里登记相应正式证据。</p>
-
-    <p class="foot">Markdown 源文件：<a href="current.md"><code>docs/reviews/current.md</code></a> · Markdown SHA-256: <code>2755c11e44b4bb08a021b892ca67336f12502226b5babfbe14b8295902e1b242</code></p>
-  </main>
-</body>
-</html>
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="source-md" content="current.md"/><meta name="source-sha256" content="499dc9060e47dbdd6dd6d9ec7069a2a88f4846462b190f3d054a29facf26bb18"/><title>Tekon 验收与发布证据索引</title><style>body{margin:0;background:#f5f4ef;color:#202b33;font:17px/1.8 system-ui,-apple-system,"Noto Sans CJK SC",sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px 80px}h1,h2,h3{line-height:1.35}h1{border-bottom:3px solid #26756d;padding-bottom:20px}h2{margin-top:2.4em}a{color:#17635c;overflow-wrap:anywhere}code{background:#e8eae4;padding:2px 5px;border-radius:4px;font-size:.88em;overflow-wrap:anywhere}pre{overflow:auto;padding:16px;background:#e8eae4;border-radius:8px}pre code{background:none;padding:0}table{border-collapse:collapse;display:block;overflow:auto;margin:16px 0}td,th{border:1px solid #bdc9c4;padding:10px;text-align:left;min-width:100px}th{background:#e9f1ee}blockquote{border-left:4px solid #26756d;margin:24px 0;padding:0 20px;color:#465b57}footer{margin-top:48px;padding-top:16px;border-top:1px solid #bdc9c4;font-size:13px;color:#5c6b70;overflow-wrap:anywhere}@media(max-width:480px){main{padding:24px 16px}body{font-size:16px}}@media print{body{background:white}main{max-width:none;padding:0}}</style></head><body><main><h1>Tekon 验收与发布证据索引</h1>
+<p>维护日期：2026-12-29 · 当前版本以根 <code>package.json</code> 为准</p>
+<p>这是 <code>docs/reviews/</code> 的固定入口。当前产品、交互和运行时口径见<a href="../README.md">文档总索引</a>；本页只登记正式验收、发布证据和仍需人工判断的边界。历史过程报告不再作为第二套规范。</p>
+<h2>当前结论</h2>
+<p>v0.44.0（<strong>ADE M1a 本地 ADE 核心闭环</strong>：多项目 Hub 与作用域令牌、L1 统一工具链与角色 Persona、自动容灾与无损脏工作树重置、Code Diff 行级批注与逃生舱、写域互斥并行 DAG 与 Fan-in 合并、动态探测 5 级绑定）已完成 <strong>Codex <code>gpt-6.3-astra</code> 10 轮独立对抗复审（20 Must Fix 清零至 <code>APPROVE / Must Fix: 0</code>）</strong>、全仓自动化回归（291/291 文件 3,028 passed、Playwright 10/10）、真实本机多端自举运行（<code>run_4d5fd9d2-56a</code>）及内置浏览器全流程实测（结论 <code>PASS</code>），完整证据见<a href="2026-12-29-v0.44.0-m1a-acceptance.md">v0.44.0 M1a ADE 核心闭环验收归档</a>。</p>
+<p>v0.43.0 原生 Antigravity (<code>agy</code>) 适配器、Claude 只读输出契约、Web 安全 Markdown 渲染与外部交接身份统一已完成 <strong>Codex <code>gpt-6.3-astra</code> 5 轮独立对抗联审（<code>Must Fix: 0</code>）</strong>、全仓自动化回归（286/286 文件 3,016 passed、Playwright 10/10）及<strong>本机真机三端原生协同全局验收</strong>（<code>claude-code 2.1.352</code> + <code>codex 0.180.0-alpha.5.1</code> + 原生 <code>agy 1.6.5</code> + 内置浏览器，运行 ID <code>run_a77da32b-eb2</code>，结论 <code>PASS</code>），完整证据见<a href="2026-12-29-v0.43.0-native-tri-agent-acceptance.md">v0.43.0 三端原生协同全局验收归档</a>。</p>
+<p>v0.42.0 上下文效率治理、复盘审计与跨 Agent 外部任务交接已完成全仓自动化验证（283/283 文件、Playwright 10/10）及<strong>本机真实三端协同全局黑盒验收</strong>（<code>claude-code 2.1.352</code> + ChatGPT Desktop <code>codex-cli 0.180.0-alpha.5.1</code> / <code>gpt-6.3-astra</code> + Antigravity Desktop <code>agy 1.6.0</code> 经 P1-A 外部交接 + 内置浏览器驱动 Web 管理端，运行 ID <code>run_458a12b3-56f</code>，结论 <code>CONDITIONAL_PASS</code>），完整证据与未覆盖边界见<a href="2026-12-29-v0.42.0-global-acceptance.md">v0.42.0 三端协同全局黑盒验收归档</a>。</p>
+<p>v0.41.0 多 Agent 工作台重构已完成全仓自动化验证、Chromium Playwright E2E 及真实本机 <code>claude-code</code> <code>2.1.327</code> 自举验证（运行 ID <code>run_2195c05b-218</code>），完整证据与未覆盖边界见<a href="2026-11-20-tekon-v2-bootstrap.md">v0.41.0 自举验证与回归归档</a>。历史 2026-09-08 发布审核与补修验收继续保留为基线参考。</p>
+<p>v0.26.0 的 PR #35 已合并。遗留问题的发布影响及 v0.26.1 产物诊断修复统一见<a href="2026-09-08-release-followup.md">发布影响评估与补修验收</a>；原审核的真实运行与源码证据不回填为补修后的真实 Provider 验收。</p>
+<p>当前固定边界：</p>
+<ul>
+<li>- <code>Run</code>、<code>Node</code>、<code>Job</code>、<code>Artifact</code>、<code>Gate</code>、<code>Audit</code> 和 <code>Delivery</code> 的持久记录是领域事实源；<code>Session</code> feed 是观察投影。</li>
+<li>- push、创建 PR、合入、上线和权限扩大保留人工控制；<code>readiness=false</code> 可能只是缺少真实 PR/CI/QA/安全证据，不表示本地 workflow 一定失败。</li>
+<li>- <code>roles/*/tools.yaml</code>、<code>permissionProfile</code> 和顶层 CommandGateway 不能扩大为 Provider 内部工具或 OS 沙箱。当前编译与顶层调用测试不足以证明阻断 Agent 内部自行执行 <code>git</code>、<code>gh</code> 或其他外部工具。</li>
+</ul>
+<h2>保留的正式验收与发布证据</h2>
+<table><thead><tr><th>记录</th><th>保留原因与证明范围</th></tr></thead><tbody>
+<tr><td><a href="2026-12-29-v0.44.0-m1a-acceptance.md">2026-12-29 v0.44.0 M1a ADE 核心闭环验收（MD）</a> · <a href="2026-12-29-v0.44.0-m1a-acceptance.html">HTML</a></td><td>当前 v0.44.0 正式验收归档：记录 M1a D1–D6 交付、Codex <code>gpt-6.3-astra</code> 10 轮对抗复审清零（20 → <code>0</code> <code>APPROVE</code>）、全仓 291/291（3,028 passed）+ Playwright 10/10、真实自举运行 <code>run_4d5fd9d2-56a</code> 及内置浏览器全流程实测与边界说明。</td></tr>
+<tr><td><a href="2026-12-29-v0.43.0-native-tri-agent-acceptance.md">2026-12-29 v0.43.0 三端原生协同验收（MD）</a> · <a href="2026-12-29-v0.43.0-native-tri-agent-acceptance.html">HTML</a></td><td>v0.43.0 正式验收归档：记录原生 Claude CLI（<code>9.0s</code> 零权限报错）+ 原生 ChatGPT Codex（<code>gpt-6.3-astra</code>）+ 原生 AGY Desktop（<code>agy 1.6.5</code> <code>stream-json</code> stdin）实机协同（<code>run_a77da32b-eb2</code>）、Web 安全 Markdown 富文本渲染、Codex <code>gpt-6.3-astra</code> 5 轮联审清零（<code>Must Fix: 0</code>）及 286/286 全量通过。</td></tr>
+<tr><td><a href="2026-12-29-v0.42.0-global-acceptance.md">2026-12-29 v0.42.0 三端协同全局黑盒验收（MD）</a> · <a href="2026-12-29-v0.42.0-global-acceptance.html">HTML</a></td><td>当前 v0.42.0 全局实机验收归档：记录真实本机 Claude CLI（<code>2.1.352</code>）+ ChatGPT Desktop Codex CLI（<code>gpt-6.3-astra</code>）+ AGY Desktop（<code>agy 1.6.0</code> 经 P1-A 外部交接）与内置浏览器驱动 Web 管理端全链路闭环（<code>run_458a12b3-56f</code>）、12 条完整哈希审计链、122KB <code>0o600</code> 二进制证据归档及原生 <code>agy</code> 驱动缺口等边界。</td></tr>
+<tr><td><a href="2026-11-20-tekon-v2-bootstrap.md">2026-11-20 v0.41.0 多 Agent 工作台自举验证（MD）</a> · <a href="2026-11-20-tekon-v2-bootstrap.html">HTML</a></td><td>当前 v0.41.0 精简工作台正式自举验证与全量回归归档：记录真实本机 <code>claude-code</code> <code>2.1.327</code> 双节点执行（<code>run_2195c05b-218</code>）、权限沙箱与日志脱敏实测、Playwright 9 项 E2E、独立审查清零及未覆盖边界。</td></tr>
+<tr><td><a href="2026-09-08-release-followup.md">2026-09-08 v0.26.1 影响评估与补修（MD）</a> · <a href="2026-09-08-release-followup.html">HTML</a></td><td>逐项说明发布影响、默认 Provider 验收缺口与历史租约处置；记录诊断补修、兼容回归、独立复核及新源码快照，证据见 <a href="evidence/2026-09-08-release-followup/"><code>evidence/2026-09-08-release-followup/</code></a>。</td></tr>
+<tr><td><a href="2026-09-08-release-audit.md">2026-09-08 发布前全面审核（MD）</a> · <a href="2026-09-08-release-audit.html">HTML</a></td><td>当前发布审核；记录全量测试、CLI/Chromium e2e、构建/类型/lint/audit、72 张图像与专项交互证据、真实 Claude 生命周期和外部 Provider 验证缺口。摘要、运行记录、源码哈希、日志和截图见 <a href="evidence/2026-09-08-release/"><code>evidence/2026-09-08-release/</code></a>。</td></tr>
+<tr><td><a href="2026-09-06-r27-delivery-acceptance.md">R27 排队恢复、Gate 关停与交付验收（MD）</a> · <a href="2026-09-06-r27-delivery-acceptance.html">HTML</a></td><td>历史最近专项验收；包含独立宿主恢复、真实 Claude 交付、四档视口、控制反馈和证据边界。原始 JSON、截图和验证摘要见 <a href="evidence/2026-09-06-r27/"><code>evidence/2026-09-06-r27/</code></a>。</td></tr>
+<tr><td><a href="2026-09-06-r26-recovery-acceptance.md">R26 取消恢复与安全重启验收（MD）</a> · <a href="2026-09-06-r26-recovery-acceptance.html">HTML</a></td><td>正式记录取消补偿、退出证据、owner fence、显式恢复和跨宿主 Claude 生命周期；证据见 <a href="evidence/2026-09-06-r26/"><code>evidence/2026-09-06-r26/</code></a>。</td></tr>
+<tr><td><a href="2026-06-12-tekon-final-self-bootstrap-delivery.md">最终自举交付归档（MD）</a> · <a href="2026-06-12-tekon-final-self-bootstrap-delivery.html">HTML</a></td><td>早期标准交付自举与真实 PR #5 的历史正式证据；保留原始运行、QA signoff、PR/CI 和人工控制边界，不代表当前版本。</td></tr>
+<tr><td><a href="2026-06-10-tekon-codex-self-bootstrap-report.md">Codex 自举闭环归档（MD）</a> · <a href="2026-06-10-tekon-codex-self-bootstrap-report.html">HTML</a></td><td>早期真实 Codex provider → PR #2 闭环证据；保留 provider 认证、artifact、Gate、PR/CI 和 readiness 局限，不代表当前版本。</td></tr>
+</tbody></table>
+<p>R23–R25 的视觉证据资产仍保留，报告正文已归并并删除：</p>
+<ul>
+<li>- <a href="assets/r23-v0.22.0/"><code>assets/r23-v0.22.0/</code></a>：Provider/受理/目录未就绪/错误状态的 320/390/700/1440px 截图。</li>
+<li>- <a href="assets/r24-v0.23.0/"><code>assets/r24-v0.23.0/</code></a>：简单/高级入口和 Session/Run 恢复身份绑定截图。</li>
+<li>- <a href="assets/r25-v0.23.1/"><code>assets/r25-v0.23.1/</code></a>：受理回执与 recovery-required 状态截图及 <a href="assets/r25-v0.23.1/evidence.json"><code>evidence.json</code></a>。</li>
+</ul>
+<h2>证据使用规则</h2>
+<p>证据声明必须写清代码或文档快照、运行环境、实际命令/Provider、结果和未覆盖范围。单元测试、SQLite 竞争、真实进程 e2e、Chromium 截图和真实 Provider 任务各自只证明对应范围；mock 或只读 smoke 不能替代真实交付。截图需结合人工查看，不能仅用整页宽度或自动化计数推导无裁切、无重叠或可访问性通过。</p>
+<p>正式证据中的真实 ID、日志、截图和上游资料保持原始时点，不回填为当前状态。新一轮发布审计应创建新的正式记录，并在本页登记；旧记录不因新版本自动获得更宽证明范围。</p>
+<h2>历史过程资料的归并</h2>
+<p>历史增量报告、方案批注、多轮复审正文以及 PR #37 过程性审查清单（<code>2026-11-05-project-audit</code>、<code>2026-11-14-claude-provider-acceptance</code>）的有效结论均已归并至<a href="../product/tekon-current-product-scope.md">产品范围</a>、<a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a>、<a href="../design/tekon-run-control-design.md">运行控制设计</a>、<a href="../technical/tekon-runtime-contract.md">运行时合同</a>与<a href="../manual/tekon-user-manual.md">用户手册</a>，重复过程正文已从工作树移除，历史原文可随时从 Git 历史检索；正式验收归档与证据资产保留在 <code>docs/reviews/</code>。</p>
+<h2>维护边界</h2>
+<p>本页不保存新的过程日志或临时运行态。正式验收、发布决策或用户要求归档时，才在 <code>docs/reviews/</code> 增加记录和证据资产；日常实现结论先更新固定产品/设计/技术/手册入口，再由这里登记相应正式证据。</p><footer>Source: current.md · SHA-256: <code>499dc9060e47dbdd6dd6d9ec7069a2a88f4846462b190f3d054a29facf26bb18</code></footer></main></body></html>

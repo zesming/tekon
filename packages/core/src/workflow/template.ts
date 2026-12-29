@@ -93,6 +93,7 @@ export interface WorkflowTemplateNode {
   // v2 通用线性节点扩展字段（全 optional，旧模板不注入默认键以保持 canonical digest 不变）。
   docKey?: string;
   expectedDoc?: string;
+  overrideDriver?: string;
   overrideModel?: string;
   overrideEffort?: string;
   overridePrompt?: string;
@@ -100,6 +101,9 @@ export interface WorkflowTemplateNode {
   confirmAfter?: boolean;
   executionTarget?: NodeExecutionTarget;
   requires?: string[];
+  writeScope?: string[];
+  merge?: boolean;
+  fallbackPolicy?: 'cross_provider' | 'same_provider' | 'pin' | 'ask';
 }
 
 export interface WorkflowTemplatePhase {
@@ -131,6 +135,7 @@ export interface WorkflowTemplate {
   version: number;
   retryPolicy: WorkflowRetryPolicy;
   phases: WorkflowTemplatePhase[];
+  maxParallel?: number;
   // PD-21：缺省表示该模板不进入 PR 交付自动化（见 delivery 模块）。
   delivery?: WorkflowDeliveryDeclaration;
 }
@@ -226,9 +231,10 @@ const rawNodeSchema = z
     inputs: z.array(rawArtifactRefSchema).default([]),
     outputs: z.array(rawArtifactRefSchema).default([]),
     gates: z.array(rawGateSchema).default([]),
-    dependsOn: z.array(z.string().min(1)).default([]),
+    dependsOn: z.array(z.string().min(1)).optional(),
     docKey: artifactTypeSchema.optional(),
     expectedDoc: z.string().min(1).optional(),
+    overrideDriver: z.string().max(64).optional(),
     overrideModel: z.string().max(128).optional(),
     overrideEffort: z.string().max(32).optional(),
     overridePrompt: z.string().max(4000).optional(),
@@ -236,6 +242,11 @@ const rawNodeSchema = z
     confirmAfter: z.boolean().optional(),
     executionTarget: nodeExecutionTargetSchema.optional(),
     requires: z.array(z.string().min(1).max(64)).optional(),
+    writeScope: z.array(z.string().min(1).max(256)).optional(),
+    merge: z.boolean().optional(),
+    fallbackPolicy: z
+      .enum(['cross_provider', 'same_provider', 'pin', 'ask'])
+      .optional(),
   })
   .strict();
 
@@ -916,8 +927,10 @@ function normalizeWorkflowTemplate(
       dependsOn: [],
       nodes: (rawTemplate.nodes ?? []).map((node, idx, arr) => ({
         ...node,
+        // Preserve explicit `dependsOn` (including `dependsOn: []` for DAG roots);
+        // omitted `dependsOn` preserves legacy serial chaining (I-09).
         dependsOn:
-          node.dependsOn.length > 0
+          node.dependsOn !== undefined
             ? node.dependsOn
             : idx > 0
               ? [arr[idx - 1]!.id]
@@ -944,8 +957,9 @@ function normalizeWorkflowTemplate(
 
     for (const rawNode of rawPhase.nodes) {
       assertUniqueId(nodeIds, rawNode.id, 'node');
+      const nodeDependsOn = rawNode.dependsOn ?? [];
 
-      for (const nodeDependency of rawNode.dependsOn) {
+      for (const nodeDependency of nodeDependsOn) {
         const isIntraLinearPrev =
           isLinearTopLevel && phaseNodes.some((n) => n.id === nodeDependency);
         if (!knownNodeIds.has(nodeDependency) && !isIntraLinearPrev) {
@@ -982,7 +996,7 @@ function normalizeWorkflowTemplate(
         gates,
         rawNode.id,
         new Set([
-          ...rawNode.dependsOn,
+          ...nodeDependsOn,
           ...inputs.map((input) => input.fromNodeId),
         ]),
       );
@@ -996,9 +1010,10 @@ function normalizeWorkflowTemplate(
         inputs,
         outputs,
         gates,
-        dependsOn: rawNode.dependsOn,
+        dependsOn: nodeDependsOn,
         ...(rawNode.docKey ? { docKey: rawNode.docKey } : {}),
         ...(rawNode.expectedDoc ? { expectedDoc: rawNode.expectedDoc } : {}),
+        ...(rawNode.overrideDriver ? { overrideDriver: rawNode.overrideDriver } : {}),
         ...(rawNode.overrideModel ? { overrideModel: rawNode.overrideModel } : {}),
         ...(rawNode.overrideEffort ? { overrideEffort: rawNode.overrideEffort } : {}),
         ...(rawNode.overridePrompt ? { overridePrompt: rawNode.overridePrompt } : {}),
@@ -1011,6 +1026,13 @@ function normalizeWorkflowTemplate(
           : {}),
         ...(rawNode.requires?.length
           ? { requires: [...rawNode.requires] }
+          : {}),
+        ...(rawNode.writeScope?.length
+          ? { writeScope: [...rawNode.writeScope] }
+          : {}),
+        ...(rawNode.merge !== undefined ? { merge: rawNode.merge } : {}),
+        ...(rawNode.fallbackPolicy
+          ? { fallbackPolicy: rawNode.fallbackPolicy }
           : {}),
       });
     }

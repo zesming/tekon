@@ -10,12 +10,16 @@ import { commandHelp } from './commands/help.js';
 import { commandDoctor } from './commands/doctor.js';
 import { commandHandoff } from './commands/handoff.js';
 import { commandInit } from './commands/init.js';
+import { commandMcp } from './commands/mcp.js';
+import { commandProject } from './commands/project.js';
 import { commandReview } from './commands/review.js';
 import { commandRole } from './commands/role.js';
 import { commandRun } from './commands/run.js';
+import { commandSkill } from './commands/skill.js';
 import { commandClean } from './commands/clean.js';
 import { commandLog, commandStatus } from './commands/status.js';
 import { commandProvider } from './commands/provider.js';
+import { commandToken } from './commands/token.js';
 import { commandUi, commandUpdate } from './commands/ui.js';
 import { commandConstraints, commandWorkflow } from './commands/workflow.js';
 import { getVersion } from './lib/utils.js';
@@ -35,6 +39,18 @@ interface CommandMeta {
 const COMMANDS: CommandMeta[] = [
   // 项目管理
   { name: 'init', description: '初始化 Tekon 项目', group: '项目管理' },
+  { name: 'project', description: '管理本地 Hub 注册的多项目仓库', group: '项目管理', subcommands: [
+    { name: 'add', description: '注册本地 Git 仓库到 Hub' },
+    { name: 'list', description: '列出 Hub 中已注册的项目及健康状态' },
+    { name: 'rename', description: '重命名项目' },
+    { name: 'rebind', description: '重新绑定项目目录并刷新仓库指纹' },
+    { name: 'remove', description: '从 Hub 移除项目注册' },
+  ] },
+  { name: 'token', description: '管理分级可吊销访问令牌（read/operate/approve/admin）', group: '项目管理', subcommands: [
+    { name: 'create', description: '签发限定范围和项目的访问令牌' },
+    { name: 'list', description: '列出令牌主体与状态' },
+    { name: 'revoke', description: '吊销指定令牌主体' },
+  ] },
   { name: 'draft', description: '创建和管理需求草案', group: '项目管理', subcommands: [
     { name: 'new', description: '创建新的需求草案' },
     { name: 'shape', description: '快速生成需求草案' },
@@ -65,11 +81,22 @@ const COMMANDS: CommandMeta[] = [
     { name: 'select', description: '为需求选择合适的工作流' },
     { name: 'preflight', description: '检查工作流门的命令可用性' },
   ] },
-  { name: 'role', description: '管理角色定义', group: '工作流与角色', subcommands: [
+  { name: 'role', description: '管理角色定义（支持全局与项目级）', group: '工作流与角色', subcommands: [
     { name: 'list', description: '列出所有角色' },
     { name: 'show', description: '查看角色详情' },
     { name: 'path', description: '显示角色目录路径' },
-    { name: 'create', description: '从内置角色复制创建自定义角色' },
+    { name: 'create', description: '从内置角色复制或使用 --global 创建全局角色' },
+  ] },
+  { name: 'skill', description: '管理 L1 全局 Skill 库（~/.tekon/skills/）', group: '工作流与角色', subcommands: [
+    { name: 'add', description: '从本地目录安全安装 Skill' },
+    { name: 'list', description: '列出已安装的全局 Skill 与锁文件状态' },
+    { name: 'remove', description: '卸载全局 Skill' },
+  ] },
+  { name: 'mcp', description: '管理 L1 受信任 MCP Server 注册表', group: '工作流与角色', subcommands: [
+    { name: 'add', description: '注册受信任 stdio MCP Server' },
+    { name: 'list', description: '列出已注册 MCP Server' },
+    { name: 'remove', description: '移除 MCP Server' },
+    { name: 'doctor', description: '体检 MCP 命令与环境变量可用性' },
   ] },
   { name: 'constraints', description: '查看 Tekon 约束配置', group: '工作流与角色', subcommands: [
     { name: 'show', description: '显示约束配置内容' },
@@ -133,6 +160,14 @@ export async function runCli(
       case 'init':
         await commandInit(rest, io);
         return 0;
+      case 'project':
+        return await commandProject(rest, io);
+      case 'token':
+        return await commandToken(rest, io);
+      case 'skill':
+        return await commandSkill(rest, io);
+      case 'mcp':
+        return await commandMcp(rest, io);
       case 'run':
         return await commandRun(rest, io);
       case 'draft':

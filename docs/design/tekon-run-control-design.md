@@ -1,10 +1,10 @@
 # Tekon Web 发起与运行控制设计
 
-2026-12-29 · 适用 `v0.43.0`（当前版本以根 `package.json` 为准）· [文档总索引](../README.md) · [现行产品范围](../product/tekon-current-product-scope.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [操作手册](../manual/tekon-user-manual.md)
+2026-12-29 · 适用 `v0.44.0`（当前版本以根 `package.json` 为准）· [文档总索引](../README.md) · [现行产品范围](../product/tekon-current-product-scope.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [操作手册](../manual/tekon-user-manual.md)
 
 ## 1. 页面与信息责任
 
-Web 端以 **Semi Design 浅色/深色双主题多 Agent 工作台**为主入口（支持正常 760px / 宽 1080px / 全宽 100% 三档内容宽度、窄屏自动收窄零横溢、顶部默认收起可切换右侧竖向的进度轨、带品牌图标的本机 Agent 级联选择器、纯 React 安全 Markdown 渲染、文档/上下文右侧抽屉以及跨 Agent 外部交接卡片）。旧 `/sessions/*` 与 `/advanced/*` 路由平滑重定向至主工作台，底层同时保留全部受控交付、Approvals、Delivery、Config、Eval 能力；相同运行的控制共用 RunControls，Run/Session 恢复提示以同一服务端快照为准。
+Web 端以 **Semi Design 浅色/深色双主题多项目 Hub 工作台**为主入口（支持左下角多仓库切换与注册、正常 760px / 宽 1080px / 全宽 100% 三档内容宽度、窄屏自动收窄零横溢、顶部默认收起可切换右侧竖向的进度轨、带品牌图标的本机 Agent 级联选择器、5 页签设置面板 [工作流/角色/Agent/工具/令牌]、纯 React 安全 Markdown 渲染、截断 NDJSON 日志友好格式化、工作区 Code Diff 行级批注打回与 IDE/终端逃生舱、熔断器状态横幅以及跨 Agent 外部交接卡片）。旧 `/sessions/*` 与 `/advanced/*` 路由平滑重定向至主工作台，底层同时保留全部受控交付、Approvals、Delivery、Config、Eval 能力；相同运行的控制共用 RunControls，Run/Session 恢复提示以同一服务端快照为准。
 
 用户应能判断三件事：请求是否被受理、运行当前实际状态、下一步能做什么。按钮回执、领域状态和进程退出证据分别呈现，不用 Toast 推导执行已经开始或已停止。
 
@@ -46,6 +46,6 @@ Session feed 是可实时刷新的观察投影，首连/重连与治理事件触
 
 ## 5. 演进边界
 
-本设计沿用现有服务端领域状态、Job 机制与会话鉴权 RPC，不新增并行取消状态体系。后续面向标准 ADE 的工作区 Code Diff 审阅器（含行级批注打回）、一键 IDE/终端逃生舱（`M1a`）、响应式移动 PWA / IM 随身控制面（`M1b`）与运行中流式 steer（`M3`）见 [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)。历史原型与旧 Web 架构草案已归并并移出工作树，需要时从 Git 历史检索。
+本设计沿用现有服务端领域状态、Job 机制与统一 Principal 鉴权 RPC，不新增并行取消状态体系。M1a 已落地多项目切换、Code Diff 行级批注打回、IDE/终端逃生舱、熔断横幅与工具/令牌管理界面；后续响应式移动 PWA / IM 随身控制面（`M1b`）、跨设备 Worker 视图（`M2`）与运行中流式 steer（`M3`）见 [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)。历史原型与旧 Web 架构草案已归并并移出工作树，需要时从 Git 历史检索。
 
-本设计的验证入口是[正式审阅索引](../reviews/current.md)：v0.41–v0.43 真实工作台验收以及 R26/R27 视口与交互证据可从索引进入。视口与键盘要求描述应验证的行为，不代表每个浏览器、读屏、操作系统或生产负载已通过验收。
+本设计的验证入口是[正式审阅索引](../reviews/current.md)：v0.41–v0.44 真实工作台验收以及 R26/R27 视口与交互证据可从索引进入。视口与键盘要求描述应验证的行为，不代表每个浏览器、读屏、操作系统或生产负载已通过验收。

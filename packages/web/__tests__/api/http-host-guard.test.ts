@@ -48,7 +48,7 @@ function send(
   });
 }
 
-const listProjects = { path: 'project.list' };
+const listProjects = { path: 'project.health', input: {} };
 
 describe('web server request host guard', () => {
   it('answers local hosts on any port', async () => {

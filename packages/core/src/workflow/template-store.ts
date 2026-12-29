@@ -43,6 +43,7 @@ export interface LinearWorkflowNodeInput {
   workspace?: NodeWorkspace;
   docKey?: string;
   expectedDoc?: string;
+  overrideDriver?: string;
   overrideModel?: string;
   overrideEffort?: string;
   overridePrompt?: string;
@@ -50,6 +51,10 @@ export interface LinearWorkflowNodeInput {
   confirmAfter?: boolean;
   executionTarget?: NodeExecutionTarget;
   requires?: string[];
+  dependsOn?: string[];
+  writeScope?: string[];
+  merge?: boolean;
+  fallbackPolicy?: 'cross_provider' | 'same_provider' | 'pin' | 'ask';
 }
 
 export interface LinearWorkflowRecord {
@@ -69,6 +74,7 @@ export interface WorkflowStoreContext {
 
 const GENERAL_BUILT_IN_TEMPLATE_IDS = new Set([
   'deep-research',
+  'devflow',
   'quick-dev',
 ]);
 
@@ -92,6 +98,14 @@ function toLinearRecord(
   meta: { builtIn: boolean; overridden: boolean },
 ): LinearWorkflowRecord {
   const flatNodes = template.phases.flatMap((p) => p.nodes);
+  // SF-04: Only treat as explicit DAG when non-linear dependencies, writeScope, or merge exist
+  // (pure linear chains like quick-dev keep dependsOn omitted so UI reorder/delete never breaks!).
+  const hasNonLinearDag = flatNodes.some((n, idx) => {
+    if ((n.writeScope?.length ?? 0) > 0 || n.merge === true) return true;
+    if (idx === 0) return n.dependsOn.length > 0;
+    const prevId = flatNodes[idx - 1]!.id;
+    return n.dependsOn.length > 0 && !(n.dependsOn.length === 1 && n.dependsOn[0] === prevId);
+  });
   return {
     id: template.id,
     name: template.name,
@@ -109,6 +123,7 @@ function toLinearRecord(
       workspace: n.workspace,
       docKey: n.docKey ?? n.outputs[0]?.type ?? `step-${idx + 1}`,
       expectedDoc: n.expectedDoc ?? n.outputs[0]?.type ?? '',
+      overrideDriver: n.overrideDriver ?? '',
       overrideModel: n.overrideModel ?? '',
       overrideEffort: n.overrideEffort ?? '',
       overridePrompt: n.overridePrompt ?? n.prompt ?? '',
@@ -117,6 +132,10 @@ function toLinearRecord(
         n.confirmAfter ?? n.gates.some((g) => g.type === 'human'),
       ...(n.executionTarget ? { executionTarget: n.executionTarget } : {}),
       ...(n.requires?.length ? { requires: [...n.requires] } : {}),
+      ...(hasNonLinearDag ? { dependsOn: [...n.dependsOn] } : {}),
+      ...(n.writeScope?.length ? { writeScope: [...n.writeScope] } : {}),
+      ...(n.merge !== undefined ? { merge: n.merge } : {}),
+      ...(n.fallbackPolicy ? { fallbackPolicy: n.fallbackPolicy } : {}),
     })),
   };
 }
@@ -150,6 +169,9 @@ function serializeLinearWorkflowYaml(input: {
         ...(n.contextMode ? { contextMode: n.contextMode } : {}),
         ...(docKey ? { docKey } : {}),
         ...(n.expectedDoc?.trim() ? { expectedDoc: n.expectedDoc.trim() } : {}),
+        ...(n.overrideDriver?.trim()
+          ? { overrideDriver: n.overrideDriver.trim() }
+          : {}),
         ...(n.overrideModel?.trim()
           ? { overrideModel: n.overrideModel.trim() }
           : {}),
@@ -162,6 +184,10 @@ function serializeLinearWorkflowYaml(input: {
         ...(n.confirmAfter ? { confirmAfter: true } : {}),
         ...(n.executionTarget ? { executionTarget: n.executionTarget } : {}),
         ...(n.requires?.length ? { requires: [...n.requires] } : {}),
+        ...(n.dependsOn !== undefined ? { dependsOn: [...n.dependsOn] } : {}),
+        ...(n.writeScope?.length ? { writeScope: [...n.writeScope] } : {}),
+        ...(n.merge !== undefined ? { merge: n.merge } : {}),
+        ...(n.fallbackPolicy ? { fallbackPolicy: n.fallbackPolicy } : {}),
       };
     }),
   };
@@ -234,15 +260,17 @@ export function listLinearWorkflows(
   }
 
   return records.sort((a, b) => {
-    // General built-in first (deep-research, quick-dev), then custom, then delivery
+    // General built-in first (deep-research, devflow, quick-dev), then custom, then delivery
     const rank = (r: LinearWorkflowRecord) =>
       r.id === 'deep-research'
         ? 0
-        : r.id === 'quick-dev'
+        : r.id === 'devflow'
           ? 1
-          : r.category === 'general'
+          : r.id === 'quick-dev'
             ? 2
-            : 3;
+            : r.category === 'general'
+              ? 3
+              : 4;
     const diff = rank(a) - rank(b);
     return diff !== 0 ? diff : a.name.localeCompare(b.name, 'zh-CN');
   });

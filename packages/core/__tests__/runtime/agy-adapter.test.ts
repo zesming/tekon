@@ -54,8 +54,8 @@ describe('agy-adapter', () => {
     expect(roCmd.args).toContain('--effort');
     expect(roCmd.args).toContain('low');
     expect(roCmd.args).toContain('--sandbox');
-    expect(roCmd.args).toContain('--mode');
-    expect(roCmd.args).toContain('plan');
+    expect(roCmd.args).toContain('--settings');
+    expect(roCmd.args).not.toContain('accept-edits');
     expect(roCmd.args).not.toContain('--add-dir');
     expect(roCmd.args.some((a) => a.startsWith('-p='))).toBe(false);
     expect(JSON.parse(roCmd.stdin!)).toEqual({
@@ -107,7 +107,7 @@ describe('agy-adapter', () => {
       addDir: '/repo/.tekon/runs/r1/n4',
     });
     expect(roSnapshotCmd.args).toContain('--sandbox');
-    expect(roSnapshotCmd.args).toContain('plan');
+    expect(roSnapshotCmd.args).toContain('--settings');
     expect(roSnapshotCmd.args).not.toContain('accept-edits');
     expect(roSnapshotCmd.args).not.toContain('--add-dir');
   });

@@ -309,16 +309,38 @@ function extractAgyRecord(obj: Record<string, unknown>): ParsedProviderStdout {
   if (typeof obj.conversation_id === 'string' && obj.conversation_id) {
     out.providerThreadId = obj.conversation_id;
   }
+  const deniedActions = Array.isArray(obj.denied_actions)
+    ? obj.denied_actions
+        .map((item) => {
+          if (item && typeof item === 'object') {
+            const rec = item as Record<string, unknown>;
+            return String(rec.display_name ?? rec.action ?? '').trim();
+          }
+          return typeof item === 'string' ? item.trim() : '';
+        })
+        .filter(Boolean)
+    : [];
+  const responseText = typeof obj.response === 'string' ? obj.response.trim() : '';
+  const numTurns = typeof obj.num_turns === 'number' ? obj.num_turns : undefined;
   const isError =
     typeof obj.status === 'string' && obj.status.toUpperCase() !== 'SUCCESS';
+  const abortedByDenial =
+    deniedActions.length > 0 &&
+    (!responseText ||
+      ((numTurns === undefined || numTurns <= 1) &&
+        responseText.length < 500 &&
+        !responseText.includes('```tekon-handoff')));
+
   if (isError) {
     const errMsg =
       (typeof obj.error === 'string' && obj.error.trim()) ||
-      (typeof obj.response === 'string' && obj.response.trim()) ||
+      responseText ||
       `AGY status: ${obj.status}`;
     out.protocolError = errMsg;
-  } else if (typeof obj.response === 'string' && obj.response.trim()) {
-    out.assistantText = obj.response.trim();
+  } else if (abortedByDenial) {
+    out.protocolError = `AGY_ACTION_DENIED: 无头模式自动拒绝了工具权限（${deniedActions.join(', ')}），节点未能完成完整输出。`;
+  } else if (responseText) {
+    out.assistantText = responseText;
   }
   const usage = obj.usage as Record<string, unknown> | undefined;
   if (usage && typeof usage === 'object') {

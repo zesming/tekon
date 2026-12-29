@@ -1,6 +1,6 @@
 import type { TekonDatabase } from './connection.js';
 
-const WORK_USABLE_SCHEMA_VERSION = 9;
+const WORK_USABLE_SCHEMA_VERSION = 10;
 
 function assertIntegrityOk(db: TekonDatabase): void {
   const rows = db.pragma('integrity_check') as unknown;
@@ -571,6 +571,90 @@ export function migrateDatabase(db: TekonDatabase): void {
     addColumnIfMissing(db, 'role_sessions', 'invalidated', 'integer not null default 0');
 
     addColumnIfMissing(db, 'task_context_entries', 'attempt_generation', 'integer not null default 1');
+
+    // v10 (M1a): 审计主体归因、节点级 DAG/容灾/绑定元信息、Diff 审阅批次与行级批注、逃生舱人工改动保护
+    db.exec(`
+      create table if not exists diff_review_batches (
+        id text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        target_node_id text not null,
+        scope_kind text not null,
+        base_sha text not null,
+        head_sha text not null,
+        live_digest text,
+        action text not null,
+        summary_note text,
+        content_sha256 text not null,
+        idempotency_key text,
+        principal_id text,
+        expected_decision_version integer,
+        triggered_attempt_generation integer,
+        created_at text not null
+      );
+      create index if not exists idx_diff_review_batches_run
+        on diff_review_batches(run_id, created_at);
+      create unique index if not exists idx_diff_review_batches_idem
+        on diff_review_batches(run_id, idempotency_key)
+        where idempotency_key is not null;
+
+      create table if not exists diff_review_comments (
+        id text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        batch_id text references diff_review_batches(id) on delete set null,
+        principal_id text,
+        scope_kind text not null,
+        node_id text,
+        base_sha text not null,
+        head_sha text not null,
+        live_digest text,
+        file_path text not null,
+        side text not null,
+        start_line integer not null,
+        end_line integer not null,
+        snippet_redacted text not null,
+        snippet_sha256 text not null,
+        body text not null,
+        status text not null default 'draft',
+        migrated_start_line integer,
+        migrated_end_line integer,
+        created_at text not null,
+        updated_at text not null
+      );
+      create index if not exists idx_diff_review_comments_run
+        on diff_review_comments(run_id, status, file_path);
+    `);
+
+    addColumnIfMissing(db, 'audit_events', 'principal_id', 'text');
+    addColumnIfMissing(db, 'audit_events', 'principal_kind', 'text');
+
+    addColumnIfMissing(db, 'nodes', 'pause_reason', 'text');
+    addColumnIfMissing(db, 'nodes', 'decision_version', 'integer not null default 0');
+    addColumnIfMissing(db, 'nodes', 'write_scope_json', "text not null default '[]'");
+    addColumnIfMissing(db, 'nodes', 'is_merge_node', 'integer not null default 0');
+    addColumnIfMissing(db, 'nodes', 'branch_name', 'text');
+    addColumnIfMissing(db, 'nodes', 'commit_sha', 'text');
+    addColumnIfMissing(db, 'nodes', 'override_driver', 'text');
+    addColumnIfMissing(db, 'nodes', 'binding_sources_json', 'text');
+    addColumnIfMissing(db, 'nodes', 'fallback_policy', 'text');
+    addColumnIfMissing(db, 'nodes', 'fallback_state_json', 'text');
+
+    addColumnIfMissing(db, 'execution_attempts', 'fallback_of_attempt_id', 'text');
+    addColumnIfMissing(db, 'execution_attempts', 'fallback_reason', 'text');
+    addColumnIfMissing(db, 'execution_attempts', 'failure_diff_path', 'text');
+    addColumnIfMissing(db, 'execution_attempts', 'failure_diff_sha256', 'text');
+    addColumnIfMissing(db, 'execution_attempts', 'diagnostic_code', 'text');
+
+    addColumnIfMissing(db, 'worktree_leases', 'lease_kind', "text not null default 'node'");
+    addColumnIfMissing(db, 'worktree_leases', 'opened_at', 'text');
+    addColumnIfMissing(db, 'worktree_leases', 'opened_tree_digest', 'text');
+    addColumnIfMissing(db, 'worktree_leases', 'human_touched', 'integer not null default 0');
+
+    addColumnIfMissing(db, 'workflow_instances', 'merge_conflict_json', 'text');
+    addColumnIfMissing(db, 'workflow_instances', 'probe_catalog_sha256', 'text');
+    addColumnIfMissing(db, 'workflow_instances', 'probe_catalog_at', 'text');
+
+    addColumnIfMissing(db, 'blueprint_versions', 'probe_catalog_json', 'text');
+    addColumnIfMissing(db, 'blueprint_versions', 'probe_catalog_sha256', 'text');
 
     db.prepare(
       'insert or ignore into schema_migrations (version, applied_at) values (?, ?)',

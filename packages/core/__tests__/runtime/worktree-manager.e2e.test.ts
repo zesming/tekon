@@ -69,8 +69,19 @@ describe('worktree manager e2e', () => {
 
     expect(await manager.listLeases('run_1')).toHaveLength(2);
 
+    // MF-13: Even when git has `status.showUntrackedFiles=no`, BOTH releaseLease() and cleanupRun()
+    // MUST detect untracked human files via `-uall -z` and preserve the dirty `first` worktree
+    // (while `cleanupRun` safely removes the clean `second` worktree)!
+    execFileSync('git', ['config', 'status.showUntrackedFiles', 'no'], { cwd: repoPath });
     await manager.releaseLease(first.id);
-    await manager.releaseLease(second.id);
+    expect(existsSync(first.worktreePath)).toBe(true);
+    await manager.cleanupRun('run_1', repoPath);
+    expect(existsSync(first.worktreePath)).toBe(true);
+    expect(existsSync(second.worktreePath)).toBe(false);
+    expect(readFileSync(join(first.worktreePath, 'feature.txt'), 'utf8')).toBe('rd only');
+
+    // Explicit `{ force: true }` still removes the dirty worktree when requested
+    await manager.releaseLease(first.id, { force: true });
     await manager.pruneStaleLeases(repoPath);
 
     expect(existsSync(first.worktreePath)).toBe(false);

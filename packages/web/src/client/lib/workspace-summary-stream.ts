@@ -1,4 +1,5 @@
 import { createSseParser, type StreamConnState } from './session-stream.js';
+import { getRpcProjectId } from './rpc-client.js';
 
 export interface WorkspaceSummaryEvent {
   workspaceId: string;
@@ -53,6 +54,10 @@ export function openWorkspaceSummaryStream(
     const headers: Record<string, string> = { Accept: 'text/event-stream' };
     if (options.token) {
       headers['x-session-token'] = options.token;
+    }
+    const projectId = getRpcProjectId();
+    if (projectId) {
+      headers['x-project-id'] = projectId;
     }
     const url = `/api/workspaces/${encodeURIComponent(
       options.workspaceId,

@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -11,6 +12,7 @@ import {
   createWriteQueue,
   migrateDatabase,
   RunCleanupAuditError,
+  takeoverBranchHasUniqueCommits,
   type RunCleanupCandidate,
   type RunCleanupReport,
 } from '@tekon/core';
@@ -32,6 +34,7 @@ export async function commandClean(argv: string[], io: CliIO): Promise<number> {
       'run-id': { type: 'string' },
       'dry-run': { type: 'boolean', default: false },
       yes: { type: 'boolean', default: false },
+      force: { type: 'boolean', default: false },
     },
     allowPositionals: false,
   });
@@ -84,10 +87,53 @@ export async function commandClean(argv: string[], io: CliIO): Promise<number> {
       return 0;
     }
 
+    const forceClean = args.values.force ?? false;
     let failed = false;
     const lines: string[] = [];
     // One run failing does not stop the others; each gets its own line.
     for (const item of work) {
+      if (!forceClean) {
+        const leases = db
+          .prepare(
+            `select worktree_path, branch_name, base_head, opened_at, human_touched
+             from worktree_leases where run_id = ?`,
+          )
+          .all(item.runId) as Array<{
+          worktree_path: string;
+          branch_name: string;
+          base_head: string | null;
+          opened_at: string | null;
+          human_touched: number | null;
+        }>;
+        const protectedReason = leases
+          .map((l) => {
+            if (l.worktree_path && existsSync(l.worktree_path)) {
+              try {
+                const statusOut = execFileSync('git', ['status', '--porcelain'], {
+                  cwd: l.worktree_path,
+                  encoding: 'utf8',
+                  stdio: ['ignore', 'pipe', 'ignore'],
+                }).trim();
+                if (statusOut) return `未提交修改 (${l.worktree_path})`;
+              } catch {
+                // ignore
+              }
+            }
+            if (l.opened_at || l.human_touched) {
+              if (l.base_head && takeoverBranchHasUniqueCommits(repoPath, l.branch_name, l.base_head)) {
+                return `存在人工接管独有提交 (${l.branch_name})`;
+              }
+            }
+            return null;
+          })
+          .find(Boolean);
+        if (protectedReason) {
+          lines.push(
+            `已保护跳过 ${item.runId}：${protectedReason}（如需强制清理请加 --force）`,
+          );
+          continue;
+        }
+      }
       try {
         const report = await cleanup.clean(item.runId);
         if (report.failures.length > 0) failed = true;

@@ -85,9 +85,16 @@ describe('web http rpc', () => {
       })),
     ).resolves.toEqual({ status: 405 });
 
-    const overview = await rpc<{ project: { id: string } }>(server.url, {
-      path: 'project.overview',
+    const overviewRes = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Session-Token': fixture.sessionToken,
+      },
+      body: JSON.stringify({ path: 'project.overview' }),
     });
+    expect(overviewRes.status).toBe(200);
+    const overview = ((await overviewRes.json()) as { result: { project: { id: string } } }).result;
     expect(overview.project.id).toBe('project_1');
 
     await expect(

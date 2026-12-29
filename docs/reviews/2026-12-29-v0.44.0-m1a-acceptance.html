@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="source-md" content="2026-12-29-v0.44.0-m1a-acceptance.md"/><meta name="source-sha256" content="625ff3460e882ba006c0137239972ba5349b1be143968b2c6728499a96677a91"/><title>Tekon v0.44.0（M1a 本地 ADE 核心闭环）验收与 Codex Astra 联审归档</title><style>body{margin:0;background:#f5f4ef;color:#202b33;font:17px/1.8 system-ui,-apple-system,"Noto Sans CJK SC",sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px 80px}h1,h2,h3{line-height:1.35}h1{border-bottom:3px solid #26756d;padding-bottom:20px}h2{margin-top:2.4em}a{color:#17635c;overflow-wrap:anywhere}code{background:#e8eae4;padding:2px 5px;border-radius:4px;font-size:.88em;overflow-wrap:anywhere}pre{overflow:auto;padding:16px;background:#e8eae4;border-radius:8px}pre code{background:none;padding:0}table{border-collapse:collapse;display:block;overflow:auto;margin:16px 0}td,th{border:1px solid #bdc9c4;padding:10px;text-align:left;min-width:100px}th{background:#e9f1ee}blockquote{border-left:4px solid #26756d;margin:24px 0;padding:0 20px;color:#465b57}footer{margin-top:48px;padding-top:16px;border-top:1px solid #bdc9c4;font-size:13px;color:#5c6b70;overflow-wrap:anywhere}@media(max-width:480px){main{padding:24px 16px}body{font-size:16px}}@media print{body{background:white}main{max-width:none;padding:0}}</style></head><body><main><h1>Tekon v0.44.0（M1a 本地 ADE 核心闭环）验收与 Codex Astra 联审归档</h1>
+<p>验证日期：2026-12-29 · 分支：<code>feat/m1a-ade-core</code> · 适用版本：<code>v0.44.0</code> · <a href="current.md">验收索引</a> · <a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a></p>
+<h2>1. 验收结论与交付摘要</h2>
+<p><strong>验收结论：<code>PASS</code>（Codex <code>gpt-6.3-astra</code> 10 轮独立对抗复审清零：<code>APPROVE</code> / <code>Must Fix: 0</code>；全仓自动化 291/291 文件 3,028 passed + Playwright 10/10；本机真实自举运行 <code>run_4d5fd9d2-56a</code> + 内置浏览器全流程验证通过）。</strong></p>
+<p>M1a 交付了 <a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a> 定义的全部 6 项核心能力（D1–D6）：</p>
+<ol>
+<li>1. <strong>D1 多项目 Hub 与作用域令牌</strong>：<code>~/.tekon/hub/hub.sqlite</code> + Hub 单实例锁 + <code>principals</code> 作用域令牌（<code>read/operate/approve/admin</code>、<code>projectIds</code>、<code>ownerSessionOnly</code>）+ 物理仓库指纹校验 + SSE 定期复核 + <code>tekon project</code> / <code>tekon token</code> CLI + Web 项目切换器与令牌面板。</li>
+<li>2. <strong>D2 统一 L1 工具链（Skills/MCP）与角色 Persona</strong>：<code>~/.tekon/tools/tools.lock.json</code> 锁文件 + 受管目录防逃逸 + 运行时 MCP 准入冻结 + 角色全局/项目双作用域与 Persona 扩展 + 新增 <code>architect</code> 角色与 <code>devflow</code> 模板 + <code>tekon skill</code> / <code>tekon mcp</code> / <code>tekon role --global</code> CLI。</li>
+<li>3. <strong>D3 模型可用性自动容灾与无损脏工作树重置</strong>：熔断器、模型成本倍率门限、429/503/限额容灾执行器、<code>archiveAndResetDirtyWorktree()</code> 字节级严格 UTF-8 校验（保留 BOM 与 POSIX 权限位，拒二进制/软链/非 UTF-8 路径，落盘 <code>0o600</code> <code>.recovery.local.json</code>）以及 <code>releaseLease</code> / <code>cleanupRun</code> 共享 <code>-uall -z</code> 默认脏保护。</li>
+<li>4. <strong>D4 Code Diff 审阅器与 IDE/终端逃生舱</strong>：Schema v10（<code>diff_review_batches</code> / <code>diff_review_comments</code>）、NUL 分隔 Git Diff 解析（含 <code>\t</code> 文件名）、原子批次提交 + 单飞并发互斥 + 返工行号迁移、<code>ownerSessionOnly</code> 本机/SSH 逃生舱、<code>tekon clean</code> 脏/接管保护。</li>
+<li>5. <strong>D5 DAG 并行波次与 Fan-in 确定性合并</strong>：单遍 Glob 静态写域互斥校验、并行 <code>worktree</code> 波次调度、多层 DAG（<code>A -&gt; C -&gt; Merge &lt;- B</code>）延迟提升与冗余祖先裁剪、detached 临时工作树顺序 Fan-in 合并、人工冲突现场保护（<code>MERGE_WORKTREE_DIRTY</code> / <code>MERGE_WORKTREE_EXISTS</code>）与交付前全量祖先复核。</li>
+<li>6. <strong>D6 动态探测投影、5 级绑定与工作台打磨</strong>：脱敏探测目录（剔除未就绪与 <code>dsh-headless</code>）、5 级 Agent 绑定优先级、确定性预分配外部产物 ID（<code>artifact_ext_&lt;taskId&gt;</code>）与事务原子 <code>confirmAfter</code> 检查点、截断 NDJSON 日志友好格式化（<code>trace-format.ts</code>）。</li>
+</ol>
+<h2>2. 验证证据矩阵</h2>
+<table><thead><tr><th>验证维度</th><th>实际命令 / 对象</th><th>结果与关键指标</th></tr></thead><tbody>
+<tr><td>全仓类型检查</td><td><code>pnpm typecheck</code></td><td><strong>3/3 包通过</strong>（<code>@tekon/core</code> / <code>@tekon/cli</code> / <code>@tekon/web</code>，<code>2.7s</code>）</td></tr>
+<tr><td>全仓单元 / API / CLI E2E</td><td><code>pnpm test --run</code></td><td><strong>291/291 文件通过，3,028 passed / 1 skipped</strong>（含 <code>m1a-hub-tools-failover</code>、<code>m1a-diff-dag-binding</code>、<code>m1a-hub-auth-api</code>、<code>m1a-cli.e2e</code>、<code>trace-format</code> 等新增全量用例）</td></tr>
+<tr><td>Chromium Playwright E2E</td><td><code>pnpm --filter @tekon/web test:e2e</code></td><td><strong>10/10 通过</strong>（<code>32.4s</code>，含首次 <code>#token</code> 鉴权、会话刷新、工作台全流程、深浅色与 390px 零横溢）</td></tr>
+<tr><td>独立对抗代码审查</td><td>Codex CLI <code>gpt-6.3-astra</code>（<code>--effort medium</code> / read-only）</td><td><strong>10 轮连续对抗联审收敛：20 Must Fix → 11 → 7 → 3 → 2 → 1 → <code>0</code>（<code>APPROVE</code>）</strong>，覆盖权限绕过、符号链接逃逸、人工修改保护、多层 DAG CAS、外部交接崩溃恢复与并发返工单飞</td></tr>
+<tr><td>真实多端自举运行</td><td><code>run_4d5fd9d2-56a</code>（本机原生 <code>agy</code> + <code>codex</code>）</td><td>通过 Tekon 自身编排完成 M1a 方案自举调研与对抗评审（节点 1 <code>agy</code> <code>674s</code> + 节点 3 <code>codex</code> <code>440s</code>），产生物化方案与实机日志</td></tr>
+<tr><td>内置浏览器全流程验收</td><td>Live M1a Hub UI（<code>http://127.0.0.1:47982</code> / <code>47983</code>）</td><td>0 console error，0 HTTP ≥ 400；覆盖项目切换器（清理 65 条测试污染行并加固测试隔离后仅显干净 1 项目 <code>tekon</code>）、5 页签设置、令牌签发/吊销闭环、深浅色与 390×844 窄屏零横溢、以及历史真实运行日志格式化（实测抓出并修复截断 <code>step_update</code>、<code>item.completed</code> 与 <code>result</code> 事件）</td></tr>
+</tbody></table>
+<h2>3. 适用场景、失败恢复、权限边界与测试缺口</h2>
+<ul>
+<li>- <strong>适用场景</strong>：单机多仓库研发与调研协同、跨 Provider 混排与自动容灾、并行写域隔离开发、本地 Code Diff 行级批注打回及 IDE/终端无缝接管。</li>
+<li>- <strong>失败与恢复边界</strong>：</li>
+</ul>
+<p>  - 脏工作树遇到二进制文件、符号链接、非 UTF-8 路径或内容、人工接管改动或超 2 MiB 上限时，自动容灾按 fail-closed 拒绝重置并保留工作树，需人工介入。   - Fan-in 合并冲突暂停于 <code>merge_conflict</code>，普通 <code>retryNode</code> / <code>reworkFromNode</code> 被显式阻断，须在合并工作树解决并全部 <code>git add</code> 提交后通过冲突恢复入口续接。   - 并发返工单飞锁（<code>inFlightReviewBatches</code>）限定于单个 Hub 进程内；跨进程写冲突仍由 SQLite 事务条件 CAS 兜底。</p>
+<ul>
+<li>- <strong>权限与人工兜底</strong>：</li>
+</ul>
+<p>  - push、创建 PR、合入、上线及权限扩大仍完全保留人工控制；<code>escape.open</code> 与高危配置仅限 <code>ownerSessionOnly</code>；所有项目/角色数据 RPC 统一要求有效 Principal，匿名白名单仅保留 <code>project.health</code>、<code>workflow.list</code>、<code>workflow.plan</code>。</p>
+<ul>
+<li>- <strong>已知测试缺口与后续阶段</strong>：</li>
+</ul>
+<p>  - AGY 只读模式 <code>git diff/log/show *</code> 参数进一步收窄与真实 Provider 沙箱逃逸实测留作后续加固项。   - 跨设备随身控制（QR 配对、响应式移动 PWA、Web Push、飞书 IM 网关）将在 <strong>M1b (<code>v0.45.0</code>)</strong> 交付；跨 OS 网络化 <code>tekon worker</code> 与 L2 工具同步将在 <strong>M2 (<code>v0.46.0</code>)</strong> 交付；通用 ACP 适配器与容器强隔离将在 <strong>M3 (<code>v0.47.0</code>)</strong> 交付。</p><footer>Source: 2026-12-29-v0.44.0-m1a-acceptance.md · SHA-256: <code>625ff3460e882ba006c0137239972ba5349b1be143968b2c6728499a96677a91</code></footer></main></body></html>

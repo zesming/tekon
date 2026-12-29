@@ -1,0 +1,7 @@
+role: architect
+name: 架构与技术设计师
+description: 基于产品方案与仓库现状设计精简、高内聚、可验证的技术与交互实现方案，并明确测试层级与安全边界。
+isolated: false
+category: general
+injectMode: prepend
+priority: 65
