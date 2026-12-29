@@ -10,10 +10,21 @@ import {
 import { useLocation, useNavigate, useParams } from 'react-router';
 import type { z } from 'zod';
 import { useAuth } from '../context/auth-context.js';
-import { rpc, setRpcProjectId } from '../lib/rpc-client.js';
+import {
+  ApiClientError,
+  getRpcProjectId,
+  getRpcSessionToken,
+  rpc,
+  setRpcProjectId,
+} from '../lib/rpc-client.js';
 import { openSessionStream } from '../lib/session-stream.js';
 import { CodeDiffView } from '../components/workbench/CodeDiffView.js';
 import { ProjectSwitcher, type HubProjectItem } from '../components/workbench/HubPanels.js';
+import {
+  NeedsYouInboxModal,
+  performPasskeyStepUp,
+  type NeedsYouInboxItem,
+} from '../components/workbench/AnywherePanels.js';
 import { formatTraceLine } from '../components/workbench/trace-format.js';
 import type {
   agentDiscoverySnapshotSchema,
@@ -147,6 +158,83 @@ function statusLabel(task: TaskDetail): string {
   return '运行中';
 }
 
+export interface BlueprintDraftState {
+  runId: string;
+  baseVersion: number;
+  nodes: BlueprintNode[];
+}
+
+/**
+ * R6-01: Pure blueprint draft reconciliation across `review -> planning -> review`:
+ * - While NOT in `paused/blueprint_review/review`, clear any stale pre-replan draft.
+ * - When entering `review`, initialize draft + `baseVersion` atomically from the new blueprint.
+ * - While remaining in `review` for the same `runId`, preserve the user's in-progress edits.
+ */
+export function reconcileBlueprintDraft(
+  prev: BlueprintDraftState | null,
+  task: Pick<TaskDetail, 'runId' | 'status' | 'pauseReason' | 'blueprintStatus' | 'decisionVersion' | 'blueprint'>,
+): BlueprintDraftState | null {
+  const isReviewable =
+    task.status === 'paused' &&
+    task.pauseReason === 'blueprint_review' &&
+    task.blueprintStatus === 'review' &&
+    Boolean(task.blueprint?.nodes && task.blueprint.nodes.length > 0);
+  if (!isReviewable) {
+    return null;
+  }
+  if (prev && prev.runId === task.runId && prev.nodes.length > 0) {
+    return prev;
+  }
+  return {
+    runId: task.runId,
+    baseVersion: task.decisionVersion,
+    nodes: task.blueprint!.nodes.map((n) => ({ ...n })),
+  };
+}
+
+export interface HandoffEvidenceFileDraft {
+  title: string;
+  filename: string;
+  mimeType: string;
+  base64: string;
+  sizeBytes: number;
+}
+
+/**
+ * R7-02: Reads handoff evidence files asynchronously while continuously checking that
+ * (authContextGen, runId, handoffRequestId) still match the context that initiated the upload.
+ * Returns null if the context changed mid-read so stale files can NEVER pollute another task/identity.
+ */
+export async function readHandoffEvidenceGuarded(
+  files: ReadonlyArray<{ name: string; type?: string; size: number; arrayBuffer: () => Promise<ArrayBuffer> }>,
+  isStillCurrent: () => boolean,
+  onNotify: (msg: string) => void,
+): Promise<HandoffEvidenceFileDraft[] | null> {
+  const loaded: HandoffEvidenceFileDraft[] = [];
+  for (const file of files) {
+    if (!isStillCurrent()) return null;
+    if (file.size > 10 * 1024 * 1024) {
+      onNotify(`证据文件 ${file.name} 超过 Web 单文件 10MB 限制，大文件请使用 tekon handoff submit`);
+      continue;
+    }
+    const buf = await file.arrayBuffer();
+    if (!isStillCurrent()) return null;
+    const bytes = new Uint8Array(buf);
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 1) {
+      binary += String.fromCharCode(bytes[i]!);
+    }
+    loaded.push({
+      title: file.name,
+      filename: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      base64: btoa(binary),
+      sizeBytes: file.size,
+    });
+  }
+  return isStillCurrent() ? loaded : null;
+}
+
 export function WorkbenchPage() {
   const { runId: routeRunId, tab: routeSettingsTab } = useParams<{
     runId?: string;
@@ -161,7 +249,8 @@ export function WorkbenchPage() {
     routeSettingsTab === 'roles' ||
     routeSettingsTab === 'agents' ||
     routeSettingsTab === 'tools' ||
-    routeSettingsTab === 'tokens'
+    routeSettingsTab === 'tokens' ||
+    routeSettingsTab === 'anywhere'
       ? routeSettingsTab
       : 'workflows';
 
@@ -179,6 +268,7 @@ export function WorkbenchPage() {
     name: 'workspace',
     path: '',
   });
+  const [contextEpoch, setContextEpoch] = useState(0);
   const [hubProjects, setHubProjects] = useState<HubProjectItem[]>([]);
   const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
     try {
@@ -193,6 +283,11 @@ export function WorkbenchPage() {
     return null;
   });
   const [diffOpen, setDiffOpen] = useState(false);
+  const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxItems, setInboxItems] = useState<NeedsYouInboxItem[]>([]);
+  const [inboxPartialErrors, setInboxPartialErrors] = useState(0);
+  const [inboxLoading, setInboxLoading] = useState(false);
+  const inboxReqSeqRef = useRef(0);
 
   // ── Catalog & Tasks ──
   const [agentsSnapshot, setAgentsSnapshot] = useState<AgentSnapshot | null>(null);
@@ -209,12 +304,22 @@ export function WorkbenchPage() {
   routeRunIdRef.current = routeRunId ?? null;
   const activeTaskRef = useRef<TaskDetail | null>(activeTask);
   activeTaskRef.current = activeTask;
+  const activeHandoffRequestIdRef = useRef<string | null>(null);
+  // R3-08 + R6-04: Monotonic identity/project generation guards covering ALL async reads & mutations!
+  const authContextGenRef = useRef(0);
+  const authTokenGenRef = useRef(0);
+  const catalogReqSeqRef = useRef(0);
+  const projectsReqSeqRef = useRef(0);
+  const prefsReqSeqRef = useRef(0);
+  const agentRefreshSeqRef = useRef(0);
 
   // Only expose detail & actions when loaded task strictly matches current route runId
   const currentTask =
     routeRunId && activeTask && activeTask.runId === routeRunId
       ? activeTask
       : null;
+  const activeHandoffRequestId = currentTask?.activeHandoff?.task.requestId ?? null;
+  activeHandoffRequestIdRef.current = activeHandoffRequestId;
 
   // ── UI Overlays & Drawers ──
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -247,7 +352,31 @@ export function WorkbenchPage() {
   const [retryOverrides, setRetryOverrides] = useState<
     Record<string, { driver: string; model: string; effort: string }>
   >({});
-  const [bpDraft, setBpDraft] = useState<BlueprintNode[] | null>(null);
+  // R6-01: Unified blueprint draft state binding (runId, baseVersion, nodes) together!
+  const [bpDraftState, setBpDraftState] = useState<BlueprintDraftState | null>(null);
+  const bpDraft =
+    bpDraftState && currentTask && bpDraftState.runId === currentTask.runId
+      ? bpDraftState.nodes
+      : null;
+  const setBpDraft = useCallback(
+    (updater: (prev: BlueprintNode[] | null) => BlueprintNode[] | null) => {
+      setBpDraftState((prev) => {
+        const runId = prev?.runId ?? activeTaskRef.current?.runId;
+        if (!runId) return null;
+        const nextNodes = updater(prev && prev.runId === runId ? prev.nodes : null);
+        if (!nextNodes) return null;
+        return {
+          runId,
+          baseVersion:
+            prev && prev.runId === runId
+              ? prev.baseVersion
+              : (activeTaskRef.current?.decisionVersion ?? 0),
+          nodes: nextNodes,
+        };
+      });
+    },
+    [],
+  );
   const [bpReplanHint, setBpReplanHint] = useState('');
   const [bpSaveName, setBpSaveName] = useState('');
   const [bpSaveOpen, setBpSaveOpen] = useState(false);
@@ -314,6 +443,8 @@ export function WorkbenchPage() {
 
   // ── Data Loaders ──
   const loadCatalog = useCallback(async () => {
+    const gen = authContextGenRef.current;
+    const seq = ++catalogReqSeqRef.current;
     try {
       const [prefRes, agentRes, roleRes, wfRes] = await Promise.all([
         rpc.call('prefs.get'),
@@ -321,6 +452,8 @@ export function WorkbenchPage() {
         rpc.call('role.listDetailed', {}),
         rpc.call('workflow.listDetailed', {}),
       ]);
+      // R6-04: Drop stale catalog responses after project/identity switch!
+      if (gen !== authContextGenRef.current || seq !== catalogReqSeqRef.current) return;
       setWorkspace(prefRes.workspace);
       setPrefs(prefRes.prefs);
       setAgentsSnapshot(agentRes);
@@ -332,20 +465,27 @@ export function WorkbenchPage() {
         return wfRes.workflows[0]?.id ?? '__dynamic__';
       });
     } catch (err) {
-      notify(err instanceof Error ? err.message : '加载配置失败');
+      if (gen === authContextGenRef.current && seq === catalogReqSeqRef.current) {
+        notify(err instanceof Error ? err.message : '加载配置失败');
+      }
     }
   }, [notify]);
 
+  const taskListReqSeqRef = useRef(0);
   const refreshTaskList = useCallback(async () => {
+    const seq = ++taskListReqSeqRef.current;
     try {
       const res = await rpc.call('task.list', {
         filter: taskFilter,
         q: searchQuery.trim() || undefined,
       });
+      if (seq !== taskListReqSeqRef.current) return;
       setWorkspace(res.workspace);
       setTasks(res.tasks);
     } catch {
-      // keep existing list
+      if (seq === taskListReqSeqRef.current) {
+        setTasks([]);
+      }
     }
   }, [taskFilter, searchQuery]);
 
@@ -361,20 +501,8 @@ export function WorkbenchPage() {
       setLoadingTask(false);
       setActiveTask(res.task);
       setFollowUpRoleId((prev) => prev || res.task.lastRoleId || res.task.nodes[res.task.nodes.length - 1]?.role || '');
-      if (res.task.blueprint?.nodes) {
-        setBpDraft((prev) => {
-          if (
-            prev &&
-            prev.length > 0 &&
-            res.task.status === 'paused' &&
-            res.task.pauseReason === 'blueprint_review' &&
-            res.task.blueprintStatus === 'review'
-          ) {
-            return prev;
-          }
-          return res.task.blueprint!.nodes.map((n) => ({ ...n }));
-        });
-      }
+      // R6-01: Clear stale draft during `planning` and atomically hydrate new blueprint upon entering `review`!
+      setBpDraftState((prev) => reconcileBlueprintDraft(prev, res.task));
     } catch (err) {
       if (seq === activeTaskReqSeqRef.current && routeRunIdRef.current === runId) {
         const msg = err instanceof Error ? err.message : '加载任务详情失败';
@@ -398,8 +526,12 @@ export function WorkbenchPage() {
   }, []);
 
   const loadHubProjects = useCallback(async () => {
+    const tokenGen = authTokenGenRef.current;
+    const seq = ++projectsReqSeqRef.current;
     try {
       const res = await rpc.call('hub.listProjects', { refresh: false });
+      // R6-04: Drop stale project lists from an older identity before touching global rpcProjectId!
+      if (tokenGen !== authTokenGenRef.current || seq !== projectsReqSeqRef.current) return;
       setHubProjects(res.projects);
       setActiveProjectId((prev) => {
         const next =
@@ -426,23 +558,128 @@ export function WorkbenchPage() {
       setActiveTask(null);
       setDiffOpen(false);
       navigate('/');
-      void loadCatalog();
-      void refreshTaskList();
     },
-    [navigate, loadCatalog, refreshTaskList],
+    [navigate],
   );
 
-  useEffect(() => {
-    void loadHubProjects();
-  }, [loadHubProjects, token]);
+  const refreshInbox = useCallback(async () => {
+    const seq = ++inboxReqSeqRef.current;
+    setInboxLoading(true);
+    try {
+      const res = await rpc.call('inbox.list');
+      if (seq !== inboxReqSeqRef.current) return;
+      setInboxItems(res.items);
+      setInboxPartialErrors(res.partialErrors ?? 0);
+    } catch {
+      if (seq === inboxReqSeqRef.current) {
+        setInboxItems([]);
+        setInboxPartialErrors(1);
+      }
+    } finally {
+      if (seq === inboxReqSeqRef.current) {
+        setInboxLoading(false);
+      }
+    }
+  }, []);
 
   useEffect(() => {
+    // SF-B7 + R6-04: Advance token generation & clear previous principal's inbox/projects immediately on token change
+    authTokenGenRef.current += 1;
+    projectsReqSeqRef.current += 1;
+    setHubProjects([]);
+    setInboxItems([]);
+    setInboxPartialErrors(0);
+    void loadHubProjects();
+    void refreshInbox();
+    // SF-B9: Surface any pairing failure message captured during startup
+    try {
+      const pairErr = sessionStorage.getItem('tekon.pairError');
+      if (pairErr) {
+        sessionStorage.removeItem('tekon.pairError');
+        notify(pairErr);
+      }
+    } catch {
+      // ignore
+    }
+    return () => {
+      authTokenGenRef.current += 1;
+    };
+  }, [loadHubProjects, refreshInbox, token, notify]);
+
+  // Support M1b IM & Web Push deep-link: `/?project=<id>&task=<runId>`
+  useEffect(() => {
+    const sp = new URLSearchParams(location.search);
+    const deepProject = sp.get('project')?.trim();
+    const deepTask = sp.get('task')?.trim();
+    if (!deepProject && !deepTask) return;
+    if (deepProject && deepProject !== activeProjectId) {
+      setActiveProjectId(deepProject);
+      setRpcProjectId(deepProject);
+      try {
+        localStorage.setItem('tekon.workbench.projectId', deepProject);
+      } catch {
+        // ignore
+      }
+    }
+    if (deepTask) {
+      navigate(`/tasks/${encodeURIComponent(deepTask)}`, { replace: true });
+    }
+  }, [location.search, activeProjectId, navigate]);
+
+  // R4-05 + R6-04 + R7-01 + R7-02: Dedicated identity/project effect — FIRST invalidate old context
+  // & clear ALL previous catalog / sensitive draft / handoff evidence state, THEN trigger fresh loadCatalog()!
+  useEffect(() => {
+    authContextGenRef.current += 1;
+    catalogReqSeqRef.current += 1;
+    prefsReqSeqRef.current += 1;
+    agentRefreshSeqRef.current += 1;
+    setBusyControl(false);
+    setSendingComposer(false);
+    setCreatingTask(false);
+    setContextEpoch((n) => n + 1);
+    setWorkspace({ name: 'workspace', path: '' });
+    setAgentsSnapshot(null);
+    setRoles([]);
+    setWorkflows([]);
+    setTasks([]);
+    setActiveTask(null);
+    setHeroPrompt('');
+    setHeroAttachments([]);
+    setComposerText('');
+    setComposerError(null);
+    setReworkOpenNodeId(null);
+    setReworkNote('');
+    setBpDraftState(null);
+    setBpReplanHint('');
+    setBpSaveName('');
+    setBpSaveOpen(false);
+    setHandoffSummary('');
+    setHandoffDocBody('');
+    setHandoffExecutor('chatgpt-desktop');
+    setHandoffEvidenceFiles([]);
+    setHandoffRejectReason('');
+    setHandoffRejectOpen(false);
+    // R7-01: Fire loadCatalog() strictly AFTER incrementing authContextGenRef so initial & switched loads succeed!
     void loadCatalog();
+    return () => {
+      authContextGenRef.current += 1;
+    };
   }, [loadCatalog, token, activeProjectId]);
 
   useEffect(() => {
+    taskListReqSeqRef.current += 1;
     void refreshTaskList();
   }, [refreshTaskList, token, activeProjectId]);
+
+  // R7-02: Clear handoff draft & evidence attachments whenever active handoff request changes
+  useEffect(() => {
+    setHandoffSummary('');
+    setHandoffDocBody('');
+    setHandoffExecutor('chatgpt-desktop');
+    setHandoffEvidenceFiles([]);
+    setHandoffRejectReason('');
+    setHandoffRejectOpen(false);
+  }, [activeHandoffRequestId]);
 
   useEffect(() => {
     activeTaskReqSeqRef.current += 1;
@@ -450,10 +687,16 @@ export function WorkbenchPage() {
     setReworkOpenNodeId(null);
     setReworkNote('');
     setLiveTraceByNode({});
-    setBpDraft(null);
+    setBpDraftState(null);
     setBpSaveOpen(false);
     setBpReplanHint('');
     setBpSaveName('');
+    setHandoffSummary('');
+    setHandoffDocBody('');
+    setHandoffExecutor('chatgpt-desktop');
+    setHandoffEvidenceFiles([]);
+    setHandoffRejectReason('');
+    setHandoffRejectOpen(false);
     setFollowUpRoleId('');
     setComposerText('');
     setComposerError(null);
@@ -467,12 +710,10 @@ export function WorkbenchPage() {
       setDrawerTab(null);
       return;
     }
-    if (activeTaskRef.current?.runId !== routeRunId) {
-      setActiveTask(null);
-      setLoadingTask(true);
-    }
+    setActiveTask(null);
+    setLoadingTask(true);
     void refreshActiveTask(routeRunId);
-  }, [routeRunId, refreshActiveTask]);
+  }, [routeRunId, refreshActiveTask, token, activeProjectId]);
 
   // Keep retry override defaults synchronized with failed nodes
   useEffect(() => {
@@ -571,20 +812,28 @@ export function WorkbenchPage() {
   // ── Preference Mutators ──
   const handleUpdatePrefs = useCallback(
     async (patch: Partial<WorkbenchPrefs>) => {
+      const gen = authContextGenRef.current;
+      const seq = ++prefsReqSeqRef.current;
       // Optimistically update local state so form drafts & width/theme switch instantly
       setPrefs((prev) => ({ ...prev, ...patch }));
       try {
         const res = await rpc.call('prefs.update', patch);
+        if (gen !== authContextGenRef.current || seq !== prefsReqSeqRef.current) return;
         setPrefs(res.prefs);
       } catch (err) {
-        notify(err instanceof Error ? err.message : '保存偏好失败');
+        if (gen === authContextGenRef.current && seq === prefsReqSeqRef.current) {
+          notify(err instanceof Error ? err.message : '保存偏好失败');
+        }
       }
     },
     [notify],
   );
 
   const handleRefreshAgents = useCallback(async () => {
+    const gen = authContextGenRef.current;
+    const seq = ++agentRefreshSeqRef.current;
     const res = await rpc.call('agent.refresh');
+    if (gen !== authContextGenRef.current || seq !== agentRefreshSeqRef.current) return;
     setAgentsSnapshot(res);
   }, []);
 
@@ -628,9 +877,11 @@ export function WorkbenchPage() {
     const files = Array.from(e.target.files ?? []);
     e.target.value = '';
     if (files.length === 0) return;
-    const next = [...heroAttachments];
+    // R6-04: Capture identity/project generation before async `file.text()` reads!
+    const gen = authContextGenRef.current;
+    const loaded: Array<{ name: string; content: string; sizeBytes: number }> = [];
     for (const file of files) {
-      if (next.length >= 5) {
+      if (loaded.length >= 5) {
         notify('最多支持上传 5 个参考附件');
         break;
       }
@@ -639,9 +890,18 @@ export function WorkbenchPage() {
         continue;
       }
       const content = await file.text();
-      next.push({ name: file.name, content, sizeBytes: file.size });
+      if (gen !== authContextGenRef.current) return;
+      loaded.push({ name: file.name, content, sizeBytes: file.size });
     }
-    setHeroAttachments(next);
+    if (gen !== authContextGenRef.current || loaded.length === 0) return;
+    setHeroAttachments((prev) => {
+      const merged = [...prev, ...loaded];
+      if (merged.length > 5) {
+        notify('最多支持上传 5 个参考附件');
+        return merged.slice(0, 5);
+      }
+      return merged;
+    });
   }
 
   // ── Create Task ──
@@ -656,6 +916,7 @@ export function WorkbenchPage() {
       );
       return;
     }
+    const gen = authContextGenRef.current;
     setCreatingTask(true);
     try {
       const mode = heroSelection === '__dynamic__' ? 'dynamic' : 'static';
@@ -665,15 +926,20 @@ export function WorkbenchPage() {
         prompt,
         attachments: heroAttachments.map((a) => ({ name: a.name, content: a.content })),
       });
+      if (gen !== authContextGenRef.current) return;
       setHeroPrompt('');
       setHeroAttachments([]);
       setActiveTask(res.task);
       await refreshTaskList();
+      // R5-05: Re-check identity/project generation AFTER refreshTaskList before navigating!
+      if (gen !== authContextGenRef.current) return;
       navigate(`/tasks/${res.runId}`);
     } catch (err) {
-      notify(err instanceof Error ? err.message : '发起任务失败');
+      if (gen === authContextGenRef.current) {
+        notify(err instanceof Error ? err.message : '发起任务失败');
+      }
     } finally {
-      setCreatingTask(false);
+      if (gen === authContextGenRef.current) setCreatingTask(false);
     }
   }
 
@@ -685,45 +951,51 @@ export function WorkbenchPage() {
     }
   }
 
-  // ── Task Controls (strictly bound to currentTask matching routeRunId) ──
+  // ── Task Controls (strictly bound to currentTask + auth/project generation R3-08) ──
   async function handlePause() {
     if (!currentTask || busyControl) return;
     const targetRunId = currentTask.runId;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const res = await rpc.call('task.pause', { runId: targetRunId });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) setActiveTask(res.task);
       await refreshTaskList();
       notify('已暂停任务');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '暂停失败');
+      if (gen === authContextGenRef.current) notify(err instanceof Error ? err.message : '暂停失败');
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
   async function handleResume() {
     if (!currentTask || busyControl) return;
     const targetRunId = currentTask.runId;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const res = await rpc.call('task.resume', { runId: targetRunId });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) setActiveTask(res.task);
       await refreshTaskList();
       notify('已恢复任务执行');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '恢复失败');
+      if (gen === authContextGenRef.current) notify(err instanceof Error ? err.message : '恢复失败');
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
   async function handleConfirmCancel() {
     if (!currentTask || busyControl) return;
     const targetRunId = currentTask.runId;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const res = await rpc.call('task.cancel', { runId: targetRunId });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) {
         setActiveTask(res.task);
         setCancelConfirmOpen(false);
@@ -731,15 +1003,16 @@ export function WorkbenchPage() {
       await refreshTaskList();
       notify('任务已终止');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '终止失败');
+      if (gen === authContextGenRef.current) notify(err instanceof Error ? err.message : '终止失败');
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
   async function handleApproveCheckpoint() {
     if (!currentTask || busyControl) return;
     const targetRunId = currentTask.runId;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const res = await rpc.call('task.approveCheckpoint', {
@@ -747,6 +1020,7 @@ export function WorkbenchPage() {
         expectedDecisionVersion: currentTask.decisionVersion,
         expectedNodeId: currentTask.currentNodeId ?? undefined,
       });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) {
         setActiveTask(res.task);
         setReworkOpenNodeId(null);
@@ -754,9 +1028,9 @@ export function WorkbenchPage() {
       await refreshTaskList();
       notify('已确认，继续下一节点');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '确认失败');
+      if (gen === authContextGenRef.current) notify(err instanceof Error ? err.message : '确认失败');
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
@@ -764,33 +1038,31 @@ export function WorkbenchPage() {
     const files = Array.from(e.target.files ?? []);
     e.target.value = '';
     if (files.length === 0) return;
-    const next = [...handoffEvidenceFiles];
-    let totalBytes = next.reduce((sum, f) => sum + f.sizeBytes, 0);
-    for (const file of files) {
-      if (file.size > 10 * 1024 * 1024) {
-        notify(`证据文件 ${file.name} 超过 Web 单文件 10MB 限制，大文件请使用 tekon handoff submit`);
-        continue;
-      }
-      if (totalBytes + file.size > 12 * 1024 * 1024) {
-        notify('Web 单次证据总大小上限为 12MB，更大文件请使用 tekon handoff submit');
-        break;
-      }
-      totalBytes += file.size;
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let binary = '';
-      for (let i = 0; i < bytes.length; i += 1) {
-        binary += String.fromCharCode(bytes[i]!);
-      }
-      next.push({
-        title: file.name,
-        filename: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        base64: btoa(binary),
-        sizeBytes: file.size,
-      });
+    // R7-02: Bind async evidence reads strictly to (authContextGen, runId, handoffRequestId)!
+    const gen = authContextGenRef.current;
+    const targetRunId = routeRunIdRef.current;
+    const targetRequestId = activeHandoffRequestIdRef.current;
+    const isStillCurrent = () =>
+      gen === authContextGenRef.current &&
+      routeRunIdRef.current === targetRunId &&
+      activeHandoffRequestIdRef.current === targetRequestId;
+    const loaded = await readHandoffEvidenceGuarded(files, isStillCurrent, notify);
+    if (!loaded || loaded.length === 0 || !isStillCurrent()) {
+      return;
     }
-    setHandoffEvidenceFiles(next);
+    setHandoffEvidenceFiles((prev) => {
+      const next = [...prev];
+      let totalBytes = next.reduce((sum, f) => sum + f.sizeBytes, 0);
+      for (const item of loaded) {
+        if (totalBytes + item.sizeBytes > 12 * 1024 * 1024) {
+          notify('Web 单次证据总大小上限为 12MB，更大文件请使用 tekon handoff submit');
+          break;
+        }
+        totalBytes += item.sizeBytes;
+        next.push(item);
+      }
+      return next;
+    });
   }
 
   async function handleSubmitHandoff() {
@@ -801,6 +1073,7 @@ export function WorkbenchPage() {
       notify('当前任务缺少本地交接令牌，请使用 CLI 回传');
       return;
     }
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const res = await rpc.call('handoff.submit', {
@@ -817,6 +1090,7 @@ export function WorkbenchPage() {
           base64: f.base64,
         })),
       });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) {
         setActiveTask(res.task);
         setHandoffSummary('');
@@ -827,15 +1101,16 @@ export function WorkbenchPage() {
       await refreshTaskList();
       notify('外部交接结果已校验并入库，继续执行');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '回传失败');
+      if (gen === authContextGenRef.current) notify(err instanceof Error ? err.message : '回传失败');
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
   async function handleRejectHandoff() {
     if (!currentTask?.activeHandoff || !handoffRejectReason.trim() || busyControl) return;
     const targetRunId = currentTask.runId;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const res = await rpc.call('handoff.reject', {
@@ -843,6 +1118,7 @@ export function WorkbenchPage() {
         requestId: currentTask.activeHandoff.task.requestId,
         reason: handoffRejectReason.trim(),
       });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) {
         setActiveTask(res.task);
         setHandoffRejectReason('');
@@ -851,15 +1127,16 @@ export function WorkbenchPage() {
       await refreshTaskList();
       notify('已驳回外部交接任务');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '驳回失败');
+      if (gen === authContextGenRef.current) notify(err instanceof Error ? err.message : '驳回失败');
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
   async function handleReworkSubmit() {
     if (!currentTask || !reworkTargetId || !reworkNote.trim() || busyControl) return;
     const targetRunId = currentTask.runId;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const res = await rpc.call('task.reworkFromNode', {
@@ -867,6 +1144,7 @@ export function WorkbenchPage() {
         targetNodeId: reworkTargetId,
         note: reworkNote.trim(),
       });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) {
         setActiveTask(res.task);
         setReworkOpenNodeId(null);
@@ -875,15 +1153,16 @@ export function WorkbenchPage() {
       await refreshTaskList();
       notify('已提交返工并重跑目标节点');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '返工失败');
+      if (gen === authContextGenRef.current) notify(err instanceof Error ? err.message : '返工失败');
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
   async function handleRetryNode(nodeId: string) {
     if (!currentTask || busyControl) return;
     const targetRunId = currentTask.runId;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const ov = retryOverrides[nodeId];
@@ -892,34 +1171,37 @@ export function WorkbenchPage() {
         nodeId,
         override: ov,
       });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) setActiveTask(res.task);
       await refreshTaskList();
       notify('已重跑失败节点');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '重试失败');
+      if (gen === authContextGenRef.current) notify(err instanceof Error ? err.message : '重试失败');
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
   async function handlePromoteHandoff(nodeId: string) {
     if (!currentTask || busyControl) return;
     const targetRunId = currentTask.runId;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const res = await rpc.call('doc.promoteFromHandoff', {
         runId: targetRunId,
         nodeId,
       });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) {
         await refreshActiveTask(targetRunId);
         openInspector('docs', { docId: res.document.id });
       }
       notify(`已将节点结论提升为固化文档「${res.document.title}」`);
     } catch (err) {
-      notify(err instanceof Error ? err.message : '固化失败');
+      if (gen === authContextGenRef.current) notify(err instanceof Error ? err.message : '固化失败');
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
@@ -928,6 +1210,7 @@ export function WorkbenchPage() {
     const targetRunId = currentTask.runId;
     const isFollowUp = currentTask.status === 'passed';
     const textToSend = composerText.trim();
+    const gen = authContextGenRef.current;
     setSendingComposer(true);
     setComposerError(null);
     try {
@@ -937,6 +1220,7 @@ export function WorkbenchPage() {
           roleId: followUpRoleId || undefined,
           prompt: textToSend,
         });
+        if (gen !== authContextGenRef.current) return;
         if (routeRunIdRef.current === targetRunId) {
           setActiveTask(res.task);
           setComposerText('');
@@ -946,6 +1230,7 @@ export function WorkbenchPage() {
           runId: targetRunId,
           text: textToSend,
         });
+        if (gen !== authContextGenRef.current) return;
         if (routeRunIdRef.current === targetRunId) {
           setActiveTask(res.task);
           setComposerText('');
@@ -953,79 +1238,129 @@ export function WorkbenchPage() {
         notify('约束已加入队列，将在下一节点自动注入');
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '发送失败';
-      if (routeRunIdRef.current === targetRunId) {
-        setComposerError(msg);
+      if (gen === authContextGenRef.current) {
+        const msg = err instanceof Error ? err.message : '发送失败';
+        if (routeRunIdRef.current === targetRunId) {
+          setComposerError(msg);
+        }
+        notify(msg);
       }
-      notify(msg);
     } finally {
-      setSendingComposer(false);
+      if (gen === authContextGenRef.current) setSendingComposer(false);
     }
   }
 
-  // ── Dynamic Blueprint Actions ──
+  // ── Dynamic Blueprint Actions (R3-02 + R4-01 + R6-01: strict reviewed base-version CAS on edit & confirm!) ──
   async function handleConfirmBlueprint() {
-    if (!currentTask || !bpDraft || busyControl) return;
+    if (!currentTask || !bpDraft || !bpDraftState || bpDraftState.runId !== currentTask.runId || busyControl) return;
     const targetRunId = currentTask.runId;
+    const reviewedVersion = bpDraftState.baseVersion;
+    const nodesSnapshot = bpDraftState.nodes;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
-      await rpc.call('task.updateBlueprint', {
+      const saved = await rpc.call('task.updateBlueprint', {
         runId: targetRunId,
-        nodes: bpDraft,
+        nodes: nodesSnapshot,
+        expectedDecisionVersion: reviewedVersion,
       });
-      const res = await rpc.call('task.confirmBlueprint', { runId: targetRunId });
-      if (routeRunIdRef.current === targetRunId) setActiveTask(res.task);
+      if (gen !== authContextGenRef.current) return;
+      if (routeRunIdRef.current === targetRunId) {
+        setBpDraftState({
+          runId: targetRunId,
+          baseVersion: saved.task.decisionVersion,
+          nodes: nodesSnapshot,
+        });
+      }
+      const res = await rpc.call('task.confirmBlueprint', {
+        runId: targetRunId,
+        expectedDecisionVersion: saved.task.decisionVersion,
+      });
+      if (gen !== authContextGenRef.current) return;
+      if (routeRunIdRef.current === targetRunId) {
+        setActiveTask(res.task);
+        setBpDraftState(null);
+      }
       await refreshTaskList();
       notify('已确认计划，开始执行');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '确认计划失败');
+      if (gen === authContextGenRef.current) {
+        notify(err instanceof Error ? err.message : '确认计划失败');
+      }
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
   async function handleReplanBlueprint() {
     if (!currentTask || busyControl) return;
     const targetRunId = currentTask.runId;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const res = await rpc.call('task.replanBlueprint', {
         runId: targetRunId,
         instruction: bpReplanHint.trim() || undefined,
       });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) {
         setActiveTask(res.task);
-        setBpDraft(res.task.blueprint?.nodes?.map((n) => ({ ...n })) ?? null);
+        // R6-01: Clear old blueprint draft immediately on replan; only hydrate when the NEW blueprint reaches `review`!
+        setBpDraftState(reconcileBlueprintDraft(null, res.task));
         setBpReplanHint('');
       }
       notify('已重新生成计划');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '重新规划失败');
+      if (gen === authContextGenRef.current) {
+        notify(err instanceof Error ? err.message : '重新规划失败');
+      }
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
   async function handleSaveBlueprintAsTemplate() {
     if (!currentTask || !bpSaveName.trim() || busyControl) return;
     const targetRunId = currentTask.runId;
+    const reviewedVersion =
+      bpDraftState && bpDraftState.runId === targetRunId
+        ? bpDraftState.baseVersion
+        : currentTask.decisionVersion;
+    const nodesSnapshot =
+      bpDraftState && bpDraftState.runId === targetRunId ? bpDraftState.nodes : null;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
+      let versionToSave = reviewedVersion;
       if (
-        bpDraft &&
-        bpDraft.length > 0 &&
+        nodesSnapshot &&
+        nodesSnapshot.length > 0 &&
         currentTask.status === 'paused' &&
         currentTask.pauseReason === 'blueprint_review'
       ) {
-        await rpc.call('task.updateBlueprint', {
+        const saved = await rpc.call('task.updateBlueprint', {
           runId: targetRunId,
-          nodes: bpDraft,
+          nodes: nodesSnapshot,
+          expectedDecisionVersion: reviewedVersion,
         });
+        if (gen !== authContextGenRef.current) return;
+        versionToSave = saved.task.decisionVersion;
+        if (routeRunIdRef.current === targetRunId) {
+          setBpDraftState({
+            runId: targetRunId,
+            baseVersion: saved.task.decisionVersion,
+            nodes: nodesSnapshot,
+          });
+          setActiveTask(saved.task);
+        }
       }
+      // R5-02: Bind saveAsTemplate strictly to the verified reviewed decisionVersion!
       const res = await rpc.call('task.saveAsTemplate', {
         runId: targetRunId,
         name: bpSaveName.trim(),
+        expectedDecisionVersion: versionToSave,
       });
+      if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) {
         setBpSaveOpen(false);
         setBpSaveName('');
@@ -1033,14 +1368,17 @@ export function WorkbenchPage() {
       await loadCatalog();
       notify(`已另存为模板「${res.name}」`);
     } catch (err) {
-      notify(err instanceof Error ? err.message : '另存为模板失败');
+      if (gen === authContextGenRef.current) {
+        notify(err instanceof Error ? err.message : '另存为模板失败');
+      }
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
   async function handleFallbackStaticFromFailedPlan(templateId: string) {
     if (!currentTask || busyControl) return;
+    const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
       const res = await rpc.call('task.create', {
@@ -1048,14 +1386,19 @@ export function WorkbenchPage() {
         templateId,
         prompt: currentTask.prompt,
       });
+      if (gen !== authContextGenRef.current) return;
       setActiveTask(res.task);
       await refreshTaskList();
+      // R5-05: Re-check identity/project generation AFTER refreshTaskList before navigating!
+      if (gen !== authContextGenRef.current) return;
       navigate(`/tasks/${res.runId}`);
       notify('已切换为静态模板重新启动任务');
     } catch (err) {
-      notify(err instanceof Error ? err.message : '切换失败');
+      if (gen === authContextGenRef.current) {
+        notify(err instanceof Error ? err.message : '切换失败');
+      }
     } finally {
-      setBusyControl(false);
+      if (gen === authContextGenRef.current) setBusyControl(false);
     }
   }
 
@@ -1128,18 +1471,42 @@ export function WorkbenchPage() {
             <span className="wb-brand-mark" aria-hidden="true">T</span>
             <span className="wb-brand-name">Tekon</span>
           </div>
-          <button
-            type="button"
-            className="wb-sb-icon-btn"
-            onClick={() => {
-              setSidebarOpen(false);
-              navigate('/');
-            }}
-            title="新建任务"
-            aria-label="新建任务"
-          >
-            {WbIcons.plus}
-          </button>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+            <button
+              type="button"
+              className="wb-sb-icon-btn wb-inbox-trigger"
+              data-testid="inbox-open-btn"
+              onClick={() => {
+                setSidebarOpen(false);
+                void refreshInbox();
+                setInboxOpen(true);
+              }}
+              title="待我处理（跨项目收件箱）"
+              aria-label="待我处理"
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9" />
+                <path d="M13.73 21a2 2 0 0 1-3.46 0" />
+              </svg>
+              {inboxItems.length > 0 ? (
+                <span className="wb-inbox-badge" data-testid="inbox-badge-count">
+                  {inboxItems.length}
+                </span>
+              ) : null}
+            </button>
+            <button
+              type="button"
+              className="wb-sb-icon-btn"
+              onClick={() => {
+                setSidebarOpen(false);
+                navigate('/');
+              }}
+              title="新建任务"
+              aria-label="新建任务"
+            >
+              {WbIcons.plus}
+            </button>
+          </div>
         </div>
 
         <div className="wb-sb-controls">
@@ -1280,6 +1647,7 @@ export function WorkbenchPage() {
             </header>
 
             <SettingsView
+              key={`settings-ctx-${contextEpoch}`}
               tab={settingsTab}
               onTabChange={(nextTab) => navigate(`/settings/${nextTab}`)}
               agentsSnapshot={agentsSnapshot}
@@ -1624,6 +1992,72 @@ export function WorkbenchPage() {
                     data-testid="open-diff-btn"
                   >
                     代码 Diff
+                  </button>
+                ) : null}
+                {(currentTask.sourceCommit || currentTask.status === 'passed') ? (
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs"
+                    data-testid="create-pr-stepup-btn"
+                    title="创建交付 PR（远程设备将触发 Passkey 二次强认证）"
+                    onClick={async () => {
+                      // R6-05: Pin token, projectId & auth generation across Passkey step-up and PR retry!
+                      const gen = authContextGenRef.current;
+                      const pinnedToken = getRpcSessionToken();
+                      const pinnedProjectId =
+                        getRpcProjectId() || activeProjectId || 'proj_default';
+                      const targetRunId = currentTask.runId;
+                      try {
+                        let res: { prUrl?: string | null; deliveryStatus?: string };
+                        try {
+                          res = await rpc.callWithOptions(
+                            'delivery.createPr',
+                            { runId: targetRunId, approveHuman: true },
+                            { token: pinnedToken, projectId: pinnedProjectId },
+                          );
+                        } catch (err) {
+                          if (gen !== authContextGenRef.current) return;
+                          if (
+                            err instanceof ApiClientError &&
+                            err.message.includes('STEP_UP_REQUIRED')
+                          ) {
+                            notify('请完成 Passkey / 生物识别二次强认证以确认创建 PR…');
+                            const stepUpToken = await performPasskeyStepUp({
+                              projectId: pinnedProjectId,
+                              action: 'delivery.createPr',
+                              resourceId: targetRunId,
+                              expectedToken: pinnedToken,
+                              isStale: () => gen !== authContextGenRef.current,
+                            });
+                            if (
+                              gen !== authContextGenRef.current ||
+                              getRpcSessionToken() !== pinnedToken
+                            ) {
+                              return;
+                            }
+                            res = await rpc.callWithOptions(
+                              'delivery.createPr',
+                              { runId: targetRunId, approveHuman: true },
+                              {
+                                token: pinnedToken,
+                                projectId: pinnedProjectId,
+                                stepUpToken,
+                              },
+                            );
+                          } else {
+                            throw err;
+                          }
+                        }
+                        if (gen !== authContextGenRef.current) return;
+                        notify(res.prUrl ? `PR 已创建：${res.prUrl}` : `交付状态：${res.deliveryStatus ?? '已提交'}`);
+                      } catch (err) {
+                        if (gen === authContextGenRef.current) {
+                          notify(err instanceof Error ? err.message : '创建 PR 失败');
+                        }
+                      }
+                    }}
+                  >
+                    创建 PR
                   </button>
                 ) : null}
                 {(currentTask.activeWorktreePath || currentTask.mergeConflict) ? (
@@ -2006,18 +2440,23 @@ export function WorkbenchPage() {
                               className="wb-btn wb-btn-xs wb-btn-primary"
                               disabled={busyControl}
                               onClick={async () => {
+                                const targetRunId = currentTask.runId;
+                                const gen = authContextGenRef.current;
                                 setBusyControl(true);
                                 try {
                                   const res = await rpc.call('task.resolveMergeConflict', {
-                                    runId: currentTask.runId,
+                                    runId: targetRunId,
                                     expectedDecisionVersion: currentTask.decisionVersion,
                                   });
-                                  setActiveTask(res.task);
+                                  if (gen !== authContextGenRef.current) return;
+                                  if (routeRunIdRef.current === targetRunId) setActiveTask(res.task);
                                   notify('冲突已解决，继续汇聚执行');
                                 } catch (err) {
-                                  notify(err instanceof Error ? err.message : '继续合并失败');
+                                  if (gen === authContextGenRef.current) {
+                                    notify(err instanceof Error ? err.message : '继续合并失败');
+                                  }
                                 } finally {
-                                  setBusyControl(false);
+                                  if (gen === authContextGenRef.current) setBusyControl(false);
                                 }
                               }}
                             >
@@ -2749,6 +3188,77 @@ export function WorkbenchPage() {
           onNotify={notify}
         />
       ) : null}
+
+      {/* Needs-You Unified Cross-Project Inbox Modal (M1b) */}
+      {inboxOpen ? (
+        <NeedsYouInboxModal
+          items={inboxItems}
+          partialErrors={inboxPartialErrors}
+          loading={inboxLoading}
+          onRefresh={refreshInbox}
+          onOpenTask={(projectId, runId) => {
+            if (projectId && projectId !== activeProjectId) {
+              setActiveProjectId(projectId);
+              setRpcProjectId(projectId);
+              try {
+                localStorage.setItem('tekon.workbench.projectId', projectId);
+              } catch {
+                // ignore
+              }
+            }
+            navigate(`/tasks/${encodeURIComponent(runId)}`);
+          }}
+          onClose={() => setInboxOpen(false)}
+          onNotify={notify}
+        />
+      ) : null}
+
+      {/* Mobile PWA Bottom Navigation Bar (<= 768px) */}
+      <nav className="wb-mobile-nav" aria-label="移动端快捷导航" data-testid="mobile-pwa-nav">
+        <button
+          type="button"
+          className={`wb-mnav-item ${!isSettingsRoute && !inboxOpen && sidebarOpen ? 'active' : ''}`}
+          onClick={() => {
+            setInboxOpen(false);
+            toggleSidebar();
+          }}
+        >
+          <span>任务</span>
+        </button>
+        <button
+          type="button"
+          className={`wb-mnav-item ${inboxOpen ? 'active' : ''}`}
+          onClick={() => {
+            setSidebarOpen(false);
+            void refreshInbox();
+            setInboxOpen(true);
+          }}
+        >
+          <span>待办{inboxItems.length > 0 ? ` (${inboxItems.length})` : ''}</span>
+        </button>
+        <button
+          type="button"
+          className={`wb-mnav-item ${!isSettingsRoute && !routeRunId && !inboxOpen ? 'active' : ''}`}
+          onClick={() => {
+            setSidebarOpen(false);
+            setInboxOpen(false);
+            navigate('/');
+          }}
+        >
+          <span>新任务</span>
+        </button>
+        <button
+          type="button"
+          className={`wb-mnav-item ${isSettingsRoute ? 'active' : ''}`}
+          onClick={() => {
+            setSidebarOpen(false);
+            setInboxOpen(false);
+            navigate('/settings/anywhere');
+          }}
+        >
+          <span>设备/设置</span>
+        </button>
+      </nav>
 
       {/* Toast */}
       {toast ? (

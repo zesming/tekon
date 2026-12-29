@@ -1,5 +1,16 @@
 # 变更日志
 
+## 0.45.0 — 2026-12-29
+
+- **ADE M1b 里程碑 — 随身控制面与飞书 IM 双向控制（Anywhere Access）**：
+  - **Hub Schema v2 与零信任设备配对**：`hub.sqlite` 幂等升级至 Schema v2（新增 `hub_pairing_sessions`、`hub_devices`、`hub_push_subscriptions`、`hub_webauthn_credentials`、`hub_passkey_reg_challenges`、`hub_stepup_challenges`、`hub_stepup_grants`、`hub_im_bindings`、`hub_im_dedup`、`hub_im_task_routes`，审计表新增 `device_id` / `surface` 归因字段）；单次 CAS 配对码严格防提权并拒绝空 `scopes`/`projectIds`，支持 `POST /api/pair/redeem` 速率限制（10 次/分钟）、`#pair=` 自动兑换（持久化于 `localStorage` 而 Owner `#token=` 严格保留于 `sessionStorage`）、活跃时间追踪与原子吊销（1s SSE 即时断连）；新增 `tekon pair create` 与 `tekon device list|revoke` CLI。
+  - **安全网络边界与远程 TLS 强制护栏**：`tekon ui` 新增 `--host`、`--tls-cert`、`--tls-key`、`--trust-proxy`、`--public-url`、`--allowed-hosts`、`--im-lark`；非回环监听强制原生 TLS、`--trust-proxy` 严格限定回环且要求 `https://` `--public-url`，反代或存在 `Forwarded`/`X-Forwarded-*` 头时禁用匿名回环白名单；Origin 校验同时比对 scheme 与 host；所有 `hub.rpc.*` 审计事件写入真实设备与端面归因。
+  - **响应式移动 PWA、Needs-You 收件箱与 RFC 8291 Web Push**：提供 `/manifest.webmanifest`、`/icon.svg` 与 `/sw.js`（`tekon-shell-` 静态壳缓存、永不缓存 `/api/*`、固定状态枚举通知文案与同源 `/tasks/` 路径校验）；移动端（`≤768px`）提供底部导航栏与零横溢响应式布局，新增跨项目「待我处理」收件箱弹窗（支持请求级 `projectId` 覆盖与部分不可达告警）；`web-push.ts` 落地 `0o600` VAPID 密钥、红线 #6 脱敏载荷、完整 RFC 8291 §4 / RFC 8188 `aes128gcm` 加密、128-bit BigInt CIDR IPv6（含完整 IANA `2001::/23`、`3fff::/20`、`5f00::/16`）与 IPv4 SSRF 过滤、`agent: false` 单次连接隔离 DNS 钉扎与端到端截止时间；同步提供 ECDH P-256 + HKDF-SHA256 + AES-256-GCM 零知识中继与 App Shell SHA-256 SRI 原语（`e2e-relay.ts`）。
+  - **风险分级审批与 W3C WebAuthn Level 3 Passkey Step-Up**：`risk-policy.ts` 实现三级风险评估与完整 WebAuthn 注册/断言验签（纯 Node CBOR 解析 `attestedCredentialData` 提取 `credentialId` 与 COSE EC2 P-256 公钥、事务内首次 Passkey 竞态门禁、签名计数器严格单调递增、服务端钉扎 `(projectId, action, resourceId)` 挑战）；任务顶栏与 Delivery 页提供可达「创建 PR」按钮并接入 Passkey 二次强认证；前端多阶段操作钉扎起始 `token + projectId`，并在身份/项目/任务切换时完整清空草稿与证据附件并重挂设置页。
+  - **蓝图并发 CAS 与终态事件收口**：`updateBlueprint` / `confirmBlueprint` / `saveTaskAsTemplate` 全部纳入单事务版本 CAS 校验并返回冻结快照；统一发出终态 `workflow/status` 驱动实时 Web Push 与 IM 卡片通知；新增 `task.steer` 节点边界约束注入。
+  - **飞书（Lark）纯出站长连接 IM 双向控制**：新增通用 `IMChannelAdapter` 与基于本机 `lark-cli` 的纯出站 `LarkCliImAdapter`（零公网 Webhook 端口，含启动就绪超时 fail-closed、严格 `botOpenId` @提及匹配、SQLite 持久化去重、Card 2.0 交互卡片与敏感 Token 脱敏、未知群聊 fail-closed 路由校验）；支持 `/list`、`/status`、`/run`、`/pause`、`/resume`、`/approve <runId> v<N>`、`/approve-plan`、`/steer`；**高危动作（创建 PR/push/merge/逃生舱）在 IM 硬拒绝**，仅提供跳转强认证 Web/PWA 的深链；新增 `tekon im status|bind|unbind|send-test` CLI 与 Web「设置 → 设备与 IM」6 号页签。
+  - **独立对抗审查与验收**：经 Codex (`gpt-6.3-astra`) 9 轮连续对抗复审清零（17 Must Fix 逐轮清零至 **`APPROVE / Must Fix: 0`**）、全仓自动化回归（295/295 文件 3,039 passed、Playwright 10/10）及内置浏览器桌面端 + 移动 PWA（`390×844`）配对/吊销全流程实测，完整证据归档于 [v0.45.0 M1b 验收报告](docs/reviews/2026-12-29-v0.45.0-m1b-acceptance.md)。
+
 ## 0.44.0 — 2026-12-29
 
 - **ADE M1a 里程碑 — 本地 ADE 核心闭环（D1–D6）**：

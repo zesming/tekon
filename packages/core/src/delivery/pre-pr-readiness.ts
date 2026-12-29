@@ -44,7 +44,7 @@ type DeclarationRead =
  * review/surface.ts 在 Promise.all 内无 catch 调用本模块，抛错会击穿整个
  * review.get，使 Web 运行详情/DeliveryTab/DeliveryPage 全部打不开。
  */
-function readDeliveryDeclaration(
+export function readDeliveryDeclaration(
   planSnapshot: string | null | undefined,
 ): DeclarationRead {
   if (!planSnapshot) {
@@ -70,6 +70,25 @@ function readDeliveryDeclaration(
       ok: false,
       reason: 'snapshot-unavailable',
       evidence: 'plan snapshot is not valid JSON; delivery declaration cannot be verified',
+    };
+  }
+
+  // M1b R3-01: Support Workbench v4 frozen delivery declaration snapshots while keeping legacy v1 rejected!
+  if (raw.version === 4 && raw.delivery && typeof raw.delivery === 'object' && !Array.isArray(raw.delivery)) {
+    const d = raw.delivery as Record<string, unknown>;
+    if (d.deliverable !== true) {
+      return {
+        ok: false,
+        reason: 'not-declared',
+        evidence: `workbench workflow ${String(raw.templateId ?? 'v4')} explicitly declares deliverable=false`,
+      };
+    }
+    return {
+      ok: true,
+      templateId: typeof raw.templateId === 'string' && raw.templateId ? raw.templateId : 'workbench-v4',
+      declaration: {
+        deliverable: true,
+      },
     };
   }
 

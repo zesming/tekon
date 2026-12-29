@@ -16,6 +16,7 @@ import {
   TokensSettingsPanel,
   type HubProjectItem,
 } from './HubPanels.js';
+import { AnywhereSettingsPanel } from './AnywherePanels.js';
 
 type DiscoveredAgent = z.infer<typeof discoveredAgentSchema>;
 type AgentSnapshot = z.infer<typeof agentDiscoverySnapshotSchema>;
@@ -24,7 +25,7 @@ type WorkflowRecord = z.infer<typeof linearWorkflowRecordSchema>;
 type WorkflowNode = z.infer<typeof linearWorkflowNodeSchema>;
 type WorkbenchPrefs = z.infer<typeof workbenchPreferencesSchema>;
 
-export type SettingsTab = 'workflows' | 'roles' | 'agents' | 'tools' | 'tokens';
+export type SettingsTab = 'workflows' | 'roles' | 'agents' | 'tools' | 'tokens' | 'anywhere';
 
 function isExecutableAgent(agent: DiscoveredAgent | undefined): boolean {
   return Boolean(agent && agent.status === 'ready' && agent.executable !== false);
@@ -85,6 +86,24 @@ interface WorkflowDraft {
   nodes: WorkflowNode[];
 }
 
+/**
+ * R8-01: Pure workflow draft selector — guarantees stale drafts from a previous identity
+ * or project are cleared to `null` whenever the catalog is empty or the selected ID is absent.
+ */
+export function reconcileWorkflowDraft(
+  workflows: ReadonlyArray<WorkflowRecord>,
+  selectedWfId: string,
+): WorkflowDraft | null {
+  const found = workflows.find((w) => w.id === selectedWfId);
+  if (!found) return null;
+  return {
+    id: found.id,
+    name: found.name,
+    description: found.description,
+    nodes: found.nodes.map((n) => ({ ...n })),
+  };
+}
+
 export function SettingsView({
   tab,
   onTabChange,
@@ -126,23 +145,15 @@ export function SettingsView({
   const [openAdvNodeIds, setOpenAdvNodeIds] = useState<Record<string, boolean>>({});
   const [savingWf, setSavingWf] = useState(false);
 
-  // Sync selected workflow when catalog loads
+  // Sync selected workflow when catalog loads (clear stale ID if absent in new catalog)
   useEffect(() => {
-    if (!selectedWfId && workflows[0]) {
-      setSelectedWfId(workflows[0].id);
+    if (!workflows.some((w) => w.id === selectedWfId)) {
+      setSelectedWfId(workflows[0]?.id ?? '');
     }
   }, [workflows, selectedWfId]);
 
   useEffect(() => {
-    const found = workflows.find((w) => w.id === selectedWfId);
-    if (found) {
-      setWfDraft({
-        id: found.id,
-        name: found.name,
-        description: found.description,
-        nodes: found.nodes.map((n) => ({ ...n })),
-      });
-    }
+    setWfDraft(reconcileWorkflowDraft(workflows, selectedWfId));
   }, [selectedWfId, workflows]);
 
   // ── Role editor drafts (preserved across width/theme toggles & refreshes) ──
@@ -559,6 +570,15 @@ export function SettingsView({
           onClick={() => onTabChange('tokens')}
         >
           访问令牌
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'anywhere'}
+          className={`wb-s-tab ${tab === 'anywhere' ? 'active' : ''}`}
+          onClick={() => onTabChange('anywhere')}
+        >
+          设备与 IM
         </button>
       </div>
 
@@ -1312,6 +1332,11 @@ export function SettingsView({
           {/* ── Tab 5: Scoped Tokens ── */}
           {tab === 'tokens' ? (
             <TokensSettingsPanel projects={projects} onNotify={onNotify} />
+          ) : null}
+
+          {/* ── Tab 6: Anywhere Control (Pairing, PWA Push, Feishu IM, Passkey) ── */}
+          {tab === 'anywhere' ? (
+            <AnywhereSettingsPanel projects={projects} onNotify={onNotify} />
           ) : null}
         </div>
       </div>

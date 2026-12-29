@@ -17,6 +17,13 @@ export async function commandUi(
     options: {
       repo: { type: 'string' },
       port: { type: 'string' },
+      host: { type: 'string' },
+      'tls-cert': { type: 'string' },
+      'tls-key': { type: 'string' },
+      'trust-proxy': { type: 'boolean', default: false },
+      'public-url': { type: 'string' },
+      'allowed-hosts': { type: 'string' },
+      'im-lark': { type: 'boolean', default: false },
     },
     allowPositionals: true,
   });
@@ -25,6 +32,36 @@ export async function commandUi(
     throw new Error(
       `无效的端口号: ${port}。必须是 1 到 65535 之间的数字。`,
     );
+  }
+  const tlsCert = args.values['tls-cert']?.trim();
+  const tlsKey = args.values['tls-key']?.trim();
+  if ((tlsCert && !tlsKey) || (!tlsCert && tlsKey)) {
+    throw new Error('--tls-cert 和 --tls-key 必须同时提供。');
+  }
+  const listenHost = args.values.host?.trim() || '127.0.0.1';
+  const isLoopback = listenHost === '127.0.0.1' || listenHost === 'localhost' || listenHost === '::1';
+  // MF-B2 & R3-09 & R4-06: Non-loopback ALWAYS requires direct TLS; --trust-proxy is ALWAYS loopback-only + valid https publicUrl!
+  if (!isLoopback && (!tlsCert || !tlsKey)) {
+    throw new Error(
+      `REMOTE_TLS_REQUIRED: 非回环地址 (${listenHost}) 必须配置 --tls-cert 与 --tls-key；使用本机反向代理请绑定 127.0.0.1 并传入 --trust-proxy 与 https:// --public-url。`,
+    );
+  }
+  if (args.values['trust-proxy']) {
+    if (!isLoopback) {
+      throw new Error(
+        `TRUST_PROXY_LOOPBACK_ONLY: --trust-proxy 仅允许绑定回环地址 (127.0.0.1/localhost/::1)，当前地址 (${listenHost}) 无效。`,
+      );
+    }
+    let parsedPub: URL | null = null;
+    try {
+      const rawPub = args.values['public-url']?.trim() ?? '';
+      parsedPub = rawPub ? new URL(rawPub) : null;
+    } catch {
+      parsedPub = null;
+    }
+    if (!parsedPub || parsedPub.protocol !== 'https:' || !parsedPub.hostname) {
+      throw new Error('TRUST_PROXY_HTTPS_REQUIRED: 启用 --trust-proxy 时必须提供合法的 https:// --public-url。');
+    }
   }
 
   const repoPath = resolveProjectRepoPath(args.values.repo);
@@ -82,6 +119,13 @@ export async function commandUi(
       ...process.env,
       TEKON_PROJECT_ROOT: repoPath,
       PORT: port,
+      ...(args.values.host ? { HOST: args.values.host.trim() } : {}),
+      ...(tlsCert ? { TEKON_TLS_CERT: tlsCert } : {}),
+      ...(tlsKey ? { TEKON_TLS_KEY: tlsKey } : {}),
+      ...(args.values['trust-proxy'] ? { TEKON_TRUST_PROXY: '1' } : {}),
+      ...(args.values['public-url'] ? { TEKON_PUBLIC_URL: args.values['public-url'].trim() } : {}),
+      ...(args.values['allowed-hosts'] ? { TEKON_ALLOWED_HOSTS: args.values['allowed-hosts'].trim() } : {}),
+      ...(args.values['im-lark'] ? { TEKON_IM_LARK: '1' } : {}),
     },
     stdio: 'inherit',
     shell: false,

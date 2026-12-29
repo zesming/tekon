@@ -28,7 +28,11 @@ export function createDeliveryRouter(context: ServerContext) {
     },
 
     async createPr(deliveryInput: DeliveryCreatePrInput) {
-      assertSessionToken(context.projectContext, deliveryInput.token);
+      // MF-B7: Hub-authenticated Owner Session or Passkey-stepped-up paired device is authorized
+      // by HTTP layer (`_hubAuthorized: true`); direct non-HTTP callers still require legacy session token.
+      if (deliveryInput._hubAuthorized !== true) {
+        assertSessionToken(context.projectContext, deliveryInput.token ?? '');
+      }
       assertRunInScope(context.db, context.projectContext, deliveryInput.runId);
       const preparation = await createPullRequestPreparation({
         repoPath: context.projectContext.projectRoot,
@@ -57,7 +61,7 @@ export function createDeliveryRouter(context: ServerContext) {
         baseBranch: preparation.baseBranch,
         dryRun: false,
         humanApproved: deliveryInput.approveHuman === true,
-        approvedBy: 'web',
+        approvedBy: deliveryInput._approvedBy || 'web',
       });
       const delivery = await context.repositories.getDeliveryPullRequest(
         deliveryInput.runId,

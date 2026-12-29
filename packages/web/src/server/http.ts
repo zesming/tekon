@@ -4,6 +4,7 @@ import {
   type Server,
   type ServerResponse,
 } from 'node:http';
+import { createServer as createHttpsServer } from 'node:https';
 import {
   existsSync,
   lstatSync,
@@ -14,8 +15,16 @@ import { dirname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
+  appendHubAuditEvent,
+  canAccessProject,
+  consumeStepUpToken,
+  hasScope,
+  isOwnerPrincipal,
+  redeemPairingCode,
   TEKON_CORE_VERSION,
+  touchDeviceLastSeenByPrincipal,
   type AgentDiscoveryRegistry,
+  type DeviceSurface,
   type ProviderAdapterResolver,
 } from '@tekon/core';
 import {
@@ -54,6 +63,17 @@ export interface CreateWebServerOptions {
   workbenchResolver?: ProviderAdapterResolver;
   /** Optional isolated ~/.tekon home override for Hub DB (tests & E2E). */
   userHome?: string;
+  /** Optional TLS certificate & key paths for HTTPS (e.g., Tailscale/LAN remote PWA). */
+  tlsCertPath?: string;
+  tlsKeyPath?: string;
+  /** Explicitly trust a local TLS-terminating reverse proxy (e.g., Tailscale Serve / Caddy) when listening non-loopback without direct TLS. */
+  trustProxy?: boolean;
+  /** Optional public base URL used for pairing links & IM Web deep-links. */
+  publicUrl?: string;
+  /** Additional allowed Host header hostnames (e.g. Tailscale MagicDNS host). */
+  allowedHosts?: string[];
+  /** Optional custom fetch injected for deterministic Web Push dispatch tests. */
+  pushFetchFn?: typeof fetch;
 }
 
 export interface RunningWebServer {
@@ -67,26 +87,99 @@ export async function createWebServer(
   options: CreateWebServerOptions,
 ): Promise<RunningWebServer> {
   const projectRoot = resolveProjectRoot(options);
+  const host = options.host ?? '127.0.0.1';
+  const useTls = Boolean(options.tlsCertPath && options.tlsKeyPath);
+  const isLoopbackHost = isLoopbackHostname(stripBrackets(host));
+  // MF-B2 & R3-09 & R4-06:
+  // - Non-loopback listening ALWAYS requires direct TLS (--tls-cert + --tls-key).
+  // - `trustProxy: true` is validated INDEPENDENTLY of TLS: strictly loopback-only AND requires a valid https:// publicUrl!
+  if (!isLoopbackHost && !useTls) {
+    throw new Error(
+      `REMOTE_TLS_REQUIRED: 非回环监听地址 (${host}) 必须直接配置 TLS (--tls-cert 与 --tls-key)；若使用本机 HTTPS 反向代理，请将 Hub 绑定在 127.0.0.1 并配合 --trust-proxy 与 https:// --public-url 启动。`,
+    );
+  }
+  if (options.trustProxy) {
+    if (!isLoopbackHost) {
+      throw new Error(
+        `TRUST_PROXY_LOOPBACK_ONLY: --trust-proxy 仅允许与回环监听地址 (127.0.0.1/localhost/::1) 配合使用，当前监听地址 (${host}) 无效。`,
+      );
+    }
+    let parsedPub: URL | null = null;
+    try {
+      parsedPub = options.publicUrl ? new URL(options.publicUrl.trim()) : null;
+    } catch {
+      parsedPub = null;
+    }
+    if (!parsedPub || parsedPub.protocol !== 'https:' || !parsedPub.hostname) {
+      throw new Error(
+        'TRUST_PROXY_HTTPS_REQUIRED: 启用 --trust-proxy 时必须提供合法的 https:// --public-url。',
+      );
+    }
+  }
   const hub = await createHubManager({
     defaultProjectRoot: projectRoot,
     env: options.env,
     userHome: options.userHome,
+    publicBaseUrl: options.publicUrl,
+    pushFetchFn: options.pushFetchFn,
     workbenchDiscovery: options.workbenchDiscovery,
     workbenchResolver: options.workbenchResolver,
   });
   const vite = options.vite ? await createViteMiddleware() : null;
   const distDir = options.distDir ?? resolve(__dirname, '../../dist');
   const sessionPath = join(projectRoot, '.tekon', 'web-session.json');
-  const host = options.host ?? '127.0.0.1';
+  const expectedScheme: 'http:' | 'https:' =
+    useTls || (options.trustProxy && options.publicUrl?.startsWith('https://'))
+      ? 'https:'
+      : 'http:';
   const allowedHostnames = new Set(['localhost', '127.0.0.1', '::1', stripBrackets(host)]);
-  const server = createServer(async (request, response) => {
+  if (options.allowedHosts) {
+    for (const h of options.allowedHosts) {
+      const clean = stripBrackets(h.trim());
+      if (clean) allowedHostnames.add(clean);
+    }
+  }
+  if (options.publicUrl) {
+    try {
+      allowedHostnames.add(stripBrackets(new URL(options.publicUrl).hostname));
+    } catch {
+      // ignore invalid publicUrl
+    }
+  }
+  const pairRateLimiter = createSlidingWindowLimiter(10, 60_000);
+  const requestHandler = async (request: IncomingMessage, response: ServerResponse) => {
     setSecurityHeaders(response, vite !== null);
 
-    // Only answer requests addressed to a local host name.
+    // Only answer requests addressed to an explicitly allowed host name.
     if (!isAllowedHost(request.headers.host, allowedHostnames)) {
       writeJson(response, 403, {
         error: { code: 'FORBIDDEN', message: 'Host not allowed' },
       });
+      return;
+    }
+
+    // M1b PWA static shell endpoints (no auth needed; zero secrets/API data)
+    const rawPathname = request.url?.split('?')[0] ?? '/';
+    if (request.method === 'GET' && rawPathname === '/manifest.webmanifest') {
+      response.statusCode = 200;
+      response.setHeader('content-type', 'application/manifest+json; charset=utf-8');
+      response.setHeader('cache-control', 'no-cache');
+      response.end(JSON.stringify(PWA_MANIFEST));
+      return;
+    }
+    if (request.method === 'GET' && rawPathname === '/icon.svg') {
+      response.statusCode = 200;
+      response.setHeader('content-type', 'image/svg+xml; charset=utf-8');
+      response.setHeader('cache-control', 'public, max-age=86400');
+      response.end(TEKON_PWA_ICON_SVG);
+      return;
+    }
+    if (request.method === 'GET' && rawPathname === '/sw.js') {
+      response.statusCode = 200;
+      response.setHeader('content-type', 'application/javascript; charset=utf-8');
+      response.setHeader('cache-control', 'no-cache');
+      response.setHeader('service-worker-allowed', '/');
+      response.end(PWA_SERVICE_WORKER_JS);
       return;
     }
 
@@ -106,11 +199,23 @@ export async function createWebServer(
     }
 
     // Health check endpoint for Hub single-instance lock verification
-    if (request.method === 'GET' && request.url?.split('?')[0] === '/api/hub/ping') {
+    if (request.method === 'GET' && rawPathname === '/api/hub/ping') {
       writeJson(response, 200, {
         ok: true,
         version: TEKON_CORE_VERSION,
         pid: process.pid,
+      });
+      return;
+    }
+
+    // M1b: Zero-Trust single-use pairing code redemption (strictly rate-limited!)
+    if (rawPathname === '/api/pair/redeem') {
+      await handlePairRedeem({
+        hub,
+        request,
+        response,
+        rateLimiter: pairRateLimiter,
+        expectedScheme,
       });
       return;
     }
@@ -124,6 +229,7 @@ export async function createWebServer(
         response,
         sessionPath,
         sessionId: sseSessionId,
+        expectedScheme,
       });
       return;
     }
@@ -136,12 +242,21 @@ export async function createWebServer(
         response,
         sessionPath,
         workspaceId: sseWorkspaceId,
+        expectedScheme,
       });
       return;
     }
 
     if (request.url?.startsWith('/api/rpc')) {
-      await handleRpc({ hub, request, response, sessionPath });
+      await handleRpc({
+        hub,
+        request,
+        response,
+        sessionPath,
+        expectedScheme,
+        publicUrl: options.publicUrl,
+        trustProxy: Boolean(options.trustProxy),
+      });
       return;
     }
 
@@ -241,10 +356,21 @@ export async function createWebServer(
       response.setHeader('content-type', 'text/plain; charset=utf-8');
       response.end('Not found — build the frontend first (pnpm build)');
     }
-  });
+  };
 
+  const server: Server = useTls
+    ? createHttpsServer(
+        {
+          cert: readFileSync(options.tlsCertPath!, 'utf8'),
+          key: readFileSync(options.tlsKeyPath!, 'utf8'),
+        },
+        requestHandler,
+      )
+    : createServer(requestHandler);
+
+  const scheme = useTls ? 'https' : 'http';
   const port = options.port ?? 3000;
-  let url = `http://${host}:${port}`;
+  let url = `${scheme}://${host}:${port}`;
 
   return {
     get url() {
@@ -259,8 +385,9 @@ export async function createWebServer(
           server.off('error', reject);
           const address = server.address();
           if (address && typeof address === 'object') {
-            url = `http://${host}:${address.port}`;
+            url = `${scheme}://${host}:${address.port}`;
           }
+          hub.setServerOrigin(options.publicUrl?.trim() || url);
           resolveListen();
         });
       });
@@ -279,6 +406,9 @@ async function handleRpc(input: {
   request: IncomingMessage;
   response: ServerResponse;
   sessionPath: string;
+  expectedScheme: 'http:' | 'https:';
+  publicUrl?: string;
+  trustProxy?: boolean;
 }): Promise<void> {
   if (input.request.method !== 'POST') {
     writeJson(input.response, 405, {
@@ -288,12 +418,10 @@ async function handleRpc(input: {
   }
 
   try {
-    // MF-3: Unauthenticated requests stay strictly capped at 1 MB; authenticated
-    // requests allow up to 20 MB so Web handoff.submit can upload screenshots/logs.
-    let preAuthedPrincipal: ReturnType<typeof authenticateRequestPrincipal> | null = null;
+    // MF-B8: Pre-auth check ONLY decides body size cap; NEVER reuse pre-auth principal after async readJson!
     let bodyLimit = MAX_BODY_SIZE;
     try {
-      preAuthedPrincipal = authenticateRequestPrincipal({
+      authenticateRequestPrincipal({
         request: input.request,
         hubDb: input.hub.hubDb,
         legacySessionPath: input.sessionPath,
@@ -313,9 +441,9 @@ async function handleRpc(input: {
       throw new ApiError('BAD_REQUEST', 'RPC path is required');
     }
 
-    // Origin + Sec-Fetch-Site check for every procedure, including token-free reads.
+    // Origin (exact scheme + host) + Sec-Fetch-Site check for every procedure
     const spec = procedureSpecs[body.path as ProcedureName];
-    assertRequestAllowed(input.request);
+    assertRequestAllowed(input.request, input.expectedScheme);
 
     const headerProjectId =
       typeof input.request.headers['x-project-id'] === 'string'
@@ -326,16 +454,81 @@ async function handleRpc(input: {
       headerProjectId ||
       input.hub.defaultProjectId;
 
-    // MF-04: Explicit minimal public-status whitelist for anonymous loopback default-project calls ONLY.
-    // All project data endpoints (project.list/overview/detail, role.list/get, workbench/diff/hub/token/tool RPCs) require a valid Principal.
+    // MF-04 + MF-B2 (#3): Anonymous loopback whitelist MUST verify direct loopback socket AND NO reverse proxy / forwarded headers!
     const ANONYMOUS_LOOPBACK_WHITELIST = new Set<string>([
       'project.health',
       'workflow.list',
       'workflow.plan',
     ]);
+    const hasProxyHeaders = Boolean(
+      input.request.headers['x-forwarded-for'] ||
+        input.request.headers.forwarded ||
+        input.request.headers['x-real-ip'],
+    );
+    const isFromLoopback =
+      !input.trustProxy &&
+      !hasProxyHeaders &&
+      isLoopbackRemoteAddress(input.request.socket?.remoteAddress);
 
-    // Session/Bearer principal authentication & authorization (C-01 / MF-01..04)
-    let principal = preAuthedPrincipal;
+    // MF-B8: Always authenticate FRESH AFTER readJson so tokens revoked mid-body are rejected immediately!
+    const stepUpHeader =
+      typeof input.request.headers['x-tekon-stepup-token'] === 'string'
+        ? input.request.headers['x-tekon-stepup-token'].trim()
+        : '';
+    const rawSurfaceHeader =
+      typeof input.request.headers['x-tekon-surface'] === 'string'
+        ? input.request.headers['x-tekon-surface'].trim()
+        : '';
+    const requestSurface: DeviceSurface =
+      rawSurfaceHeader === 'pwa' || rawSurfaceHeader === 'cli' ? rawSurfaceHeader : 'web';
+    let hasValidStepUp = false;
+
+    const tryConsumeStepUp = (
+      p: ReturnType<typeof authenticateRequestPrincipal>,
+      action: string,
+      resourceId: string,
+      projectId: string,
+    ) => {
+      if (
+        stepUpHeader &&
+        !isOwnerPrincipal(p) &&
+        hasScope(p, 'approve') &&
+        canAccessProject(p, projectId) &&
+        resourceId
+      ) {
+        hasValidStepUp = consumeStepUpToken(input.hub.hubDb, {
+          token: stepUpHeader,
+          principalId: p.id,
+          projectId,
+          action,
+          resourceId,
+        });
+      }
+    };
+
+    const rawHeaderToken = extractHeaderToken(input.request);
+    let principal: ReturnType<typeof authenticateRequestPrincipal> | null = null;
+    if (rawHeaderToken) {
+      principal = authenticateRequestPrincipal({
+        request: input.request,
+        hubDb: input.hub.hubDb,
+        legacySessionPath: input.sessionPath,
+        defaultProjectId: input.hub.defaultProjectId,
+      });
+    }
+
+    const extractResourceId = () => {
+      const inpObj =
+        body.input && typeof body.input === 'object'
+          ? (body.input as Record<string, unknown>)
+          : {};
+      return typeof inpObj.runId === 'string'
+        ? inpObj.runId
+        : typeof inpObj.sessionId === 'string'
+          ? inpObj.sessionId
+          : '';
+    };
+
     if (spec && spec.auth === 'session') {
       principal =
         principal ??
@@ -345,18 +538,28 @@ async function handleRpc(input: {
           legacySessionPath: input.sessionPath,
           defaultProjectId: input.hub.defaultProjectId,
         });
+      if (body.path === 'delivery.createPr') {
+        tryConsumeStepUp(principal, 'delivery.createPr', extractResourceId(), requestedProjectId);
+      } else if (body.path === 'device.createPasskeyRegChallenge') {
+        tryConsumeStepUp(principal, 'device.registerPasskey', 'self', requestedProjectId);
+      }
       authorizePrincipalForProcedure({
         principal,
         path: body.path,
         projectId: requestedProjectId,
         rawInput: body.input,
+        hasValidStepUp,
       });
     } else if (principal) {
+      if (body.path === 'delivery.createPr') {
+        tryConsumeStepUp(principal, 'delivery.createPr', extractResourceId(), requestedProjectId);
+      }
       authorizePrincipalForProcedure({
         principal,
         path: body.path,
         projectId: requestedProjectId,
         rawInput: body.input,
+        hasValidStepUp,
       });
     } else if (spec && spec.auth === 'token') {
       // MF-04: Normalize legacy token-in-body into a verified Principal and run unified Hub authorization!
@@ -384,15 +587,20 @@ async function handleRpc(input: {
         legacySessionPath: input.sessionPath,
         defaultProjectId: input.hub.defaultProjectId,
       });
+      if (body.path === 'delivery.createPr') {
+        tryConsumeStepUp(principal, 'delivery.createPr', extractResourceId(), requestedProjectId);
+      }
       authorizePrincipalForProcedure({
         principal,
         path: body.path,
         projectId: requestedProjectId,
         rawInput: body.input,
+        hasValidStepUp,
       });
     } else if (spec && spec.auth === 'none') {
-      // MF-04: Deny any non-whitelisted anonymous read, any cross-project read, or non-loopback anonymous read!
+      // MF-04 + MF-B2: Deny non-whitelisted, cross-project, OR non-loopback anonymous reads!
       if (
+        !isFromLoopback ||
         !ANONYMOUS_LOOPBACK_WHITELIST.has(body.path) ||
         requestedProjectId !== input.hub.defaultProjectId
       ) {
@@ -403,7 +611,21 @@ async function handleRpc(input: {
       }
     }
 
-    // Route Hub-level procedures (hub.*, token.*, tool.*, failover.*) directly to HubManager
+    // MF-B17: Update paired device last_seen_at by real device ID & capture deviceId for audit!
+    let activeDeviceId: string | null = null;
+    if (principal && principal.kind === 'issued-token') {
+      try {
+        activeDeviceId = touchDeviceLastSeenByPrincipal(input.hub.hubDb, principal.id);
+      } catch {
+        // non-fatal activity timestamp update
+      }
+    }
+
+    const requestHost = input.request.headers.host || '127.0.0.1:3000';
+    const derivedServerOrigin =
+      input.publicUrl?.trim().replace(/\/+$/u, '') || `${input.expectedScheme}//${requestHost}`;
+
+    // Route Hub-level procedures directly to HubManager
     if (isHubLevelProcedure(body.path)) {
       if (!spec) {
         throw new ApiError('NOT_FOUND', `Unknown API procedure: ${body.path}`);
@@ -422,14 +644,24 @@ async function handleRpc(input: {
         path: body.path,
         rawInput: parsed.data,
         principal,
+        serverOrigin: derivedServerOrigin,
+        projectId: requestedProjectId,
+        hasValidStepUp,
       });
       writeJson(input.response, 200, { result: spec.output.parse(result) });
       return;
     }
 
     const projectApi = await input.hub.getProjectApi(requestedProjectId);
-    // MF-20: Inject server-authenticated principalId into Diff review mutations/reads (never trust client principalId!)
+    // Strip internal server-only fields from untrusted client payloads before injecting trusted server context
     let rpcInput = body.input;
+    if (rpcInput && typeof rpcInput === 'object' && !Array.isArray(rpcInput)) {
+      const sanitized = { ...(rpcInput as Record<string, unknown>) };
+      delete sanitized._hubAuthorized;
+      delete sanitized._approvedBy;
+      rpcInput = sanitized;
+    }
+    // MF-20: Inject server-authenticated principalId into Diff review mutations/reads
     if (
       principal &&
       (body.path === 'diff.listComments' ||
@@ -446,7 +678,57 @@ async function handleRpc(input: {
         principalId: principal.id,
       };
     }
+    // MF-B7: Inject trusted server authorization into `delivery.createPr` so Owner & stepped-up paired devices work E2E
+    if (
+      principal &&
+      body.path === 'delivery.createPr' &&
+      rpcInput &&
+      typeof rpcInput === 'object'
+    ) {
+      rpcInput = {
+        ...(rpcInput as Record<string, unknown>),
+        _hubAuthorized: true,
+        _approvedBy: activeDeviceId ? `device:${activeDeviceId}` : principal.kind,
+      };
+    }
     const result = await dispatchApiCall(projectApi, body.path, rpcInput);
+
+    // MF-B17 (#12 + R3-11): Record device & surface attributed Hub audit event for ALL real project mutations.
+    // For `task.create`, NEVER trust client-supplied runId/sessionId — strictly use server-returned runId!
+    if (principal && isAuditedProjectMutation(body.path)) {
+      try {
+        const resObj =
+          result && typeof result === 'object' ? (result as Record<string, unknown>) : null;
+        const resTask =
+          resObj?.task && typeof resObj.task === 'object'
+            ? (resObj.task as Record<string, unknown>)
+            : null;
+        const returnedRunId =
+          (typeof resTask?.runId === 'string' && resTask.runId) ||
+          (typeof resObj?.runId === 'string' && resObj.runId) ||
+          '';
+        const auditedRunId =
+          body.path === 'task.create'
+            ? returnedRunId || null
+            : returnedRunId || extractResourceId() || null;
+        appendHubAuditEvent(input.hub.hubDb, {
+          type: `hub.rpc.${body.path}`,
+          principalId: principal.id,
+          principalKind: principal.kind,
+          projectId: requestedProjectId,
+          deviceId: activeDeviceId,
+          surface: requestSurface,
+          payload: {
+            path: body.path,
+            runId: auditedRunId,
+            stepUpVerified: hasValidStepUp,
+          },
+        });
+      } catch {
+        // non-fatal audit mirror
+      }
+    }
+
     writeJson(input.response, 200, { result });
   } catch (error) {
     const code = error instanceof ApiError ? error.code : 'BAD_REQUEST';
@@ -516,7 +798,7 @@ function attachSseLifecycleWatch(input: {
     if (!principalOk || !projectOk) {
       input.hub.closePrincipalStreams(input.principal.id);
     }
-  }, 5000);
+  }, 1000);
   if (typeof revocationWatch.unref === 'function') revocationWatch.unref();
   const cleanup = () => {
     clearInterval(revocationWatch);
@@ -532,6 +814,7 @@ async function handleSseRoute(input: {
   response: ServerResponse;
   sessionPath: string;
   sessionId: string;
+  expectedScheme: 'http:' | 'https:';
 }): Promise<void> {
   if (input.request.method !== 'GET') {
     writeJson(input.response, 405, {
@@ -548,7 +831,7 @@ async function handleSseRoute(input: {
   const rawToken = extractHeaderToken(input.request);
   let principal: ReturnType<typeof authenticateRequestPrincipal>;
   try {
-    assertRequestAllowed(input.request);
+    assertRequestAllowed(input.request, input.expectedScheme);
     principal = authenticateRequestPrincipal({
       request: input.request,
       hubDb: input.hub.hubDb,
@@ -633,6 +916,7 @@ async function handleWorkspaceSummarySseRoute(input: {
   response: ServerResponse;
   sessionPath: string;
   workspaceId: string;
+  expectedScheme: 'http:' | 'https:';
 }): Promise<void> {
   if (input.request.method !== "GET") {
     writeJson(input.response, 405, {
@@ -650,7 +934,7 @@ async function handleWorkspaceSummarySseRoute(input: {
   const rawToken = extractHeaderToken(input.request);
   let principal: ReturnType<typeof authenticateRequestPrincipal>;
   try {
-    assertRequestAllowed(input.request);
+    assertRequestAllowed(input.request, input.expectedScheme);
     principal = authenticateRequestPrincipal({
       request: input.request,
       hubDb: input.hub.hubDb,
@@ -787,7 +1071,48 @@ function isAllowedHost(hostHeader: string | undefined, allowed: Set<string>): bo
   }
 }
 
-function assertOriginAllowed(request: IncomingMessage): void {
+function isLoopbackHostname(hostname: string): boolean {
+  return hostname === '127.0.0.1' || hostname === 'localhost' || hostname === '::1';
+}
+
+function isLoopbackRemoteAddress(addr: string | undefined): boolean {
+  if (!addr) return false;
+  return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+}
+
+const AUDITED_PROJECT_MUTATIONS = new Set<string>([
+  'task.create',
+  'task.pause',
+  'task.resume',
+  'task.cancel',
+  'task.approveCheckpoint',
+  'task.confirmBlueprint',
+  'task.updateBlueprint',
+  'task.replanBlueprint',
+  'task.saveAsTemplate',
+  'task.resolveMergeConflict',
+  'task.appendConstraint',
+  'task.steer',
+  'task.reworkFromNode',
+  'task.retryNode',
+  'task.followUp',
+  'diff.submitReview',
+  'delivery.createPr',
+  'escape.open',
+  'gate.approve',
+  'gate.reject',
+  'handoff.submit',
+  'handoff.reject',
+]);
+
+function isAuditedProjectMutation(path: string): boolean {
+  return AUDITED_PROJECT_MUTATIONS.has(path);
+}
+
+function assertOriginAllowed(
+  request: IncomingMessage,
+  expectedScheme: 'http:' | 'https:' = 'http:',
+): void {
   const origin = request.headers.origin;
   if (!origin) {
     // Missing Origin is allowed (local CLI / test requests)
@@ -797,7 +1122,8 @@ function assertOriginAllowed(request: IncomingMessage): void {
   if (host) {
     try {
       const originUrl = new URL(origin);
-      if (originUrl.host === host) {
+      // MF-B2: Verify BOTH exact scheme AND host!
+      if (originUrl.protocol === expectedScheme && originUrl.host === host) {
         return;
       }
     } catch {
@@ -807,9 +1133,12 @@ function assertOriginAllowed(request: IncomingMessage): void {
   throw new ApiError('BAD_REQUEST', 'Origin not allowed');
 }
 
-function assertRequestAllowed(request: IncomingMessage): void {
-  // Existing origin check
-  assertOriginAllowed(request);
+function assertRequestAllowed(
+  request: IncomingMessage,
+  expectedScheme: 'http:' | 'https:' = 'http:',
+): void {
+  // Existing origin check (scheme + host)
+  assertOriginAllowed(request, expectedScheme);
 
   // Sec-Fetch-Site check
   const fetchSite = request.headers['sec-fetch-site'];
@@ -836,3 +1165,263 @@ async function closeServer(server: Server): Promise<void> {
     server.closeAllConnections?.();
   });
 }
+
+// ---------------------------------------------------------------------------
+// M1b: PWA App Shell, Rate-Limited Pairing Redeem & Service Worker
+// ---------------------------------------------------------------------------
+
+interface SlidingWindowLimiter {
+  allow(key: string): boolean;
+}
+
+function createSlidingWindowLimiter(
+  maxRequests: number,
+  windowMs: number,
+): SlidingWindowLimiter {
+  const buckets = new Map<string, number[]>();
+  return {
+    allow(key: string): boolean {
+      const now = Date.now();
+      const cutoff = now - windowMs;
+      const arr = (buckets.get(key) ?? []).filter((ts) => ts > cutoff);
+      if (arr.length >= maxRequests) {
+        buckets.set(key, arr);
+        return false;
+      }
+      arr.push(now);
+      buckets.set(key, arr);
+      if (buckets.size > 500) {
+        for (const [k, v] of buckets.entries()) {
+          if (v.every((ts) => ts <= cutoff)) buckets.delete(k);
+        }
+      }
+      return true;
+    },
+  };
+}
+
+async function handlePairRedeem(input: {
+  hub: HubManager;
+  request: IncomingMessage;
+  response: ServerResponse;
+  rateLimiter: SlidingWindowLimiter;
+  expectedScheme: 'http:' | 'https:';
+}): Promise<void> {
+  if (input.request.method !== 'POST') {
+    writeJson(input.response, 405, {
+      error: { code: 'BAD_REQUEST', message: 'Only POST is supported' },
+    });
+    return;
+  }
+  const clientIp = input.request.socket.remoteAddress ?? 'unknown';
+  if (!input.rateLimiter.allow(clientIp)) {
+    writeJson(input.response, 429, {
+      error: {
+        code: 'RATE_LIMITED',
+        message: 'PAIRING_RATE_LIMITED: 配对兑换尝试过于频繁，请 1 分钟后重试。',
+      },
+    });
+    return;
+  }
+  try {
+    assertRequestAllowed(input.request, input.expectedScheme);
+    const body = (await readJson(input.request, 16 * 1024)) as Record<string, unknown>;
+    const code = typeof body.code === 'string' ? body.code : '';
+    const deviceName =
+      typeof body.deviceName === 'string' && body.deviceName.trim()
+        ? body.deviceName.trim()
+        : 'Paired Mobile/PWA';
+    const platform =
+      typeof body.platform === 'string' && body.platform.trim()
+        ? body.platform.trim()
+        : 'web';
+    const rawSurface = typeof body.surface === 'string' ? body.surface.trim() : 'pwa';
+    const surface: DeviceSurface =
+      rawSurface === 'web' || rawSurface === 'pwa' || rawSurface === 'cli'
+        ? rawSurface
+        : 'pwa';
+    const userAgent =
+      typeof input.request.headers['user-agent'] === 'string'
+        ? input.request.headers['user-agent']
+        : undefined;
+
+    const redeemed = redeemPairingCode(input.hub.hubDb, {
+      code,
+      deviceName,
+      platform,
+      surface,
+      userAgent,
+    });
+    writeJson(input.response, 200, { result: redeemed });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isAuthErr =
+      msg.includes('PAIRING_CODE_') || msg.includes('PAIRING_ISSUER_REVOKED');
+    writeJson(input.response, isAuthErr ? 401 : 400, {
+      error: {
+        code: isAuthErr ? 'UNAUTHORIZED' : 'BAD_REQUEST',
+        message: msg,
+      },
+    });
+  }
+}
+
+const PWA_MANIFEST = {
+  name: 'Tekon ADE Workbench',
+  short_name: 'Tekon',
+  description: 'Cross-Device × Cross-Agent Workflow Control Plane',
+  start_url: '/',
+  scope: '/',
+  display: 'standalone',
+  background_color: '#0f172a',
+  theme_color: '#0f172a',
+  icons: [
+    {
+      src: '/icon.svg',
+      sizes: 'any',
+      type: 'image/svg+xml',
+      purpose: 'any maskable',
+    },
+  ],
+};
+
+const TEKON_PWA_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <rect width="128" height="128" rx="28" fill="#0F172A"/>
+  <path d="M28 40h72v14H71v44H57V54H28V40z" fill="#38BDF8"/>
+  <circle cx="92" cy="86" r="12" fill="#34D399"/>
+</svg>`;
+
+/**
+ * Tekon PWA Service Worker (M1b):
+ * - Caches ONLY static shell assets (never /api/* responses or tokens!)
+ * - SF-B2: On activate, cleans ONLY caches with `tekon-shell-` prefix (never foreign same-origin caches!)
+ * - MF-B16: Displays ONLY status-enum-mapped notifications and strictly validates same-origin `/tasks/` or `/` paths!
+ */
+const PWA_SERVICE_WORKER_JS = `const SHELL_CACHE_PREFIX = 'tekon-shell-';
+const SHELL_CACHE = 'tekon-shell-v1';
+const SHELL_URLS = ['/', '/manifest.webmanifest', '/icon.svg'];
+const PUSH_BODY_BY_TYPE = {
+  needs_you: '有任务等待你确认或介入，点击查看详情。',
+  task_completed: '任务已执行完成，点击查看结果。',
+  task_failed: '任务执行异常，点击查看诊断信息。',
+  failover: '已自动切换备用模型继续执行。',
+};
+
+function resolveSafeNotificationUrl(rawPath) {
+  try {
+    if (typeof rawPath !== 'string' || !rawPath.startsWith('/') || rawPath.startsWith('//')) {
+      return new URL('/', self.location.origin).href;
+    }
+    const parsed = new URL(rawPath, self.location.origin);
+    if (parsed.origin !== self.location.origin) {
+      return new URL('/', self.location.origin).href;
+    }
+    if (parsed.pathname !== '/' && !parsed.pathname.startsWith('/tasks/')) {
+      return new URL('/', self.location.origin).href;
+    }
+    return parsed.href;
+  } catch {
+    return new URL('/', self.location.origin).href;
+  }
+}
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(SHELL_CACHE).then((cache) => cache.addAll(SHELL_URLS)).then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(
+        keys
+          .filter((k) => k.startsWith(SHELL_CACHE_PREFIX) && k !== SHELL_CACHE)
+          .map((k) => caches.delete(k))
+      ))
+      .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  // NEVER cache /api/* responses or authenticated RPC/SSE streams!
+  if (url.pathname.startsWith('/api/')) return;
+  if (url.pathname.startsWith('/assets/') || SHELL_URLS.includes(url.pathname)) {
+    event.respondWith(
+      caches.match(req).then((cached) => {
+        const net = fetch(req).then((resp) => {
+          if (resp && resp.ok && resp.type === 'basic') {
+            const clone = resp.clone();
+            caches.open(SHELL_CACHE).then((c) => c.put(req, clone)).catch(() => {});
+          }
+          return resp;
+        }).catch(() => cached);
+        return cached || net;
+      })
+    );
+  }
+});
+
+self.addEventListener('push', (event) => {
+  let title = 'Tekon 任务更新';
+  let body = PUSH_BODY_BY_TYPE.needs_you;
+  let urlPath = '/';
+  let tag = 'tekon-alert';
+  try {
+    if (event.data) {
+      const parsed = event.data.json();
+      if (parsed && typeof parsed === 'object') {
+        if (typeof parsed.type === 'string' && PUSH_BODY_BY_TYPE[parsed.type]) {
+          body = PUSH_BODY_BY_TYPE[parsed.type];
+        }
+        if (typeof parsed.title === 'string' && parsed.title.startsWith('Tekon')) {
+          title = parsed.title.slice(0, 80);
+        }
+        if (typeof parsed.urlPath === 'string') {
+          urlPath = parsed.urlPath;
+        }
+        if (typeof parsed.tag === 'string' && /^tekon-[a-zA-Z0-9_-]{1,64}$/.test(parsed.tag)) {
+          tag = parsed.tag;
+        }
+      }
+    }
+  } catch {
+    // fallback to safe default payload
+  }
+  const safeHref = resolveSafeNotificationUrl(urlPath);
+  event.waitUntil(
+    self.registration.showNotification(title, {
+      body,
+      icon: '/icon.svg',
+      badge: '/icon.svg',
+      tag,
+      data: { urlHref: safeHref },
+    })
+  );
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const rawHref = event.notification.data && typeof event.notification.data.urlHref === 'string'
+    ? event.notification.data.urlHref
+    : '/';
+  const targetUrl = resolveSafeNotificationUrl(
+    rawHref.startsWith(self.location.origin) ? rawHref.slice(self.location.origin.length) : rawHref
+  );
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clients) => {
+      for (const client of clients) {
+        if (client.url.startsWith(self.location.origin) && 'focus' in client) {
+          client.navigate(targetUrl).catch(() => {});
+          return client.focus();
+        }
+      }
+      return self.clients.openWindow(targetUrl);
+    })
+  );
+});
+`;

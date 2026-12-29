@@ -744,6 +744,7 @@ export const workbenchProcedureSpecs = {
     input: z.object({
       runId: z.string().min(1),
       nodes: z.array(dynamicBlueprintNodeRpcSchema).min(1),
+      expectedDecisionVersion: z.number().int().nonnegative().optional(),
     }),
     output: z.object({ task: taskDetailViewSchema }),
   },
@@ -757,7 +758,10 @@ export const workbenchProcedureSpecs = {
   },
   'task.confirmBlueprint': {
     auth: 'session' as const,
-    input: z.object({ runId: z.string().min(1) }),
+    input: z.object({
+      runId: z.string().min(1),
+      expectedDecisionVersion: z.number().int().nonnegative().optional(),
+    }),
     output: z.object({ task: taskDetailViewSchema }),
   },
   'task.saveAsTemplate': {
@@ -767,6 +771,7 @@ export const workbenchProcedureSpecs = {
       id: z.string().optional(),
       name: z.string().min(1),
       description: z.string().optional(),
+      expectedDecisionVersion: z.number().int().nonnegative().optional(),
     }),
     output: z.object({ id: z.string(), name: z.string() }),
   },
@@ -1210,5 +1215,178 @@ export const workbenchProcedureSpecs = {
       expectedDecisionVersion: z.number().int().nonnegative(),
     }),
     output: z.object({ task: taskDetailViewSchema }),
+  },
+
+  // ── M1b: Cross-Surface Steer, Device Pairing, Passkey Step-Up, Web Push, Inbox & Feishu IM ──
+  'task.steer': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      note: z.string().trim().min(1),
+    }),
+    output: z.object({ task: taskDetailViewSchema }),
+  },
+  'device.createPairing': {
+    auth: 'session' as const,
+    input: z.object({
+      label: z.string().min(1).max(80),
+      scopes: z.array(z.enum(['read', 'operate', 'approve', 'admin'])).min(1).optional(),
+      projectIds: z.array(z.string().min(1)).min(1).optional(),
+      tokenTtlDays: z.number().int().min(1).max(90).optional(),
+      codeTtlSeconds: z.number().int().min(30).max(900).optional(),
+    }),
+    output: z.object({
+      session: z.record(z.string(), z.unknown()),
+      pairingCode: z.string(),
+      pairingUrl: z.string().nullable(),
+    }),
+  },
+  'device.list': {
+    auth: 'session' as const,
+    input: z.object({ includeRevoked: z.boolean().optional() }).optional(),
+    output: z.object({ devices: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'device.revoke': {
+    auth: 'session' as const,
+    input: z.object({ deviceId: z.string().min(1) }),
+    output: z.object({ revoked: z.boolean() }),
+  },
+  'device.createPasskeyRegChallenge': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ challenge: z.record(z.string(), z.unknown()) }),
+  },
+  'device.completePasskeyRegistration': {
+    auth: 'session' as const,
+    input: z.object({
+      challengeId: z.string().min(1),
+      credentialId: z.string().min(1).max(256),
+      publicKeyPem: z.string().min(1).optional(),
+      clientDataJsonBase64Url: z.string().min(1),
+      authenticatorDataBase64Url: z.string().min(1),
+      label: z.string().max(80).optional(),
+    }),
+    output: z.object({ credential: z.record(z.string(), z.unknown()) }),
+  },
+  'device.listPasskeys': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ credentials: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'device.createStepUpChallenge': {
+    auth: 'session' as const,
+    input: z.object({
+      projectId: z.string().min(1).optional(),
+      action: z.string().min(1),
+      resourceId: z.string().min(1),
+    }),
+    output: z.object({ challenge: z.record(z.string(), z.unknown()) }),
+  },
+  'device.verifyStepUp': {
+    auth: 'session' as const,
+    input: z.object({
+      challengeId: z.string().min(1),
+      credentialId: z.string().min(1),
+      clientDataJsonBase64Url: z.string().min(1),
+      authenticatorDataBase64Url: z.string().min(1),
+      signatureBase64Url: z.string().min(1),
+    }),
+    output: z.object({ stepUpToken: z.string(), expiresAt: z.string() }),
+  },
+  'push.getVapidKey': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ publicKeyBase64Url: z.string() }),
+  },
+  'push.subscribe': {
+    auth: 'session' as const,
+    input: z.object({
+      endpoint: z.string().url(),
+      p256dh: z.string().min(1),
+      auth: z.string().min(1),
+    }),
+    output: z.object({ subscription: z.record(z.string(), z.unknown()) }),
+  },
+  'push.unsubscribe': {
+    auth: 'session' as const,
+    input: z.object({ endpoint: z.string().url() }),
+    output: z.object({ removed: z.boolean() }),
+  },
+  'inbox.list': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({
+      items: z.array(
+        z.object({
+          projectId: z.string(),
+          projectName: z.string(),
+          runId: z.string(),
+          title: z.string(),
+          status: z.string(),
+          pauseReason: z.string(),
+          currentNodeId: z.string().nullable(),
+          currentNodeName: z.string().nullable(),
+          decisionVersion: z.number(),
+          updatedAt: z.string(),
+        }),
+      ),
+      partialErrors: z.number().int().nonnegative().optional(),
+    }),
+  },
+  'im.status': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({
+      larkCli: z.record(z.string(), z.unknown()),
+      larkGateway: z.object({
+        running: z.boolean(),
+        connected: z.boolean(),
+        lastError: z.string().nullable(),
+      }),
+      bindingCount: z.number(),
+    }),
+  },
+  'im.listBindings': {
+    auth: 'session' as const,
+    input: z.object({ channel: z.enum(['lark', 'telegram', 'slack', 'wecom']).optional(), includeRevoked: z.boolean().optional() }).optional(),
+    output: z.object({ bindings: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'im.bind': {
+    auth: 'session' as const,
+    input: z.object({
+      channel: z.enum(['lark', 'telegram', 'slack', 'wecom']),
+      externalUserId: z.string().min(1).max(128),
+      externalChatId: z.string().max(128).nullable().optional(),
+      principalId: z.string().min(1),
+      displayName: z.string().max(80).optional(),
+    }),
+    output: z.object({ binding: z.record(z.string(), z.unknown()) }),
+  },
+  'im.unbind': {
+    auth: 'session' as const,
+    input: z.object({ bindingId: z.string().min(1) }),
+    output: z.object({ unbound: z.boolean() }),
+  },
+  'im.startLark': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({
+      running: z.boolean(),
+      connected: z.boolean(),
+      lastError: z.string().nullable(),
+    }),
+  },
+  'im.stopLark': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ stopped: z.boolean() }),
+  },
+  'im.sendTest': {
+    auth: 'session' as const,
+    input: z.object({
+      chatId: z.string().min(1),
+      message: z.string().max(500).optional(),
+    }),
+    output: z.object({ messageId: z.string().optional(), sent: z.boolean() }),
   },
 } as const;

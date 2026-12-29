@@ -170,8 +170,30 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   'task.approveCheckpoint': { requiredScope: 'approve', requiresProject: true },
   'task.confirmBlueprint': { requiredScope: 'approve', requiresProject: true },
   'task.resolveMergeConflict': { requiredScope: 'operate', requiresProject: true },
+  'task.steer': { requiredScope: 'operate', requiresProject: true },
   'gate.approve': { requiredScope: 'approve', requiresProject: true },
   'gate.reject': { requiredScope: 'approve', requiresProject: true },
+
+  // M1b: Anywhere Control, Device Pairing, Passkey Step-Up, Web Push, Inbox & IM Gateway
+  'device.createPairing': { requiredScope: 'admin', requiresProject: false },
+  'device.list': { requiredScope: 'admin', requiresProject: false },
+  'device.revoke': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'device.createPasskeyRegChallenge': { requiredScope: 'approve', requiresProject: false },
+  'device.completePasskeyRegistration': { requiredScope: 'approve', requiresProject: false },
+  'device.listPasskeys': { requiredScope: 'read', requiresProject: false },
+  'device.createStepUpChallenge': { requiredScope: 'approve', requiresProject: false },
+  'device.verifyStepUp': { requiredScope: 'approve', requiresProject: false },
+  'push.getVapidKey': { requiredScope: 'read', requiresProject: false },
+  'push.subscribe': { requiredScope: 'read', requiresProject: false },
+  'push.unsubscribe': { requiredScope: 'read', requiresProject: false },
+  'inbox.list': { requiredScope: 'read', requiresProject: false },
+  'im.status': { requiredScope: 'read', requiresProject: false },
+  'im.listBindings': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'im.bind': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'im.unbind': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'im.startLark': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'im.stopLark': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'im.sendTest': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
 };
 
 export function resolveProcedurePolicy(path: string): ProcedureAuthPolicy {
@@ -209,12 +231,13 @@ export function authorizePrincipalForProcedure(input: {
   path: string;
   projectId?: string;
   rawInput?: unknown;
+  hasValidStepUp?: boolean;
 }): void {
   const policy = resolveProcedurePolicy(input.path);
   const isLegacySingleRepo = input.principal.id.startsWith('prn_legacy_');
 
-  // MF-01: Hub-global owner-only actions MUST require true Hub Global Admin (projectIds: ['*']),
-  // explicitly blocking legacy single-repo web-session.json tokens!
+  // MF-01 + M1b Red Line #5: Hub-global owner-only actions require true Hub Global Admin;
+  // project-scoped high-risk actions (`delivery.createPr`) allow paired devices ONLY with verified Passkey step-up!
   if (policy.ownerSessionOnly) {
     if (!policy.requiresProject) {
       if (isLegacySingleRepo || !isHubGlobalAdmin(input.principal)) {
@@ -224,10 +247,15 @@ export function authorizePrincipalForProcedure(input: {
         );
       }
     } else if (!isOwnerPrincipal(input.principal)) {
-      throw new ApiError(
-        'FORBIDDEN',
-        `OWNER_SESSION_REQUIRED: 操作 '${input.path}' 仅允许本机 Owner 会话执行。`,
-      );
+      const allowsStepUp = input.path === 'delivery.createPr' && input.hasValidStepUp === true;
+      if (!allowsStepUp) {
+        throw new ApiError(
+          'FORBIDDEN',
+          input.path === 'delivery.createPr'
+            ? `STEP_UP_REQUIRED: 操作 '${input.path}' 需要本机 Owner 会话或通过 Passkey 二次强认证。`
+            : `OWNER_SESSION_REQUIRED: 操作 '${input.path}' 仅允许本机 Owner 会话执行。`,
+        );
+      }
     }
   }
 

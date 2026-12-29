@@ -170,8 +170,10 @@ export const projectCleanInputSchema = z.object({
 
 export const deliveryCreatePrInputSchema = z.object({
   runId: z.string().min(1),
-  token: z.string().min(1),
+  token: z.string().min(1).optional(),
   approveHuman: z.literal(true),
+  _hubAuthorized: z.boolean().optional(),
+  _approvedBy: z.string().optional(),
 });
 
 export const decisionInputSchema = z.object({

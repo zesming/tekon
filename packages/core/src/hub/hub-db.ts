@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { openTekonDatabase, type TekonDatabase } from '../db/connection.js';
 
-export const HUB_SCHEMA_VERSION = 1;
+export const HUB_SCHEMA_VERSION = 2;
 
 export function resolveTekonHome(userHome?: string): string {
   const base = userHome ?? process.env.TEKON_USER_HOME ?? homedir();
@@ -103,7 +103,146 @@ export function migrateHubDatabase(db: TekonDatabase): void {
         value_json text not null,
         updated_at text not null
       );
+
+      -- Hub Schema v2 (M1b: Anywhere Control Surface & Feishu IM)
+      create table if not exists hub_pairing_sessions (
+        id text primary key,
+        code_hash text not null unique,
+        label text not null,
+        scopes_json text not null,
+        project_ids_json text not null,
+        token_ttl_days integer not null default 30,
+        expires_at text not null,
+        redeemed_at text,
+        redeemed_device_id text,
+        created_by_principal_id text,
+        created_at text not null
+      );
+      create index if not exists idx_hub_pairing_code_hash on hub_pairing_sessions(code_hash);
+
+      create table if not exists hub_devices (
+        id text primary key,
+        principal_id text not null references hub_principals(id) on delete cascade,
+        name text not null,
+        platform text not null,
+        surface text not null default 'pwa',
+        user_agent text,
+        last_seen_at text,
+        revoked_at text,
+        created_at text not null
+      );
+      create index if not exists idx_hub_devices_principal on hub_devices(principal_id);
+
+      create table if not exists hub_push_subscriptions (
+        id text primary key,
+        device_id text references hub_devices(id) on delete cascade,
+        principal_id text not null references hub_principals(id) on delete cascade,
+        endpoint text not null unique,
+        p256dh text not null,
+        auth text not null,
+        created_at text not null,
+        updated_at text not null
+      );
+
+      create table if not exists hub_webauthn_credentials (
+        id text primary key,
+        principal_id text not null references hub_principals(id) on delete cascade,
+        device_id text references hub_devices(id) on delete set null,
+        credential_id text not null unique,
+        public_key_pem text not null,
+        counter integer not null default 0,
+        rp_id text not null,
+        label text not null,
+        created_at text not null,
+        last_used_at text
+      );
+
+      create table if not exists hub_stepup_challenges (
+        id text primary key,
+        principal_id text not null,
+        challenge text not null,
+        rp_id text not null,
+        expected_origin text not null default '',
+        project_id text not null default '',
+        action text not null,
+        resource_id text not null,
+        expires_at text not null,
+        consumed_at text,
+        created_at text not null
+      );
+
+      create table if not exists hub_stepup_grants (
+        id text primary key,
+        token_sha256 text not null unique,
+        principal_id text not null,
+        device_id text,
+        project_id text not null default '',
+        action text not null,
+        resource_id text not null,
+        expires_at text not null,
+        consumed_at text,
+        created_at text not null
+      );
+
+      create table if not exists hub_passkey_reg_challenges (
+        id text primary key,
+        principal_id text not null,
+        device_id text,
+        challenge text not null,
+        rp_id text not null,
+        expected_origin text not null,
+        stepup_verified integer not null default 0,
+        expires_at text not null,
+        consumed_at text,
+        created_at text not null
+      );
+
+      create table if not exists hub_im_bindings (
+        id text primary key,
+        channel text not null,
+        external_user_id text not null,
+        external_chat_id text,
+        principal_id text not null references hub_principals(id) on delete cascade,
+        display_name text not null,
+        enabled integer not null default 1,
+        created_by_principal_id text,
+        created_at text not null,
+        revoked_at text
+      );
+      create index if not exists idx_hub_im_bindings_lookup
+        on hub_im_bindings(channel, external_user_id, enabled);
+
+      create table if not exists hub_im_dedup (
+        dedup_key text primary key,
+        channel text not null,
+        created_at text not null
+      );
+      create index if not exists idx_hub_im_dedup_created on hub_im_dedup(created_at);
+
+      create table if not exists hub_im_task_routes (
+        project_id text not null,
+        run_id text not null,
+        channel text not null,
+        chat_id text not null,
+        binding_id text not null,
+        last_message_id text,
+        updated_at text not null,
+        primary key (project_id, run_id, channel, chat_id)
+      );
     `);
+
+    const addColumnIfMissing = (table: string, col: string, ddl: string) => {
+      const cols = db.prepare(`pragma table_info(${table})`).all() as Array<{ name: string }>;
+      if (!cols.some((c) => c.name === col)) {
+        db.exec(`alter table ${table} add column ${col} ${ddl}`);
+      }
+    };
+    addColumnIfMissing('hub_audit_events', 'device_id', 'text');
+    addColumnIfMissing('hub_audit_events', 'surface', 'text');
+    addColumnIfMissing('hub_stepup_challenges', 'expected_origin', "text not null default ''");
+    addColumnIfMissing('hub_stepup_challenges', 'project_id', "text not null default ''");
+    addColumnIfMissing('hub_stepup_grants', 'project_id', "text not null default ''");
+    addColumnIfMissing('hub_passkey_reg_challenges', 'stepup_verified', 'integer not null default 0');
 
     db.prepare(
       'insert or ignore into hub_schema_migrations (version, applied_at) values (?, ?)',
@@ -119,6 +258,8 @@ export interface HubAuditEventRecord {
   principalId: string | null;
   principalKind: string | null;
   projectId: string | null;
+  deviceId: string | null;
+  surface: string | null;
   payload: Record<string, unknown>;
   prevHash: string | null;
   hash: string;
@@ -126,21 +267,21 @@ export interface HubAuditEventRecord {
 }
 
 function hashHubAuditEvent(input: Omit<HubAuditEventRecord, 'hash'>): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify({
-        id: input.id,
-        streamId: input.streamId,
-        type: input.type,
-        principalId: input.principalId,
-        principalKind: input.principalKind,
-        projectId: input.projectId,
-        payload: input.payload,
-        prevHash: input.prevHash,
-        createdAt: input.createdAt,
-      }),
-    )
-    .digest('hex');
+  // Preserve backward compatibility with v1 audit events when deviceId/surface are both null
+  const base: Record<string, unknown> = {
+    id: input.id,
+    streamId: input.streamId,
+    type: input.type,
+    principalId: input.principalId,
+    principalKind: input.principalKind,
+    projectId: input.projectId,
+    payload: input.payload,
+    prevHash: input.prevHash,
+    createdAt: input.createdAt,
+  };
+  if (input.deviceId !== null) base.deviceId = input.deviceId;
+  if (input.surface !== null) base.surface = input.surface;
+  return createHash('sha256').update(JSON.stringify(base)).digest('hex');
 }
 
 function nextMonotonicIso(prevIso?: string): string {
@@ -157,6 +298,8 @@ export function appendHubAuditEvent(
     principalId?: string | null;
     principalKind?: string | null;
     projectId?: string | null;
+    deviceId?: string | null;
+    surface?: string | null;
     payload?: Record<string, unknown>;
     streamId?: string;
   },
@@ -183,6 +326,8 @@ export function appendHubAuditEvent(
       principalId: input.principalId ?? null,
       principalKind: input.principalKind ?? null,
       projectId: input.projectId ?? null,
+      deviceId: input.deviceId ?? null,
+      surface: input.surface ?? null,
       payload: normalizedPayload,
       prevHash: last?.hash ?? null,
       createdAt,
@@ -190,8 +335,8 @@ export function appendHubAuditEvent(
     const hash = hashHubAuditEvent(unsigned);
     db.prepare(
       `insert into hub_audit_events
-       (id, stream_id, type, principal_id, principal_kind, project_id, payload, prev_hash, hash, created_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, stream_id, type, principal_id, principal_kind, project_id, device_id, surface, payload, prev_hash, hash, created_at)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       unsigned.id,
       unsigned.streamId,
@@ -199,6 +344,8 @@ export function appendHubAuditEvent(
       unsigned.principalId,
       unsigned.principalKind,
       unsigned.projectId,
+      unsigned.deviceId,
+      unsigned.surface,
       JSON.stringify(unsigned.payload),
       unsigned.prevHash,
       hash,
@@ -231,6 +378,8 @@ export function listHubAuditEvents(
     principalId: row.principal_id ? String(row.principal_id) : null,
     principalKind: row.principal_kind ? String(row.principal_kind) : null,
     projectId: row.project_id ? String(row.project_id) : null,
+    deviceId: row.device_id ? String(row.device_id) : null,
+    surface: row.surface ? String(row.surface) : null,
     payload: JSON.parse(String(row.payload ?? '{}')) as Record<string, unknown>,
     prevHash: row.prev_hash ? String(row.prev_hash) : null,
     hash: String(row.hash),
@@ -267,6 +416,8 @@ export function verifyHubAuditChain(
       principalId: row.principal_id ? String(row.principal_id) : null,
       principalKind: row.principal_kind ? String(row.principal_kind) : null,
       projectId: row.project_id ? String(row.project_id) : null,
+      deviceId: row.device_id ? String(row.device_id) : null,
+      surface: row.surface ? String(row.surface) : null,
       payload: JSON.parse(String(row.payload ?? '{}')) as Record<string, unknown>,
       prevHash: row.prev_hash ? String(row.prev_hash) : null,
       createdAt: String(row.created_at),

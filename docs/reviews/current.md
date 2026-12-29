@@ -6,6 +6,8 @@
 
 ## 当前结论
 
+v0.45.0（**ADE M1b 随身控制面与飞书 IM 双向控制**：Hub Schema v2 零信任设备配对与即时吊销、响应式移动 PWA 与跨项目 Needs-You 收件箱、RFC 8291 `aes128gcm` Web Push + SSRF DNS 钉扎、W3C WebAuthn Level 3 Passkey 二次强认证、蓝图事务 CAS 与基于 `lark-cli` 的纯出站飞书 IM 网关）已完成 **Codex `gpt-6.3-astra` 9 轮独立对抗复审（17 Must Fix 清零至 `APPROVE / Must Fix: 0`）**、全仓自动化回归（295/295 文件 3,039 passed、Playwright 10/10）及内置浏览器桌面端 + 移动 PWA（`390×844`）配对/吊销全流程实测（结论 `PASS`），完整证据见[v0.45.0 M1b 随身控制与飞书 IM 验收归档](2026-12-29-v0.45.0-m1b-acceptance.md)。
+
 v0.44.0（**ADE M1a 本地 ADE 核心闭环**：多项目 Hub 与作用域令牌、L1 统一工具链与角色 Persona、自动容灾与无损脏工作树重置、Code Diff 行级批注与逃生舱、写域互斥并行 DAG 与 Fan-in 合并、动态探测 5 级绑定）已完成 **Codex `gpt-6.3-astra` 10 轮独立对抗复审（20 Must Fix 清零至 `APPROVE / Must Fix: 0`）**、全仓自动化回归（291/291 文件 3,028 passed、Playwright 10/10）、真实本机多端自举运行（`run_4d5fd9d2-56a`）及内置浏览器全流程实测（结论 `PASS`），完整证据见[v0.44.0 M1a ADE 核心闭环验收归档](2026-12-29-v0.44.0-m1a-acceptance.md)。
 
 v0.43.0 原生 Antigravity (`agy`) 适配器、Claude 只读输出契约、Web 安全 Markdown 渲染与外部交接身份统一已完成 **Codex `gpt-6.3-astra` 5 轮独立对抗联审（`Must Fix: 0`）**、全仓自动化回归（286/286 文件 3,016 passed、Playwright 10/10）及**本机真机三端原生协同全局验收**（`claude-code 2.1.352` + `codex 0.180.0-alpha.5.1` + 原生 `agy 1.6.5` + 内置浏览器，运行 ID `run_a77da32b-eb2`，结论 `PASS`），完整证据见[v0.43.0 三端原生协同全局验收归档](2026-12-29-v0.43.0-native-tri-agent-acceptance.md)。
@@ -26,7 +28,8 @@ v0.26.0 的 PR #35 已合并。遗留问题的发布影响及 v0.26.1 产物诊�
 
 | 记录 | 保留原因与证明范围 |
 | --- | --- |
-| [2026-12-29 v0.44.0 M1a ADE 核心闭环验收（MD）](2026-12-29-v0.44.0-m1a-acceptance.md) · [HTML](2026-12-29-v0.44.0-m1a-acceptance.html) | 当前 v0.44.0 正式验收归档：记录 M1a D1–D6 交付、Codex `gpt-6.3-astra` 10 轮对抗复审清零（20 → `0` `APPROVE`）、全仓 291/291（3,028 passed）+ Playwright 10/10、真实自举运行 `run_4d5fd9d2-56a` 及内置浏览器全流程实测与边界说明。 |
+| [2026-12-29 v0.45.0 M1b 随身控制与飞书 IM 验收（MD）](2026-12-29-v0.45.0-m1b-acceptance.md) · [HTML](2026-12-29-v0.45.0-m1b-acceptance.html) | 当前 v0.45.0 正式验收归档：记录 M1b 交付、Codex `gpt-6.3-astra` 9 轮对抗复审清零（17 → `0` `APPROVE`）、全仓 295/295（3,039 passed）+ Playwright 10/10、内置浏览器桌面端与移动 PWA（`390×844`）真实配对/吊销/飞书 `lark-cli` 就绪实测及安全边界说明。 |
+| [2026-12-29 v0.44.0 M1a ADE 核心闭环验收（MD）](2026-12-29-v0.44.0-m1a-acceptance.md) · [HTML](2026-12-29-v0.44.0-m1a-acceptance.html) | v0.44.0 正式验收归档：记录 M1a D1–D6 交付、Codex `gpt-6.3-astra` 10 轮对抗复审清零（20 → `0` `APPROVE`）、全仓 291/291（3,028 passed）+ Playwright 10/10、真实自举运行 `run_4d5fd9d2-56a` 及内置浏览器全流程实测与边界说明。 |
 | [2026-12-29 v0.43.0 三端原生协同验收（MD）](2026-12-29-v0.43.0-native-tri-agent-acceptance.md) · [HTML](2026-12-29-v0.43.0-native-tri-agent-acceptance.html) | v0.43.0 正式验收归档：记录原生 Claude CLI（`9.0s` 零权限报错）+ 原生 ChatGPT Codex（`gpt-6.3-astra`）+ 原生 AGY Desktop（`agy 1.6.5` `stream-json` stdin）实机协同（`run_a77da32b-eb2`）、Web 安全 Markdown 富文本渲染、Codex `gpt-6.3-astra` 5 轮联审清零（`Must Fix: 0`）及 286/286 全量通过。 |
 | [2026-12-29 v0.42.0 三端协同全局黑盒验收（MD）](2026-12-29-v0.42.0-global-acceptance.md) · [HTML](2026-12-29-v0.42.0-global-acceptance.html) | 当前 v0.42.0 全局实机验收归档：记录真实本机 Claude CLI（`2.1.352`）+ ChatGPT Desktop Codex CLI（`gpt-6.3-astra`）+ AGY Desktop（`agy 1.6.0` 经 P1-A 外部交接）与内置浏览器驱动 Web 管理端全链路闭环（`run_458a12b3-56f`）、12 条完整哈希审计链、122KB `0o600` 二进制证据归档及原生 `agy` 驱动缺口等边界。 |
 | [2026-11-20 v0.41.0 多 Agent 工作台自举验证（MD）](2026-11-20-tekon-v2-bootstrap.md) · [HTML](2026-11-20-tekon-v2-bootstrap.html) | 当前 v0.41.0 精简工作台正式自举验证与全量回归归档：记录真实本机 `claude-code` `2.1.327` 双节点执行（`run_2195c05b-218`）、权限沙箱与日志脱敏实测、Playwright 9 项 E2E、独立审查清零及未覆盖边界。 |
