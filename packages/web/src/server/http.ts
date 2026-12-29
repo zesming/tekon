@@ -8,24 +8,48 @@ import { createServer as createHttpsServer } from 'node:https';
 import {
   existsSync,
   lstatSync,
+  mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
+  unlinkSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
   appendHubAuditEvent,
+  assertWorkerJobRunningLease,
   canAccessProject,
+  claimNextWorkerJob,
+  completeWorkerJob,
   consumeStepUpToken,
+  createGitBundleForRef,
+  findHubWorkerByPrincipalId,
+  getHubProject,
   hasScope,
+  heartbeatWorker,
+  isGitRepoDir,
   isOwnerPrincipal,
+  markWorkerJobHandoffCommitPending,
+  readToolsLock,
+  recordWorkerArtifact,
   redeemPairingCode,
+  redeemWorkerEnrollment,
+  renewWorkerJobLease,
+  sanitizeToolsLockForTransport,
+  startWorkerJobLease,
+  storeWorkerArtifactBytes,
   TEKON_CORE_VERSION,
+  toPublicWorkerJobView,
   touchDeviceLastSeenByPrincipal,
+  verifyWorkerJobArtifactRefs,
   type AgentDiscoveryRegistry,
   type DeviceSurface,
   type ProviderAdapterResolver,
+  type WorkerCapabilities,
+  type WorkerPolicySummary,
 } from '@tekon/core';
 import {
   dispatchApiCall,
@@ -147,6 +171,7 @@ export async function createWebServer(
     }
   }
   const pairRateLimiter = createSlidingWindowLimiter(10, 60_000);
+  const workerEnrollRateLimiter = createSlidingWindowLimiter(10, 60_000);
   const requestHandler = async (request: IncomingMessage, response: ServerResponse) => {
     setSecurityHeaders(response, vite !== null);
 
@@ -215,6 +240,20 @@ export async function createWebServer(
         request,
         response,
         rateLimiter: pairRateLimiter,
+        expectedScheme,
+      });
+      return;
+    }
+
+    // M2: Cross-Device Outbound Worker Mesh Transport (`/api/worker/*`)
+    if (rawPathname.startsWith('/api/worker/')) {
+      await handleWorkerHttpRoute({
+        hub,
+        request,
+        response,
+        pathname: rawPathname,
+        sessionPath,
+        enrollRateLimiter: workerEnrollRateLimiter,
         expectedScheme,
       });
       return;
@@ -838,6 +877,9 @@ async function handleSseRoute(input: {
       legacySessionPath: input.sessionPath,
       defaultProjectId: input.hub.defaultProjectId,
     });
+    if (principal.kind === 'worker') {
+      throw new ApiError('FORBIDDEN', 'WORKER_PRINCIPAL_SSE_FORBIDDEN: Worker 凭据不可订阅控制面 SSE。');
+    }
     authorizePrincipalForProcedure({
       principal,
       path: 'session.events',
@@ -941,6 +983,9 @@ async function handleWorkspaceSummarySseRoute(input: {
       legacySessionPath: input.sessionPath,
       defaultProjectId: input.hub.defaultProjectId,
     });
+    if (principal.kind === 'worker') {
+      throw new ApiError('FORBIDDEN', 'WORKER_PRINCIPAL_SSE_FORBIDDEN: Worker 凭据不可订阅控制面 SSE。');
+    }
     authorizePrincipalForProcedure({
       principal,
       path: 'session.list',
@@ -1425,3 +1470,438 @@ self.addEventListener('notificationclick', (event) => {
   );
 });
 `;
+
+/**
+ * M2: Outbound Worker HTTP Transport (`/api/worker/*`).
+ * Workers initiate ALL outbound requests; zero inbound ports are opened on Workers.
+ */
+async function handleWorkerHttpRoute(input: {
+  hub: HubManager;
+  request: IncomingMessage;
+  response: ServerResponse;
+  pathname: string;
+  sessionPath: string;
+  enrollRateLimiter: SlidingWindowLimiter;
+  expectedScheme: 'http:' | 'https:';
+}): Promise<void> {
+  const { hub, request, response, pathname } = input;
+  try {
+    // 1. Single-use CAS Worker enrollment (rate-limited, no bearer token yet)
+    if (pathname === '/api/worker/enroll') {
+      if (request.method !== 'POST') {
+        writeJson(response, 405, { error: { code: 'BAD_REQUEST', message: 'Only POST is supported' } });
+        return;
+      }
+      const clientIp = request.socket.remoteAddress ?? 'unknown';
+      if (!input.enrollRateLimiter.allow(clientIp)) {
+        writeJson(response, 429, {
+          error: {
+            code: 'RATE_LIMITED',
+            message: 'WORKER_ENROLL_RATE_LIMITED: Worker 注册尝试过于频繁，请 1 分钟后重试。',
+          },
+        });
+        return;
+      }
+      assertRequestAllowed(request, input.expectedScheme);
+      const body = (await readJson(request, 64 * 1024)) as Record<string, unknown>;
+      const redeemed = redeemWorkerEnrollment(hub.hubDb, {
+        code: typeof body.code === 'string' ? body.code : '',
+        name: typeof body.name === 'string' ? body.name : undefined,
+        os: typeof body.os === 'string' ? body.os : 'unknown',
+        arch: typeof body.arch === 'string' ? body.arch : 'unknown',
+        hostname: typeof body.hostname === 'string' ? body.hostname : 'worker',
+        capabilities: (body.capabilities && typeof body.capabilities === 'object'
+          ? body.capabilities
+          : {
+              executors: [],
+              models: {},
+              tools: [],
+              capabilities: [],
+              hasGui: false,
+              computerUse: false,
+              labels: [],
+            }) as WorkerCapabilities,
+        policySummary: (body.policySummary && typeof body.policySummary === 'object'
+          ? body.policySummary
+          : {
+              readOnly: false,
+              sandboxMode: 'host-process',
+              maxConcurrency: 2,
+              trustZone: 'local-trusted',
+              allowedExecutors: [],
+              allowedProjectCount: 1,
+              allowsAllProjects: true,
+            }) as WorkerPolicySummary,
+        maxConcurrency: typeof body.maxConcurrency === 'number' ? body.maxConcurrency : 2,
+        userHome: hub.userHome,
+      });
+      writeJson(response, 200, {
+        worker: redeemed.worker,
+        token: redeemed.token,
+        hubSigningPublicKeyPem: redeemed.hubSigningPublicKeyPem,
+        hubSigningKeyFingerprint: redeemed.hubSigningKeyFingerprint,
+      });
+      return;
+    }
+
+    // 2. All subsequent Worker endpoints require Origin/Fetch check + active Worker Principal!
+    assertRequestAllowed(request, input.expectedScheme);
+
+    const resolveActiveBoundWorker = () => {
+      const principal = authenticateRequestPrincipal({
+        request,
+        hubDb: hub.hubDb,
+        legacySessionPath: input.sessionPath,
+        defaultProjectId: hub.defaultProjectId,
+      });
+      const rawTok = extractHeaderToken(request) ?? undefined;
+      if (!isRequestPrincipalStillActive(hub.hubDb, principal, input.sessionPath, rawTok)) {
+        throw new ApiError('UNAUTHORIZED', 'Worker 令牌已吊销或过期。');
+      }
+      if (principal.kind !== 'worker') {
+        throw new ApiError('FORBIDDEN', '仅专用 Worker 凭据可访问 /api/worker/* 端点。');
+      }
+      const boundWorker = findHubWorkerByPrincipalId(hub.hubDb, principal.id);
+      if (!boundWorker || boundWorker.revokedAt) {
+        throw new ApiError('FORBIDDEN', '当前令牌未绑定有效 Worker 身份。');
+      }
+      return { principal, boundWorker };
+    };
+
+    // GET /api/worker/tools-lock — P1-20 strict transport whitelist (no local paths or unknown fields!)
+    if (pathname === '/api/worker/tools-lock' && request.method === 'GET') {
+      resolveActiveBoundWorker();
+      writeJson(response, 200, {
+        lock: sanitizeToolsLockForTransport(readToolsLock(hub.userHome)),
+      });
+      return;
+    }
+
+    if (request.method !== 'POST') {
+      writeJson(response, 405, { error: { code: 'BAD_REQUEST', message: 'Only POST is supported' } });
+      return;
+    }
+
+    // Preliminary check before reading large body
+    resolveActiveBoundWorker();
+    const maxBody = pathname === '/api/worker/job/artifact' ? 28 * 1024 * 1024 : 512 * 1024;
+    const body = (await readJson(request, maxBody)) as Record<string, unknown>;
+    // P1-12: Re-verify active non-revoked Worker identity AFTER readJson finishes!
+    const { principal, boundWorker } = resolveActiveBoundWorker();
+
+    const reqWorkerId =
+      typeof body.workerId === 'string' && body.workerId.trim()
+        ? body.workerId.trim()
+        : boundWorker.id;
+    if (reqWorkerId !== boundWorker.id) {
+      writeJson(response, 403, {
+        error: { code: 'FORBIDDEN', message: 'FORBIDDEN: 令牌身份与请求 workerId 不匹配。' },
+      });
+      return;
+    }
+
+    if (pathname === '/api/worker/heartbeat') {
+      const worker = heartbeatWorker(hub.hubDb, {
+        workerId: boundWorker.id,
+        principalId: principal.id,
+        capabilities:
+          body.capabilities && typeof body.capabilities === 'object'
+            ? (body.capabilities as WorkerCapabilities)
+            : undefined,
+        policySummary:
+          body.policySummary && typeof body.policySummary === 'object'
+            ? (body.policySummary as WorkerPolicySummary)
+            : undefined,
+        activeJobs: typeof body.activeJobs === 'number' ? body.activeJobs : undefined,
+      });
+      writeJson(response, 200, { worker });
+      return;
+    }
+
+    if (pathname === '/api/worker/poll') {
+      const claimed = claimNextWorkerJob(hub.hubDb, {
+        workerId: boundWorker.id,
+        principalId: principal.id,
+        userHome: hub.userHome,
+      });
+      writeJson(response, 200, { claimed });
+      return;
+    }
+
+    if (pathname === '/api/worker/job/start') {
+      const job = startWorkerJobLease(hub.hubDb, {
+        jobId: String(body.jobId ?? ''),
+        workerId: boundWorker.id,
+        principalId: principal.id,
+        leaseId: String(body.leaseId ?? ''),
+      });
+      writeJson(response, 200, {
+        job: toPublicWorkerJobView(job),
+        leaseExpiresAt: job.leaseExpiresAt,
+      });
+      return;
+    }
+
+    if (pathname === '/api/worker/job/renew') {
+      const job = renewWorkerJobLease(hub.hubDb, {
+        jobId: String(body.jobId ?? ''),
+        workerId: boundWorker.id,
+        principalId: principal.id,
+        leaseId: String(body.leaseId ?? ''),
+      });
+      writeJson(response, 200, {
+        job: toPublicWorkerJobView(job),
+        leaseExpiresAt: job.leaseExpiresAt,
+      });
+      return;
+    }
+
+    // P0-06: Authenticated cross-device Git Bundle transfer bound to an active running Worker lease
+    // AND Hub-authoritative `hasGitBundle === true` authorization!
+    if (pathname === '/api/worker/job/bundle') {
+      const jobId = String(body.jobId ?? '');
+      const leaseId = String(body.leaseId ?? '');
+      const job = assertWorkerJobRunningLease(hub.hubDb, {
+        jobId,
+        workerId: boundWorker.id,
+        principalId: principal.id,
+        leaseId,
+      });
+      if (job.payload.hasGitBundle !== true) {
+        writeJson(response, 403, {
+          error: { code: 'FORBIDDEN', message: 'FORBIDDEN: 当前任务未授权拉取项目 Git 代码快照。' },
+        });
+        return;
+      }
+      const proj = getHubProject(hub.hubDb, job.projectId);
+      if (!proj?.repoPath || !isGitRepoDir(proj.repoPath)) {
+        writeJson(response, 404, {
+          error: { code: 'NOT_FOUND', message: '该项目未绑定可用的 Git 仓库，无法生成 Bundle。' },
+        });
+        return;
+      }
+      const ref =
+        typeof job.payload.sourceCommit === 'string' && job.payload.sourceCommit.trim()
+          ? job.payload.sourceCommit.trim()
+          : 'HEAD';
+      const tmpDir = mkdtempSync(join(tmpdir(), 'tekon-hub-bundle-'));
+      try {
+        const outBundle = join(tmpDir, 'context.bundle');
+        const created = createGitBundleForRef({
+          repoPath: proj.repoPath,
+          ref,
+          outBundlePath: outBundle,
+        });
+        const bundleBytes = readFileSync(created.bundlePath);
+        writeJson(response, 200, {
+          bundle: {
+            sha256: created.sha256,
+            sizeBytes: created.sizeBytes,
+            headCommit: created.headCommit,
+            base64: bundleBytes.toString('base64'),
+          },
+        });
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+      return;
+    }
+
+    if (pathname === '/api/worker/job/artifact') {
+      const jobId = String(body.jobId ?? '');
+      const leaseId = String(body.leaseId ?? '');
+      // Preliminary lease check BEFORE allocating disk space
+      const job = assertWorkerJobRunningLease(hub.hubDb, {
+        jobId,
+        workerId: boundWorker.id,
+        principalId: principal.id,
+        leaseId,
+      });
+      const b64 = typeof body.base64 === 'string' ? body.base64 : '';
+      const rawBuf = Buffer.from(b64, 'base64');
+      const stored = storeWorkerArtifactBytes({
+        userHome: hub.userHome,
+        jobId: job.id,
+        filename: String(body.filename ?? 'artifact.bin'),
+        content: rawBuf,
+      });
+      const kind =
+        body.kind === 'git_bundle' || body.kind === 'output_doc' ? body.kind : 'evidence';
+      try {
+        // P1-03 + P1-11: Atomically re-verify active running lease, enforce artifact budgets,
+        // insert DB record, and append hash-chain audit event inside ONE IMMEDIATE transaction!
+        const artifact = recordWorkerArtifact(hub.hubDb, {
+          jobId: job.id,
+          workerId: boundWorker.id,
+          principalId: principal.id,
+          leaseId,
+          projectId: job.projectId,
+          attempt: job.attempt,
+          kind,
+          filename: stored.filename,
+          mimeType:
+            typeof body.mimeType === 'string' && body.mimeType.trim()
+              ? body.mimeType.trim().slice(0, 120)
+              : 'application/octet-stream',
+          sha256: stored.sha256,
+          sizeBytes: stored.sizeBytes,
+          storagePath: stored.storagePath,
+        });
+        writeJson(response, 200, { artifact });
+      } catch (recordErr) {
+        // Clean up unregistered orphan file on transactional lease/budget failure!
+        try {
+          unlinkSync(stored.storagePath);
+        } catch {
+          // ignore
+        }
+        throw recordErr;
+      }
+      return;
+    }
+
+    if (pathname === '/api/worker/job/complete') {
+      // P1-10: Strict status enum validation (never coerce unknown strings to 'completed'!)
+      if (body.status !== 'completed' && body.status !== 'failed') {
+        writeJson(response, 400, {
+          error: { code: 'BAD_REQUEST', message: "INVALID_JOB_STATUS: status 必须为 'completed' 或 'failed'。" },
+        });
+        return;
+      }
+      const jobId = String(body.jobId ?? '');
+      const leaseId = String(body.leaseId ?? '');
+      const resultObj =
+        body.result && typeof body.result === 'object' && !Array.isArray(body.result)
+          ? (body.result as Record<string, unknown>)
+          : undefined;
+      let handoffCommitted = false;
+
+      if (body.status === 'completed') {
+        // P1-03 + P1-10 + P1-11: Verify running lease, validate artifactIds for ALL job kinds
+        // (both `node_exec` and `handoff_claim`!), and submit P1-A handoff BEFORE finalizing `completed`!
+        const runningJob = assertWorkerJobRunningLease(hub.hubDb, {
+          jobId,
+          workerId: boundWorker.id,
+          principalId: principal.id,
+          leaseId,
+        });
+        if (!resultObj || typeof resultObj.summary !== 'string' || !resultObj.summary.trim()) {
+          writeJson(response, 400, {
+            error: { code: 'BAD_REQUEST', message: 'WORKER_RESULT_INVALID: completed 结果必须提供非空 summary。' },
+          });
+          return;
+        }
+        // Validate artifactIds ownership, size, SHA-256 & limits for BOTH `node_exec` AND `handoff_claim`!
+        verifyWorkerJobArtifactRefs(hub.hubDb, runningJob, resultObj.artifactIds);
+
+        if (runningJob.jobKind === 'handoff_claim') {
+          // P1-10: Persist cross-DB commit intent (commitKey + pending state + redacted result) & extend lease
+          // atomically BEFORE calling P1-A so crashes mid-commit reconcile cleanly!
+          const { job: pendingJob, commitKey } = markWorkerJobHandoffCommitPending(hub.hubDb, {
+            jobId,
+            workerId: boundWorker.id,
+            principalId: principal.id,
+            leaseId,
+            result: resultObj,
+            leaseTtlMs: 30_000,
+          });
+          try {
+            await hub.submitWorkerHandoffBeforeComplete(pendingJob, resultObj, commitKey);
+            handoffCommitted = true;
+          } catch (handoffErr) {
+            // Check if P1-A actually committed (status === 'completed' + matching idempotencyKey)
+            // before a post-commit error occurred — if so, reconcile to `completed`!
+            const rec = await hub.reconcileWorkerJobHandoff(pendingJob);
+            if (rec.outcome === 'committed') {
+              writeJson(response, 200, { job: toPublicWorkerJobView(rec.job), reconciled: true });
+              return;
+            }
+            if (rec.outcome === 'unknown') {
+              writeJson(response, 503, {
+                error: { code: 'HANDOFF_RECONCILE_UNKNOWN', message: rec.reason },
+              });
+              return;
+            }
+            const reason = handoffErr instanceof Error ? handoffErr.message : String(handoffErr);
+            const failedJob = completeWorkerJob(hub.hubDb, {
+              jobId,
+              workerId: boundWorker.id,
+              principalId: principal.id,
+              leaseId,
+              status: 'failed',
+              errorMessage: `P1-A 交接校验拒绝: ${reason}`,
+            });
+            writeJson(response, 422, {
+              error: { code: 'HANDOFF_REJECTED', message: reason },
+              job: toPublicWorkerJobView(failedJob),
+            });
+            return;
+          }
+        }
+      } else if (resultObj?.artifactIds !== undefined) {
+        // P1-11: Failed completions carrying `artifactIds` MUST also pass full ownership/integrity validation!
+        const runningForFail = assertWorkerJobRunningLease(hub.hubDb, {
+          jobId,
+          workerId: boundWorker.id,
+          principalId: principal.id,
+          leaseId,
+        });
+        verifyWorkerJobArtifactRefs(hub.hubDb, runningForFail, resultObj.artifactIds);
+      }
+
+      const completed = completeWorkerJob(hub.hubDb, {
+        jobId,
+        workerId: boundWorker.id,
+        principalId: principal.id,
+        leaseId,
+        status: body.status,
+        result: resultObj,
+        errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage : undefined,
+        allowHandoffCommitted: handoffCommitted,
+      });
+      writeJson(response, 200, { job: toPublicWorkerJobView(completed) });
+      return;
+    }
+
+    writeJson(response, 404, { error: { code: 'NOT_FOUND', message: `Unknown worker route: ${pathname}` } });
+  } catch (err) {
+    if (err instanceof ApiError) {
+      const status =
+        err.code === 'UNAUTHORIZED'
+          ? 401
+          : err.code === 'FORBIDDEN'
+            ? 403
+            : err.code === 'NOT_FOUND'
+              ? 404
+              : err.code === 'CONFLICT'
+                ? 409
+                : 400;
+      writeJson(response, status, { error: { code: err.code, message: err.message } });
+      return;
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    const status =
+      msg.startsWith('WORKER_LEASE_LOST') ||
+      msg.startsWith('WORKER_LEASE_ALREADY_STARTED') ||
+      msg.startsWith('WORKER_ENROLL_USED')
+        ? 409
+        : msg.startsWith('FORBIDDEN:')
+          ? 403
+          : msg.startsWith('WORKER_')
+            ? 400
+            : 500;
+    writeJson(response, status, {
+      error: {
+        code:
+          status === 409
+            ? 'CONFLICT'
+            : status === 403
+              ? 'FORBIDDEN'
+              : status === 400
+                ? 'BAD_REQUEST'
+                : 'INTERNAL_ERROR',
+        message: msg,
+      },
+    });
+  }
+}

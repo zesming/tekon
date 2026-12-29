@@ -360,6 +360,10 @@ export interface TaskNodeView {
   executionTarget: NodeExecutionTarget;
   /** Effective execution target for the current attemptGeneration (stays 'external' after dynamic handoff completes even without evidence attachments). */
   resolvedExecutionTarget?: NodeExecutionTarget;
+  /** Authoritative workspace mode from runtime node definition (`'worktree'` or `'none'`). */
+  workspace?: 'worktree' | 'none';
+  /** Authoritative write-capability requirement derived from runtime `workspace !== 'none'` (P0-07). */
+  requiresWrite?: boolean;
   requiresCapabilities: string[];
   docKey: string | null;
   expectedDoc: string | null;
@@ -1654,7 +1658,7 @@ export function createWorkbenchRuntime(
                 confirm_after, attempt_generation, rework_count, duration_ms,
                 token_input, token_cached, token_cache_write, token_output,
                 cache_reuse_percent, cost_usd, execution_target, requires_capabilities,
-                dependencies, write_scope_json, is_merge_node, branch_name, commit_sha,
+                workspace, dependencies, write_scope_json, is_merge_node, branch_name, commit_sha,
                 fallback_state_json
          from nodes
          where run_id = ?
@@ -1685,6 +1689,7 @@ export function createWorkbenchRuntime(
       cost_usd: number | null;
       execution_target: NodeExecutionTarget | null;
       requires_capabilities: string | null;
+      workspace: 'worktree' | 'none' | null;
       dependencies: string | null;
       write_scope_json: string | null;
       is_merge_node: number | null;
@@ -1830,6 +1835,8 @@ export function createWorkbenchRuntime(
               ? 'external'
               : 'local';
 
+      const workspaceMode: 'worktree' | 'none' = n.workspace === 'none' ? 'none' : 'worktree';
+
       return {
         id: n.id,
         name: n.name ?? n.id,
@@ -1842,6 +1849,8 @@ export function createWorkbenchRuntime(
         contextMode: n.context_mode ?? 'auto',
         executionTarget: declaredTarget,
         resolvedExecutionTarget,
+        workspace: workspaceMode,
+        requiresWrite: workspaceMode !== 'none',
         requiresCapabilities,
         docKey: n.doc_key ?? null,
         expectedDoc: n.expected_doc ?? null,

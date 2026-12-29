@@ -22,7 +22,9 @@ import { commandClean } from './commands/clean.js';
 import { commandLog, commandStatus } from './commands/status.js';
 import { commandProvider } from './commands/provider.js';
 import { commandToken } from './commands/token.js';
+import { commandTool } from './commands/tool.js';
 import { commandUi, commandUpdate } from './commands/ui.js';
+import { commandWorker } from './commands/worker.js';
 import { commandConstraints, commandWorkflow } from './commands/workflow.js';
 import { getVersion } from './lib/utils.js';
 
@@ -65,6 +67,23 @@ const COMMANDS: CommandMeta[] = [
     { name: 'bind', description: '绑定飞书 Open ID 到最小权限 Token' },
     { name: 'unbind', description: '解绑指定飞书白名单账号' },
     { name: 'send-test', description: '向指定飞书会话发送连通性测试卡片' },
+  ] },
+  { name: 'worker', description: '管理跨设备执行节点（纯出站 Worker Mesh）', group: '项目管理', subcommands: [
+    { name: 'list', description: '列出已注册的跨 OS Worker 节点与负载状态' },
+    { name: 'token-create', description: '生成一次性 Worker 接入注册码' },
+    { name: 'enroll', description: '将当前机器出站注册到指定 Tekon Hub' },
+    { name: 'start', description: '启动纯出站 Worker 守护进程（零入站端口）' },
+    { name: 'drain', description: '排空指定 Worker（不再接收新任务）' },
+    { name: 'resume', description: '恢复指定 Worker 接单' },
+    { name: 'revoke', description: '吊销 Worker 并将活跃任务标记为 interrupted' },
+    { name: 'jobs', description: '查看分布式 Worker 任务队列' },
+    { name: 'resume-job', description: '显式恢复 interrupted 状态的远端任务' },
+  ] },
+  { name: 'tool', description: '管理 L2 系统 CLI 工具声明与跨设备 tools.lock.json 同步', group: '项目管理', subcommands: [
+    { name: 'list', description: '列出 tools.lock.json 声明的 L2 CLI 工具与本机探测结果' },
+    { name: 'add', description: '向 tools.lock.json 注册 L2 CLI 工具与包管理器委托' },
+    { name: 'remove', description: '移除指定 L2 CLI 工具声明' },
+    { name: 'sync', description: '对照 Hub tools.lock.json 计算差异并按需委托包管理器安装' },
   ] },
   { name: 'draft', description: '创建和管理需求草案', group: '项目管理', subcommands: [
     { name: 'new', description: '创建新的需求草案' },
@@ -185,6 +204,10 @@ export async function runCli(
         return await commandDevice(rest, io);
       case 'im':
         return await commandIm(rest, io);
+      case 'worker':
+        return await commandWorker(rest, io);
+      case 'tool':
+        return await commandTool(rest, io);
       case 'skill':
         return await commandSkill(rest, io);
       case 'mcp':

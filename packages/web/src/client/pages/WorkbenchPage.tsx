@@ -250,7 +250,8 @@ export function WorkbenchPage() {
     routeSettingsTab === 'agents' ||
     routeSettingsTab === 'tools' ||
     routeSettingsTab === 'tokens' ||
-    routeSettingsTab === 'anywhere'
+    routeSettingsTab === 'anywhere' ||
+    routeSettingsTab === 'workers'
       ? routeSettingsTab
       : 'workflows';
 

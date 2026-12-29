@@ -1,5 +1,15 @@
 # 变更日志
 
+## 0.46.0 — 2026-12-29
+
+- **ADE M2 里程碑 — 跨 OS 分布式执行节点网（`tekon worker`）与 L2 工具同步**：
+  - **Hub Schema v3 与纯出站跨 OS Worker 注册/隔离**：`hub.sqlite` 幂等升级至 Schema v3（新增 `hub_worker_enrollments`、`hub_workers`、`hub_worker_jobs`、`hub_worker_artifacts`，支持 `trust_zone`、跨边界审批绑定、跨库交接提交意图列与 `(project_id, run_id, request_id)` 持久化去重唯一索引）；新增专用 `PrincipalKind: 'worker'`（`tkw_` 前缀，硬拒绝访问全部 `/api/rpc` 与 SSE，仅限 `/api/worker/*`）；一次性 CAS 注册码（`wrk_...`）拒绝旧版单仓库兼容会话、兑换时复验签发人并封顶有效期，非回环 Hub 强制 `https://` 与 `redirect: 'error'`；`worker-credentials.json` 采用 `lstatSync` 悬空软链检测与 `0o600` 原子替换；通用 `revokeHubPrincipal` 事务内联动吊销关联 Worker 并中断活跃任务。
+  - **Ed25519 签名信封、本地策略硬上限与 4 级能力路由**：Hub 原子创建 `0o600` Ed25519 签名密钥对（`worker-signing.json`），将全部权限/路由/执行字段纳入签名，Worker 仅消费验签解析对象；本地 `~/.tekon/worker.yaml` 实施硬策略天花板（空 `allowedExecutors` 拒绝全部任务、注册 `--read-only`/`--max-concurrency` 持久化交集）；实现 Journey B 4 级能力路由（显式绑定 → 动态能力/OS/标签/负载匹配 → Hub 权威 `trustZone` 跨边界互斥审批 → 回退 P1-A 外部交接），路由预览严格预过滤项目可见性防信息泄露，`human` 节点绝不自动入队，节点写权限严格源自运行时 `workspace !== 'none'`。
+  - **独占租约状态机、跨设备 Git Bundle 传输与跨库三态对账**：拆分独占首次启动 `POST /api/worker/job/start`（`leased -> running` CAS）、周期续租 `POST /api/worker/job/renew` 与本地租约截止强制中止（失联/停机迟到轮询确定性零执行）；新增鉴权代码快照端点 `POST /api/worker/job/bundle`（受控临时具名引用 `refs/tekon-tmp/bundle-*` 支持任意历史 `sourceCommit`、流式 20 MiB 限流、祖先无软链校验、不可变临时副本防 TOCTOU 与 fail-closed 拒跑）；产物上传采用每上传独占 nonce 路径 + 单事务租约/配额校验/哈希链审计原子落盘 + `completed`/`failed` 全路径完整性校验；CLI 与 Web 共享跨库三态对账入口 `resumeOrReconcileWorkerJob()`（显式白名单 `offered|rejected|expired`、条件 CAS 与轮转游标，彻底消除跨库崩溃窗口的重复执行）。
+  - **L2 系统 CLI 工具跨设备对齐（`tools.lock.json` + `tekon tool`）**：扩展 `tools.lock.json` 与 `sanitizeToolsLockForTransport()` 严格字段白名单（含 key/id 一致性与官方 `semver` 范围校验）；引入正式依赖 `semver@^7.8.2` 统一支撑完整 npm SemVer 范围、部分版本、预发布与完整 token 边界版本提取；`allowedTools` 严格同时绑定 `(id, binary)`，`executeDelegatedCliToolInstall()` 默认 fail-closed 并通过 `allowedInstallSpecs` 4 元组白名单彻底阻断远端包身份替换。
+  - **CLI 与 Web 管理端**：新增 `tekon worker list|status|token-create|enroll|start|drain|resume|revoke|jobs|resume-job`（JSON 出口统一脱敏）与 `tekon tool list|add|remove|sync`；Web 新增「设置 → 执行节点」（`/settings/workers`）7 号页签，支持接入码生成、在线节点状态与排空/恢复/吊销、远端任务队列审批与恢复及 L2 CLI 工具登记管理。
+  - **独立对抗审查与验收**：经 Codex (`gpt-6.3-astra`) 7 轮连续对抗复审清零（27 Must Fix 逐轮收敛 `27 → 16 → 9 → 5 → 4 → 1 → 0`，最终 **`APPROVE / Must Fix: 0`**）、全仓自动化回归（298/298 文件 3,045 passed、Playwright 10/10）及内置浏览器 + 真实出站 macOS/arm64 `tekon worker` 守护进程全流程实测，完整证据归档于 [v0.46.0 M2 验收报告](docs/reviews/2026-12-29-v0.46.0-m2-acceptance.md)。
+
 ## 0.45.0 — 2026-12-29
 
 - **ADE M1b 里程碑 — 随身控制面与飞书 IM 双向控制（Anywhere Access）**：

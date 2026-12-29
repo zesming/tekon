@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { openTekonDatabase, type TekonDatabase } from '../db/connection.js';
 
-export const HUB_SCHEMA_VERSION = 2;
+export const HUB_SCHEMA_VERSION = 3;
 
 export function resolveTekonHome(userHome?: string): string {
   const base = userHome ?? process.env.TEKON_USER_HOME ?? homedir();
@@ -47,6 +47,22 @@ export function openHubDatabase(options: { userHome?: string; dbPath?: string } 
   const db = openTekonDatabase({ filename: dbPath });
   ensurePrivateFileMode(dbPath);
   migrateHubDatabase(db);
+  // Safe additive column migrations for existing Hub DBs
+  const existingCols = new Set(
+    (
+      db.prepare('pragma table_info(hub_worker_jobs)').all() as Array<{ name: string }>
+    ).map((c) => c.name),
+  );
+  if (!existingCols.has('handoff_commit_key')) {
+    db.exec('alter table hub_worker_jobs add column handoff_commit_key text');
+  }
+  if (!existingCols.has('handoff_commit_state')) {
+    db.exec('alter table hub_worker_jobs add column handoff_commit_state text');
+  }
+  if (!existingCols.has('handoff_commit_result_json')) {
+    db.exec('alter table hub_worker_jobs add column handoff_commit_result_json text');
+  }
+
   return db;
 }
 
@@ -229,6 +245,98 @@ export function migrateHubDatabase(db: TekonDatabase): void {
         updated_at text not null,
         primary key (project_id, run_id, channel, chat_id)
       );
+
+      -- Hub Schema v3 (M2: Cross-Device Execution Mesh - tekon worker)
+      create table if not exists hub_worker_enrollments (
+        id text primary key,
+        code_hash text not null unique,
+        label text not null,
+        project_ids_json text not null,
+        trust_zone text not null default 'remote-worker',
+        expires_at text not null,
+        redeemed_at text,
+        redeemed_worker_id text,
+        created_by_principal_id text,
+        created_at text not null
+      );
+      create index if not exists idx_hub_worker_enroll_hash on hub_worker_enrollments(code_hash);
+
+      create table if not exists hub_workers (
+        id text primary key,
+        principal_id text not null references hub_principals(id) on delete cascade,
+        name text not null,
+        os text not null,
+        arch text not null,
+        hostname text not null,
+        trust_zone text not null default 'remote-worker',
+        capabilities_json text not null,
+        policy_summary_json text not null,
+        status text not null default 'online',
+        max_concurrency integer not null default 2,
+        active_jobs integer not null default 0,
+        last_heartbeat_at text not null,
+        lease_expires_at text not null,
+        revoked_at text,
+        created_at text not null,
+        updated_at text not null
+      );
+      create index if not exists idx_hub_workers_principal on hub_workers(principal_id);
+      create index if not exists idx_hub_workers_status on hub_workers(status, lease_expires_at);
+
+      create table if not exists hub_worker_jobs (
+        id text primary key,
+        project_id text not null,
+        run_id text not null,
+        node_id text not null,
+        request_id text,
+        job_kind text not null,
+        driver text,
+        target_worker_id text,
+        assigned_worker_id text,
+        requires_capabilities_json text not null default '[]',
+        requires_write integer not null default 0,
+        target_os text,
+        cross_boundary_approved integer not null default 0,
+        approved_worker_id text,
+        approved_trust_zone text,
+        approved_attempt integer,
+        status text not null default 'queued',
+        payload_json text not null,
+        internal_handoff_token text,
+        envelope_signature text,
+        lease_id text,
+        lease_expires_at text,
+        attempt integer not null default 1,
+        result_json text,
+        error_message text,
+        handoff_commit_key text,
+        handoff_commit_state text,
+        handoff_commit_result_json text,
+        created_by_principal_id text,
+        created_at text not null,
+        updated_at text not null,
+        completed_at text
+      );
+      create index if not exists idx_hub_worker_jobs_status on hub_worker_jobs(status, lease_expires_at);
+      create index if not exists idx_hub_worker_jobs_run on hub_worker_jobs(project_id, run_id);
+      create unique index if not exists idx_hub_worker_jobs_handoff_dedup
+        on hub_worker_jobs(project_id, run_id, request_id)
+        where request_id is not null;
+
+      create table if not exists hub_worker_artifacts (
+        id text primary key,
+        job_id text not null references hub_worker_jobs(id) on delete cascade,
+        worker_id text not null,
+        attempt integer not null default 1,
+        kind text not null,
+        filename text not null,
+        mime_type text not null,
+        sha256 text not null,
+        size_bytes integer not null,
+        storage_path text not null,
+        created_at text not null
+      );
+      create index if not exists idx_hub_worker_artifacts_job on hub_worker_artifacts(job_id);
     `);
 
     const addColumnIfMissing = (table: string, col: string, ddl: string) => {
@@ -243,6 +351,14 @@ export function migrateHubDatabase(db: TekonDatabase): void {
     addColumnIfMissing('hub_stepup_challenges', 'project_id', "text not null default ''");
     addColumnIfMissing('hub_stepup_grants', 'project_id', "text not null default ''");
     addColumnIfMissing('hub_passkey_reg_challenges', 'stepup_verified', 'integer not null default 0');
+    addColumnIfMissing('hub_worker_enrollments', 'trust_zone', "text not null default 'remote-worker'");
+    addColumnIfMissing('hub_workers', 'trust_zone', "text not null default 'remote-worker'");
+    addColumnIfMissing('hub_worker_jobs', 'driver', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'approved_worker_id', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'approved_trust_zone', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'approved_attempt', 'integer');
+    addColumnIfMissing('hub_worker_jobs', 'internal_handoff_token', 'text');
+    addColumnIfMissing('hub_worker_artifacts', 'attempt', 'integer not null default 1');
 
     db.prepare(
       'insert or ignore into hub_schema_migrations (version, applied_at) values (?, ?)',

@@ -194,6 +194,23 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   'im.startLark': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
   'im.stopLark': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
   'im.sendTest': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+
+  // M2: Cross-Device Worker Mesh & L2 Tool Sync
+  'worker.list': { requiredScope: 'read', requiresProject: false },
+  'worker.listJobs': { requiredScope: 'read', requiresProject: false },
+  'worker.routePreview': { requiredScope: 'read', requiresProject: false },
+  'worker.enqueueJob': { requiredScope: 'operate', requiresProject: false },
+  'worker.resumeJob': { requiredScope: 'operate', requiresProject: false },
+  'worker.sweepLeases': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'worker.approveCrossBoundary': { requiredScope: 'approve', requiresProject: false },
+  'worker.createEnrollment': { requiredScope: 'admin', requiresProject: false },
+  'worker.drain': { requiredScope: 'admin', requiresProject: false },
+  'worker.resume': { requiredScope: 'admin', requiresProject: false },
+  'worker.revoke': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'tool.listCli': { requiredScope: 'read', requiresProject: false },
+  'tool.addCli': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'tool.removeCli': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'tool.syncPlan': { requiredScope: 'read', requiresProject: false },
 };
 
 export function resolveProcedurePolicy(path: string): ProcedureAuthPolicy {
@@ -233,6 +250,14 @@ export function authorizePrincipalForProcedure(input: {
   rawInput?: unknown;
   hasValidStepUp?: boolean;
 }): void {
+  // P0-04: Worker bearer tokens are strictly isolated to `/api/worker/*` transport —
+  // NEVER allowed to invoke Hub control-plane RPCs!
+  if (input.principal.kind === 'worker') {
+    throw new ApiError(
+      'FORBIDDEN',
+      'WORKER_PRINCIPAL_RPC_FORBIDDEN: Worker 凭据仅限访问 /api/worker/* 专用传输端点，禁止调用 Hub 控制面 RPC。',
+    );
+  }
   const policy = resolveProcedurePolicy(input.path);
   const isLegacySingleRepo = input.principal.id.startsWith('prn_legacy_');
 

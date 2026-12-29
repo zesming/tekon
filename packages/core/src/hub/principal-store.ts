@@ -3,7 +3,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import type { TekonDatabase } from '../db/connection.js';
 import { appendHubAuditEvent } from './hub-db.js';
 
-export type PrincipalKind = 'owner-local' | 'owner-session' | 'issued-token';
+export type PrincipalKind = 'owner-local' | 'owner-session' | 'issued-token' | 'worker';
 export type PrincipalScope = 'read' | 'operate' | 'approve' | 'admin';
 
 export const ALL_PRINCIPAL_SCOPES: readonly PrincipalScope[] = [
@@ -292,6 +292,44 @@ export function listHubPrincipals(
   return items;
 }
 
+/**
+ * P0-04: Issues a dedicated `kind: 'worker'` Principal scoped strictly to Worker HTTP transport
+ * (rejected by all Hub control-plane RPCs and SSE streams). Caps expiry to `maxExpiresAt`.
+ */
+export function issueWorkerPrincipal(
+  db: TekonDatabase,
+  options: {
+    label: string;
+    projectIds: string[];
+    expiresAt: string;
+    createdByPrincipalId: string | null;
+  },
+): IssuedTokenResult {
+  const plaintextToken = `tkw_${randomBytes(24).toString('hex')}`;
+  const tokenHash = hashBearerToken(plaintextToken);
+  const nowIso = new Date().toISOString();
+  const id = `prn_wkr_${randomUUID().slice(0, 12)}`;
+  const scopes: PrincipalScope[] = ['read', 'operate'];
+  db.prepare(
+    `insert into hub_principals
+      (id, kind, label, token_sha256, scopes_json, project_ids_json, expires_at, created_by_principal_id, created_at)
+     values (?, 'worker', ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    id,
+    options.label.slice(0, 100),
+    tokenHash,
+    JSON.stringify(scopes),
+    JSON.stringify(options.projectIds),
+    options.expiresAt,
+    options.createdByPrincipalId,
+    nowIso,
+  );
+  const row = db
+    .prepare('select * from hub_principals where id = ?')
+    .get(id) as Record<string, unknown>;
+  return { principal: mapPrincipalRow(row), plaintextToken };
+}
+
 export function revokeHubPrincipal(
   db: TekonDatabase,
   principalId: string,
@@ -300,32 +338,63 @@ export function revokeHubPrincipal(
   if (!hasScope(actor, 'admin')) {
     throw new Error('SCOPE_DENIED: 吊销令牌需要 admin 权限。');
   }
-  const row = db
-    .prepare('select * from hub_principals where id = ?')
-    .get(principalId) as Record<string, unknown> | undefined;
-  if (!row) {
-    throw new Error(`TOKEN_NOT_FOUND: 未找到令牌 ${principalId}`);
-  }
-  const target = mapPrincipalRow(row);
-  if (target.kind === 'owner-session' && actor.kind !== 'owner-session' && actor.kind !== 'owner-local') {
-    throw new Error('OWNER_SESSION_REQUIRED: 仅本机 owner 可吊销 owner-session。');
-  }
-  if (!actor.projectIds.includes('*')) {
-    const allowed = new Set(actor.projectIds);
-    if (target.projectIds.includes('*') || !target.projectIds.every((pid) => allowed.has(pid))) {
-      throw new Error('PROJECT_SCOPE_DENIED: 无权吊销超出自身项目范围的令牌。');
-    }
-  }
-
   const now = new Date().toISOString();
-  db.prepare('update hub_principals set revoked_at = ? where id = ?').run(now, principalId);
-  appendHubAuditEvent(db, {
-    type: 'hub.token.revoked',
-    principalId: actor.id,
-    principalKind: actor.kind,
-    payload: { revokedPrincipalId: principalId, label: target.label },
+  const tx = db.transaction(() => {
+    const row = db
+      .prepare('select * from hub_principals where id = ?')
+      .get(principalId) as Record<string, unknown> | undefined;
+    if (!row) {
+      throw new Error(`TOKEN_NOT_FOUND: 未找到令牌 ${principalId}`);
+    }
+    const target = mapPrincipalRow(row);
+    if (
+      target.kind === 'owner-session' &&
+      actor.kind !== 'owner-session' &&
+      actor.kind !== 'owner-local'
+    ) {
+      throw new Error('OWNER_SESSION_REQUIRED: 仅本机 owner 可吊销 owner-session。');
+    }
+    if (!actor.projectIds.includes('*')) {
+      const allowed = new Set(actor.projectIds);
+      if (target.projectIds.includes('*') || !target.projectIds.every((pid) => allowed.has(pid))) {
+        throw new Error('PROJECT_SCOPE_DENIED: 无权吊销超出自身项目范围的令牌。');
+      }
+    }
+
+    db.prepare('update hub_principals set revoked_at = ? where id = ?').run(now, principalId);
+
+    // P1-12: Unify token.revoke & worker.revoke atomically — if this Principal belongs to a Worker,
+    // immediately mark the Worker revoked, zero active_jobs, and interrupt all active leases!
+    const hasWorkersTable = db
+      .prepare("select name from sqlite_master where type = 'table' and name = 'hub_workers'")
+      .get();
+    if (hasWorkersTable) {
+      const boundWorkers = db
+        .prepare('select id from hub_workers where principal_id = ?')
+        .all(principalId) as Array<{ id: string }>;
+      for (const bw of boundWorkers) {
+        db.prepare(
+          `update hub_workers
+           set status = 'revoked', revoked_at = coalesce(revoked_at, ?), active_jobs = 0, updated_at = ?
+           where id = ?`,
+        ).run(now, now, bw.id);
+        db.prepare(
+          `update hub_worker_jobs
+           set status = 'interrupted', error_message = ?, updated_at = ?
+           where assigned_worker_id = ? and status in ('leased', 'running')`,
+        ).run('Worker 关联令牌已吊销，在途任务进入 interrupted 等待人工显式恢复。', now, bw.id);
+      }
+    }
+
+    appendHubAuditEvent(db, {
+      type: 'hub.token.revoked',
+      principalId: actor.id,
+      principalKind: actor.kind,
+      payload: { revokedPrincipalId: principalId, label: target.label, kind: target.kind },
+    });
+    return { ...target, revokedAt: now };
   });
-  return { ...target, revokedAt: now };
+  return tx.immediate();
 }
 
 export function hasScope(principal: HubPrincipal, required: PrincipalScope): boolean {

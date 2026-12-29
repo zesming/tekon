@@ -1,6 +1,6 @@
 {
   "name": "@tekon/core",
-  "version": "0.45.0",
+  "version": "0.46.0",
   "private": true,
   "type": "module",
   "exports": {
@@ -22,11 +22,13 @@
   },
   "dependencies": {
     "better-sqlite3": "^12.10.0",
+    "semver": "^7.8.2",
     "yaml": "^2.9.0",
     "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
-    "@types/node": "^25.9.1"
+    "@types/node": "^25.9.1",
+    "@types/semver": "^7.8.0"
   }
 }

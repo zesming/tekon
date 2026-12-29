@@ -591,8 +591,8 @@ const REDACTION_ONLY_RULES: SecretRule[] = [
   {
     id: 'tekon-hub-token',
     severity: 'high',
-    pattern: /(?<![A-Za-z0-9_-])(?:tk|tkn|tkh|tko|su|pair)_[A-Za-z0-9_-]{8,}/u,
-    redactPattern: /(?<![A-Za-z0-9_-])(?:tk|tkn|tkh|tko|su|pair)_[A-Za-z0-9_-]{8,}/gu,
+    pattern: /(?<![A-Za-z0-9_-])(?:tk|tkn|tkh|tko|su|pair|wrk)_[A-Za-z0-9_-]{8,}/u,
+    redactPattern: /(?<![A-Za-z0-9_-])(?:tk|tkn|tkh|tko|su|pair|wrk)_[A-Za-z0-9_-]{8,}/gu,
     message: 'A Tekon Hub token, pairing code, or step-up token is present.',
   },
   {

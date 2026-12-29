@@ -4,25 +4,32 @@ import { basename, join, resolve } from 'node:path';
 
 import {
   addHubProject,
+  addLockedCliTool,
   addSkillFromDir,
   addTrustedMcpServer,
   appendHubAuditEvent,
+  approveCrossBoundaryWorkerJob,
   bindImAccount,
   buildSanitizedPushPayload,
   canAccessProject,
   completePasskeyRegistration,
+  computeLocalHostToolsSyncPlanAsync,
   createImCommandRouter,
   createOwnerLocalPrincipal,
   createPairingSession,
   createPasskeyRegistrationChallenge,
   createStepUpChallenge,
+  createWorkerEnrollment,
   dispatchWebPushNotifications,
   doctorMcpServers,
+  drainHubWorker,
+  enqueueWorkerJob,
   ensureVapidKeyPair,
   findDeviceByPrincipalId,
   getHubProject,
   getHubProjectByPath,
   getHubSettings,
+  getWorkerJob,
   isGitRepoDir,
   isPrincipalActive,
   issueScopedToken,
@@ -31,29 +38,44 @@ import {
   listHubDevices,
   listHubPrincipals,
   listHubProjects,
+  listHubWorkers,
   listImBindings,
   listImTaskRoutes,
+  listLockedCliTools,
   listPasskeyCredentials,
   listTrustedMcpServers,
+  listWorkerJobs,
   migrateDatabase,
   ModelCircuitBreaker,
   openHubDatabase,
   openTekonDatabase,
   probeLarkCliStatus,
+  readToolsLock,
   rebindHubProjectPath,
+  reconcileWorkerJobHandoffFromProjectDb,
+  redactSecrets,
   refreshHubProjectStatus,
   registerPushSubscription,
   removeGlobalSkill,
   removeHubProject,
+  removeLockedCliTool,
   removeTrustedMcpServer,
   renameHubProject,
+  resumeHubWorker,
+  resumeOrReconcileWorkerJob,
   revokeHubDevice,
   revokeHubPrincipal,
+  revokeHubWorker,
+  routeToWorker,
+  sweepExpiredWorkerLeases,
+  toPublicWorkerJobView,
   unbindImAccount,
   unregisterPushSubscription,
   updateHubSettings,
   verifyStepUpAssertion,
+  verifyWorkerJobArtifactRefs,
   type AgentDiscoveryRegistry,
+  type CliToolPackageManager,
   type HubPrincipal,
   type HubProjectRecord,
   type HubSettings,
@@ -62,7 +84,10 @@ import {
   type ImStatusCardPayload,
   type PrincipalScope,
   type ProviderAdapterResolver,
+  type ReconcileHandoffOutcome,
   type TekonDatabase,
+  type WorkerJobRecord,
+  type WorkerJobStatus,
 } from '@tekon/core';
 
 import { createApiCaller, type ApiCaller } from './api/root.js';
@@ -90,6 +115,16 @@ export interface HubManager {
   isProjectStillValid(projectId: string, expectedFingerprint: string | null): boolean;
   registerSseStream(principalId: string, response: ServerResponse): () => void;
   closePrincipalStreams(principalId: string): void;
+  submitWorkerHandoffBeforeComplete(
+    job: WorkerJobRecord,
+    result: Record<string, unknown>,
+    commitKey?: string,
+  ): Promise<void>;
+  reconcileWorkerJobHandoff(
+    job: WorkerJobRecord,
+    actor?: HubPrincipal,
+  ): Promise<ReconcileHandoffOutcome>;
+  reconcilePendingHandoffsStep(batchSize?: number): Promise<{ scanned: number; reconciled: number }>;
   dispatchHubProcedure(input: {
     path: string;
     rawInput: unknown;
@@ -112,6 +147,7 @@ const HUB_NAMESPACES = new Set([
   'push',
   'inbox',
   'im',
+  'worker',
 ]);
 
 export function isHubLevelProcedure(path: string): boolean {
@@ -127,7 +163,9 @@ function mapHubError(err: unknown): never {
     msg.startsWith('PRINCIPAL_NOT_FOUND') ||
     msg.startsWith('DEVICE_NOT_FOUND') ||
     msg.startsWith('IM_BINDING_NOT_FOUND') ||
-    msg.startsWith('STEP_UP_CREDENTIAL_NOT_FOUND')
+    msg.startsWith('STEP_UP_CREDENTIAL_NOT_FOUND') ||
+    msg.startsWith('WORKER_NOT_FOUND') ||
+    msg.startsWith('WORKER_JOB_NOT_FOUND')
   ) {
     throw new ApiError('NOT_FOUND', msg);
   }
@@ -139,14 +177,20 @@ function mapHubError(err: unknown): never {
     msg.startsWith('PROJECT_ACCESS_DENIED') ||
     msg.startsWith('IM_OWNER_BINDING_FORBIDDEN') ||
     msg.startsWith('IM_HIGH_RISK_FORBIDDEN') ||
-    msg.startsWith('STEP_UP_')
+    msg.startsWith('STEP_UP_') ||
+    msg.startsWith('FORBIDDEN:')
   ) {
     throw new ApiError('FORBIDDEN', msg);
   }
   if (
     msg.startsWith('PROJECT_EXISTS') ||
     msg.startsWith('REPO_MISMATCH') ||
-    msg.startsWith('PUSH_ENDPOINT_CONFLICT')
+    msg.startsWith('PUSH_ENDPOINT_CONFLICT') ||
+    msg.startsWith('WORKER_LEASE_LOST') ||
+    msg.startsWith('WORKER_ENROLL_USED') ||
+    msg.startsWith('WORKER_JOB_NOT_INTERRUPTED') ||
+    msg.startsWith('WORKER_JOB_STATE_INVALID') ||
+    msg.startsWith('HANDOFF_RECONCILE_UNKNOWN')
   ) {
     throw new ApiError('CONFLICT', msg);
   }
@@ -180,6 +224,101 @@ export async function createHubManager(
   const larkAdapter = new LarkCliImAdapter();
   const busUnsubs: Array<() => void> = [];
   const lastNotifiedState = new Map<string, string>();
+  async function reconcileWorkerJobHandoffInternal(
+    job: WorkerJobRecord,
+    actor?: HubPrincipal,
+  ): Promise<ReconcileHandoffOutcome> {
+    if (job.jobKind !== 'handoff_claim' || !job.requestId) {
+      return { outcome: 'not_committed' };
+    }
+    let extTask:
+      | {
+          status?: string;
+          idempotencyKey?: string | null;
+          summary?: string | null;
+        }
+      | null = null;
+    try {
+      const api = await resolveProjectApi(job.projectId);
+      const hoRes = (await api.handoff.get({ runId: job.runId })) as {
+        tasks?: Array<{
+          requestId?: string;
+          status?: string;
+          idempotencyKey?: string | null;
+          summary?: string | null;
+        }>;
+      };
+      extTask = hoRes.tasks?.find((t) => t.requestId === job.requestId) ?? null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        outcome: 'unknown',
+        reason: `无法连接项目库校验交接状态 (${msg})`,
+      };
+    }
+    // Delegate exact three-state decision + CAS write to shared Core function!
+    return reconcileWorkerJobHandoffFromProjectDb(hubDb, job, {
+      actor,
+      readExternalTask: () => extTask,
+    });
+  }
+
+  // P1-10: Rotating cursor so stuck/unreconcilable records at the front NEVER starve later pending records!
+  let lastReconcileCursorId = '';
+  async function reconcilePendingHandoffsStepInternal(
+    batchSize = 10,
+  ): Promise<{ scanned: number; reconciled: number }> {
+    const limit = Math.max(1, Math.min(50, batchSize));
+    let rows = hubDb
+      .prepare(
+        `select id from hub_worker_jobs
+         where job_kind = 'handoff_claim'
+           and handoff_commit_state = 'pending'
+           and status in ('interrupted', 'failed')
+           and id > ?
+         order by id asc
+         limit ?`,
+      )
+      .all(lastReconcileCursorId, limit) as Array<{ id: string }>;
+
+    if (rows.length === 0 && lastReconcileCursorId !== '') {
+      // Wrap cursor back to beginning
+      lastReconcileCursorId = '';
+      rows = hubDb
+        .prepare(
+          `select id from hub_worker_jobs
+           where job_kind = 'handoff_claim'
+             and handoff_commit_state = 'pending'
+             and status in ('interrupted', 'failed')
+           order by id asc
+           limit ?`,
+        )
+        .all(limit) as Array<{ id: string }>;
+    }
+
+    let reconciled = 0;
+    for (const row of rows) {
+      lastReconcileCursorId = row.id;
+      const j = getWorkerJob(hubDb, row.id);
+      if (!j) continue;
+      const res = await reconcileWorkerJobHandoffInternal(j);
+      if (res.outcome === 'committed') reconciled += 1;
+    }
+    if (rows.length < limit) {
+      lastReconcileCursorId = '';
+    }
+    return { scanned: rows.length, reconciled };
+  }
+
+  const workerLeaseSweeper = setInterval(() => {
+    try {
+      sweepExpiredWorkerLeases(hubDb);
+      void reconcilePendingHandoffsStepInternal(10);
+    } catch {
+      // ignore sweeper errors while closing
+    }
+  }, 5_000);
+  if (typeof workerLeaseSweeper.unref === 'function') workerLeaseSweeper.unref();
   let defaultProjectId = 'proj_default';
   const publicBaseUrl = options.publicBaseUrl?.trim().replace(/\/+$/u, '') || '';
   let runtimeServerOrigin = '';
@@ -292,8 +431,136 @@ export async function createHubManager(
     try {
       const api = projectApis.get(projectId);
       if (!api) return;
-      const detailRes = (await api.task.get({ runId })) as { task: ImTaskDetailLike };
+      const detailRes = (await api.task.get({ runId })) as {
+        task: Omit<ImTaskDetailLike, 'nodes'> & {
+          nodes: Array<{
+            id: string;
+            name: string;
+            status: string;
+            executionTarget?: string;
+            resolvedExecutionTarget?: string;
+            workspace?: 'worktree' | 'none';
+            requiresWrite?: boolean;
+            writeScope?: string[];
+            driver?: string;
+          }>;
+          activeHandoff?: {
+            task?: {
+              requestId?: string;
+              nodeId?: string;
+              targetAgent?: string;
+              requiredCapabilities?: string[];
+              sourceCommit?: string | null;
+            };
+            executionPrompt?: string;
+            copyablePrompt?: string;
+            handoffToken?: string | null;
+          } | null;
+        };
+      };
       const detail = detailRes.task;
+
+      // M2 Auto-Claim Bridge (Journey B + P0-05 + P0-06 + P0-07 + P1-08 + P1-09):
+      // - NEVER auto-claim `human` executionTarget or `targetAgent === 'human'` nodes!
+      // - Derive `requiresWrite` from authoritative runtime node `requiresWrite` / `workspace !== 'none'`!
+      // - Pass sanitized, token-free `executionPrompt` + `hasGitBundle` / `sourceCommit` so production Worker executes end-to-end!
+      // - Store `handoffToken` strictly in `internalHandoffToken` (NEVER inside payload_json!).
+      // - Respect persistent `(project_id, run_id, request_id)` uniqueness even if prior job is `interrupted`!
+      if (
+        (eventType === 'handoff/offered' || detail.pauseReason === 'awaiting_external') &&
+        detail.activeHandoff?.task?.requestId
+      ) {
+        const reqId = detail.activeHandoff.task.requestId;
+        const handoffNodeId = detail.activeHandoff.task.nodeId || detail.currentNodeId || '';
+        const nodeRec = detail.nodes.find((n) => n.id === handoffNodeId);
+        const isHumanTarget =
+          detail.activeHandoff.task.targetAgent === 'human' ||
+          nodeRec?.executionTarget === 'human' ||
+          nodeRec?.resolvedExecutionTarget === 'human';
+        const isExternalAutoEligible =
+          !isHumanTarget &&
+          (nodeRec?.resolvedExecutionTarget === 'external' ||
+            nodeRec?.executionTarget === 'external');
+
+        const existingAny = hubDb
+          .prepare(
+            'select id from hub_worker_jobs where project_id = ? and run_id = ? and request_id = ?',
+          )
+          .get(projectId, runId, reqId);
+
+        if (isExternalAutoEligible && !existingAny) {
+          const reqCaps = Array.isArray(detail.activeHandoff.task.requiredCapabilities)
+            ? detail.activeHandoff.task.requiredCapabilities
+            : [];
+          // P0-07: Authoritative write mode derived from runtime `workspace !== 'none'` (fail-safe to true if absent!)
+          const requiresWrite =
+            typeof nodeRec?.requiresWrite === 'boolean'
+              ? nodeRec.requiresWrite
+              : nodeRec?.workspace !== undefined
+                ? nodeRec.workspace !== 'none'
+                : true;
+          const driver = nodeRec?.driver && nodeRec.driver !== 'human' ? nodeRec.driver : null;
+          const handoffToken = detail.activeHandoff.handoffToken ?? null;
+
+          // P0-06: Build sanitized, token-free execution prompt for remote Worker
+          let rawPrompt =
+            typeof detail.activeHandoff.executionPrompt === 'string' &&
+            detail.activeHandoff.executionPrompt.trim()
+              ? detail.activeHandoff.executionPrompt.trim()
+              : typeof detail.activeHandoff.copyablePrompt === 'string' &&
+                  detail.activeHandoff.copyablePrompt.trim()
+                ? (detail.activeHandoff.copyablePrompt.split(/\n## 完成后的回传方式/u)[0] ?? '').trim()
+                : `请完成任务「${detail.title}」节点「${nodeRec?.name ?? handoffNodeId}」(${reqId})。`;
+          if (handoffToken) {
+            rawPrompt = rawPrompt.split(handoffToken).join('[REDACTED]');
+          }
+          const sanitizedPrompt = redactSecrets(rawPrompt).content.trim();
+          const projRec = getHubProject(hubDb, projectId);
+          const sourceCommit =
+            typeof detail.activeHandoff.task.sourceCommit === 'string' &&
+            detail.activeHandoff.task.sourceCommit.trim()
+              ? detail.activeHandoff.task.sourceCommit.trim()
+              : null;
+          const hasGitBundle = Boolean(projRec?.repoPath && isGitRepoDir(projRec.repoPath));
+
+          const route = routeToWorker(hubDb, {
+            projectId,
+            requiresCapabilities: reqCaps,
+            requiresWrite,
+            driver: driver ?? undefined,
+          });
+          if (route.placement === 'worker' && handoffToken) {
+            try {
+              enqueueWorkerJob(hubDb, {
+                projectId,
+                runId,
+                nodeId: handoffNodeId || 'handoff',
+                requestId: reqId,
+                jobKind: 'handoff_claim',
+                driver,
+                targetWorkerId: route.worker.id,
+                requiresCapabilities: reqCaps,
+                requiresWrite,
+                crossBoundaryApproved: !route.crossBoundaryApprovalRequired,
+                approvedWorkerId: !route.crossBoundaryApprovalRequired ? route.worker.id : null,
+                approvedTrustZone: null,
+                internalHandoffToken: handoffToken,
+                payload: {
+                  requestId: reqId,
+                  title: detail.title,
+                  prompt: sanitizedPrompt,
+                  requiredCapabilities: reqCaps,
+                  ...(sourceCommit ? { sourceCommit } : {}),
+                  ...(hasGitBundle ? { hasGitBundle: true } : {}),
+                },
+                actor: createOwnerLocalPrincipal(),
+              });
+            } catch {
+              // Concurrent unique index conflict — already enqueued once; never duplicate!
+            }
+          }
+        }
+      }
 
       // 1) MF-B14/B15 (#10): Match real runtime states emitted via checkpoint/waiting, blueprint/updated, handoff/offered, workflow/status!
       let pushType: 'needs_you' | 'task_completed' | 'task_failed' | null = null;
@@ -744,6 +1011,31 @@ export async function createHubManager(
             case 'tool.doctorMcps': {
               return { checks: doctorMcpServers(userHome) };
             }
+            case 'tool.listCli': {
+              return { tools: listLockedCliTools(userHome) };
+            }
+            case 'tool.addCli': {
+              const tool = addLockedCliTool(
+                {
+                  id: String(inp.id ?? ''),
+                  binary: String(inp.binary ?? ''),
+                  packageManager: String(inp.packageManager ?? 'manual') as CliToolPackageManager,
+                  packageName: String(inp.packageName ?? ''),
+                  versionConstraint:
+                    typeof inp.versionConstraint === 'string' ? inp.versionConstraint : undefined,
+                  description: typeof inp.description === 'string' ? inp.description : undefined,
+                },
+                userHome,
+              );
+              return { tool };
+            }
+            case 'tool.removeCli': {
+              return { removed: removeLockedCliTool(String(inp.id ?? ''), userHome) };
+            }
+            case 'tool.syncPlan': {
+              const lock = readToolsLock(userHome);
+              return { plan: await computeLocalHostToolsSyncPlanAsync(lock) };
+            }
             case 'failover.listCircuitBreakers': {
               return { entries: circuitBreaker.listOpen() };
             }
@@ -1181,6 +1473,206 @@ export async function createHubManager(
               });
               return { messageId: sent.messageId, sent: true };
             }
+
+            // ── M2: Cross-Device Worker Mesh ──
+            case 'worker.list': {
+              return {
+                workers: listHubWorkers(hubDb, {
+                  includeRevoked: Boolean(inp.includeRevoked),
+                  viewer: principal,
+                }),
+              };
+            }
+            case 'worker.createEnrollment': {
+              const created = createWorkerEnrollment(hubDb, {
+                label: String(inp.label ?? ''),
+                projectIds: Array.isArray(inp.projectIds)
+                  ? (inp.projectIds as string[])
+                  : [defaultProjectId],
+                trustZone: typeof inp.trustZone === 'string' ? inp.trustZone : undefined,
+                ttlMinutes: typeof inp.ttlMinutes === 'number' ? inp.ttlMinutes : 10,
+                issuer: principal,
+              });
+              const enrollCommand = `tekon worker enroll --hub ${trustedOrigin.origin} --code ${created.enrollmentCode}`;
+              return {
+                enrollment: created.enrollment,
+                enrollmentCode: created.enrollmentCode,
+                enrollCommand,
+              };
+            }
+            case 'worker.drain': {
+              return { worker: drainHubWorker(hubDb, String(inp.workerId ?? ''), principal) };
+            }
+            case 'worker.resume': {
+              return { worker: resumeHubWorker(hubDb, String(inp.workerId ?? ''), principal) };
+            }
+            case 'worker.revoke': {
+              const result = revokeHubWorker(hubDb, String(inp.workerId ?? ''), principal);
+              return result;
+            }
+            case 'worker.listJobs': {
+              // P1-09: Return sanitized public DTOs (never expose raw payload, leaseId, or handoffToken!)
+              const jobs = listWorkerJobs(hubDb, {
+                projectId: typeof inp.projectId === 'string' ? inp.projectId : undefined,
+                runId: typeof inp.runId === 'string' ? inp.runId : undefined,
+                status: typeof inp.status === 'string' ? (inp.status as WorkerJobStatus) : undefined,
+                limit: typeof inp.limit === 'number' ? inp.limit : 50,
+                viewer: principal,
+              });
+              return { jobs: jobs.map(toPublicWorkerJobView) };
+            }
+            case 'worker.enqueueJob': {
+              // P1-10: Disallow crafting unbound `handoff_claim` via manual RPC!
+              if (inp.jobKind === 'handoff_claim') {
+                throw new ApiError(
+                  'BAD_REQUEST',
+                  'HANDOFF_JOB_INVALID: handoff_claim 任务仅由 Hub 自动交接桥接创建，禁止手工构造无绑定交接任务。',
+                );
+              }
+              const targetProj =
+                typeof inp.projectId === 'string' && inp.projectId.trim()
+                  ? inp.projectId.trim()
+                  : reqProjectId || defaultProjectId;
+              const reqCaps = Array.isArray(inp.requiresCapabilities)
+                ? (inp.requiresCapabilities as string[])
+                : [];
+              const requiresWrite = Boolean(inp.requiresWrite);
+              const targetWorkerId =
+                typeof inp.targetWorkerId === 'string' && inp.targetWorkerId.trim()
+                  ? inp.targetWorkerId.trim()
+                  : null;
+              const targetOs =
+                typeof inp.targetOs === 'string' && inp.targetOs.trim()
+                  ? inp.targetOs.trim()
+                  : null;
+              const driver =
+                inp.payload &&
+                typeof inp.payload === 'object' &&
+                typeof (inp.payload as Record<string, unknown>).driver === 'string'
+                  ? String((inp.payload as Record<string, unknown>).driver)
+                  : null;
+              const routeDecision = routeToWorker(hubDb, {
+                projectId: targetProj,
+                targetWorkerId: targetWorkerId ?? undefined,
+                requiresCapabilities: reqCaps,
+                requiresWrite,
+                targetOs: targetOs ?? undefined,
+                driver: driver ?? undefined,
+              });
+              // P0-05: Only pre-approve when a `local-trusted` non-cross-boundary worker matched;
+              // bind strictly to that Worker (approvedTrustZone = null, never widened!).
+              const autoApproved =
+                routeDecision.placement === 'worker' &&
+                !routeDecision.crossBoundaryApprovalRequired;
+              const job = enqueueWorkerJob(hubDb, {
+                projectId: targetProj,
+                runId: String(inp.runId ?? ''),
+                nodeId: String(inp.nodeId ?? ''),
+                requestId: typeof inp.requestId === 'string' ? inp.requestId : undefined,
+                jobKind: 'node_exec',
+                driver,
+                targetWorkerId:
+                  targetWorkerId ??
+                  (routeDecision.placement === 'worker' ? routeDecision.worker.id : null),
+                requiresCapabilities: reqCaps,
+                requiresWrite,
+                targetOs,
+                crossBoundaryApproved: autoApproved,
+                approvedWorkerId:
+                  autoApproved && routeDecision.placement === 'worker'
+                    ? routeDecision.worker.id
+                    : null,
+                approvedTrustZone: null,
+                payload:
+                  inp.payload && typeof inp.payload === 'object'
+                    ? (inp.payload as Record<string, unknown>)
+                    : {},
+                actor: principal,
+              });
+              return { job: toPublicWorkerJobView(job), routeDecision };
+            }
+            case 'worker.approveCrossBoundary': {
+              const job = approveCrossBoundaryWorkerJob(hubDb, String(inp.jobId ?? ''), principal, {
+                targetWorkerId:
+                  typeof inp.targetWorkerId === 'string' ? inp.targetWorkerId : undefined,
+                trustZone: typeof inp.trustZone === 'string' ? inp.trustZone : undefined,
+              });
+              return { job: toPublicWorkerJobView(job) };
+            }
+            case 'worker.resumeJob': {
+              const targetJobId = String(inp.jobId ?? '');
+              const existingJob = getWorkerJob(hubDb, targetJobId);
+              let readExternalTask:
+                | (() => { status?: string; idempotencyKey?: string | null; summary?: string | null } | null)
+                | undefined;
+              if (
+                existingJob &&
+                existingJob.jobKind === 'handoff_claim' &&
+                existingJob.requestId &&
+                canAccessProject(principal, existingJob.projectId)
+              ) {
+                try {
+                  const api = await resolveProjectApi(existingJob.projectId);
+                  const hoRes = (await api.handoff.get({ runId: existingJob.runId })) as {
+                    tasks?: Array<{
+                      requestId?: string;
+                      status?: string;
+                      idempotencyKey?: string | null;
+                      summary?: string | null;
+                    }>;
+                  };
+                  const found = hoRes.tasks?.find((t) => t.requestId === existingJob.requestId) ?? null;
+                  readExternalTask = () => found;
+                } catch (err) {
+                  throw new Error(
+                    `HANDOFF_RECONCILE_UNKNOWN: 无法连接项目库校验交接状态 (${err instanceof Error ? err.message : String(err)})`,
+                  );
+                }
+              }
+              const res = resumeOrReconcileWorkerJob(hubDb, {
+                jobId: targetJobId,
+                actor: principal,
+                targetWorkerId:
+                  inp.targetWorkerId === null
+                    ? null
+                    : typeof inp.targetWorkerId === 'string'
+                      ? inp.targetWorkerId
+                      : undefined,
+                readExternalTask,
+              });
+              return {
+                job: toPublicWorkerJobView(res.job),
+                ...(res.reconciled ? { reconciled: true } : {}),
+              };
+            }
+            case 'worker.routePreview': {
+              const targetProj =
+                typeof inp.projectId === 'string' && inp.projectId.trim()
+                  ? inp.projectId.trim()
+                  : reqProjectId || defaultProjectId;
+              // P1-02: Enforce project access check on routePreview!
+              if (!canAccessProject(principal, targetProj)) {
+                throw new ApiError('FORBIDDEN', `PROJECT_ACCESS_DENIED: 无权预览项目 '${targetProj}' 的 Worker 路由。`);
+              }
+              const decision = routeToWorker(hubDb, {
+                projectId: targetProj,
+                targetWorkerId:
+                  typeof inp.targetWorkerId === 'string' ? inp.targetWorkerId : undefined,
+                requiresCapabilities: Array.isArray(inp.requiresCapabilities)
+                  ? (inp.requiresCapabilities as string[])
+                  : undefined,
+                targetOs: typeof inp.targetOs === 'string' ? inp.targetOs : undefined,
+                driver: typeof inp.driver === 'string' ? inp.driver : undefined,
+                preferredLabels: Array.isArray(inp.preferredLabels)
+                  ? (inp.preferredLabels as string[])
+                  : undefined,
+                requiresWrite: Boolean(inp.requiresWrite),
+              });
+              return { decision };
+            }
+            case 'worker.sweepLeases': {
+              return sweepExpiredWorkerLeases(hubDb);
+            }
             default:
               throw new ApiError('NOT_FOUND', `Unknown Hub procedure: ${path}`);
           }
@@ -1190,7 +1682,69 @@ export async function createHubManager(
       })();
     },
 
+    async reconcileWorkerJobHandoff(
+      job: WorkerJobRecord,
+      actor?: HubPrincipal,
+    ): Promise<ReconcileHandoffOutcome> {
+      return reconcileWorkerJobHandoffInternal(job, actor);
+    },
+
+    async reconcilePendingHandoffsStep(
+      batchSize?: number,
+    ): Promise<{ scanned: number; reconciled: number }> {
+      return reconcilePendingHandoffsStepInternal(batchSize);
+    },
+
+    async submitWorkerHandoffBeforeComplete(
+      job: WorkerJobRecord,
+      result: Record<string, unknown>,
+      commitKey?: string,
+    ): Promise<void> {
+      // P1-10 + P1-11: Strictly reject unbound handoff_claim, validate ALL referenced artifacts
+      // (ownership, size, SHA-256, limits), and submit to P1-A with persisted deterministic idempotencyKey
+      // BEFORE marking the Worker Job `completed`!
+      if (job.jobKind !== 'handoff_claim') {
+        return;
+      }
+      if (!job.requestId || !job.requestId.trim()) {
+        throw new Error('HANDOFF_JOB_INVALID: handoff_claim 任务缺少绑定的 requestId，拒绝直接完成。');
+      }
+      const handoffToken = job.internalHandoffToken ?? '';
+      if (!handoffToken) {
+        throw new Error('HANDOFF_TOKEN_MISSING: Hub 缺少该交接任务的内部令牌，无法回传 P1-A。');
+      }
+      const summary = typeof result.summary === 'string' ? result.summary.trim() : '';
+      if (!summary) {
+        throw new Error('WORKER_RESULT_INVALID: Worker 回传结果必须包含非空 summary。');
+      }
+
+      const verifiedArtifacts = verifyWorkerJobArtifactRefs(hubDb, job, result.artifactIds);
+      const evidenceFiles = verifiedArtifacts.map(({ record, bytes }) => ({
+        title: record.filename,
+        filename: record.filename,
+        mimeType: record.mimeType,
+        base64: bytes.toString('base64'),
+      }));
+
+      const api = await resolveProjectApi(job.projectId);
+      await api.handoff.submit({
+        runId: job.runId,
+        requestId: job.requestId,
+        handoffToken,
+        idempotencyKey: commitKey || job.handoffCommitKey || `wjob:${job.id}:attempt:${job.attempt}`,
+        summary,
+        documentContent:
+          typeof result.documentContent === 'string' ? result.documentContent : undefined,
+        executorIdentity:
+          typeof result.executorIdentity === 'string' && result.executorIdentity.trim()
+            ? result.executorIdentity.trim()
+            : `worker:${job.assignedWorkerId ?? 'remote'}`,
+        evidenceFiles,
+      });
+    },
+
     async close(): Promise<void> {
+      clearInterval(workerLeaseSweeper);
       for (const unsub of busUnsubs.splice(0)) {
         try {
           unsub();
