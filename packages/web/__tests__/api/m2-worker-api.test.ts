@@ -109,21 +109,22 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
       maxConcurrency: 1,
       labels: ['ios-sim'],
     });
+    const workerCaps = {
+      executors: ['codex', 'mock'],
+      models: {},
+      tools: ['git', 'xcrun'],
+      capabilities: ['git', 'xcrun', 'gui'],
+      hasGui: true,
+      computerUse: true,
+      labels: ['ios-sim'],
+    };
     const creds = await enrollWorkerWithHub({
       hubUrl: server.url,
       code: enrollCode,
       name: 'Mac mini Test Worker',
       userHome: workerHome,
       policy: workerPolicy,
-      capabilities: {
-        executors: ['codex', 'mock'],
-        models: {},
-        tools: ['git', 'xcrun'],
-        capabilities: ['git', 'xcrun', 'gui'],
-        hasGui: true,
-        computerUse: true,
-        labels: ['ios-sim'],
-      },
+      capabilities: workerCaps,
     });
     expect(creds.workerId.startsWith('wkr_')).toBe(true);
 
@@ -225,6 +226,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
     const daemon = new TekonWorkerDaemon({
       credentials: creds,
       policy: workerPolicy,
+      capabilities: workerCaps,
       executeJob: async () => {
         activeExec += 1;
         peakExec = Math.max(peakExec, activeExec);
@@ -330,21 +332,22 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
       allowedExecutors: ['mock'],
       maxConcurrency: 2,
     });
+    const workerCaps2 = {
+      executors: ['mock'],
+      models: {},
+      tools: ['git', 'xcrun'],
+      capabilities: ['git', 'xcrun', 'gui'],
+      hasGui: true,
+      computerUse: true,
+      labels: ['ios'],
+    };
     const creds = await enrollWorkerWithHub({
       hubUrl: server.url,
       code: enrRes.body.result!.enrollmentCode,
       name: 'Prod Bundle Worker',
       userHome: workerHome,
       policy: workerPolicy,
-      capabilities: {
-        executors: ['mock'],
-        models: {},
-        tools: ['git', 'xcrun'],
-        capabilities: ['git', 'xcrun', 'gui'],
-        hasGui: true,
-        computerUse: true,
-        labels: ['ios'],
-      },
+      capabilities: workerCaps2,
     });
 
     // Ensure a mock-driver role exists for deterministic end-to-end production Worker execution
@@ -462,6 +465,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
     const prodDaemon = new TekonWorkerDaemon({
       credentials: creds,
       policy: workerPolicy,
+      capabilities: workerCaps2,
     });
     expect(await prodDaemon.pollOnce()).toBe(true);
 
@@ -509,6 +513,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
     const concDaemon = new TekonWorkerDaemon({
       credentials: creds,
       policy: workerPolicy, // maxConcurrency: 2
+      capabilities: workerCaps2,
       pollIntervalMs: 100,
       executeJob: async () => {
         activeCount += 1;
@@ -540,6 +545,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
     const stopRaceDaemon = new TekonWorkerDaemon({
       credentials: creds,
       policy: workerPolicy,
+      capabilities: workerCaps2,
       fetchFn: async (input, init) => {
         if (String(input).endsWith('/api/worker/poll')) {
           // Fetch a REAL signed job from Hub, hold it until `stop()` fires, then deliver the valid response!
@@ -581,6 +587,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
     const expiredStartDaemon = new TekonWorkerDaemon({
       credentials: creds,
       policy: workerPolicy,
+      capabilities: workerCaps2,
       fetchFn: async (input, init) => {
         const realResp = await fetch(input, init);
         if (String(input).endsWith('/api/worker/job/start') && realResp.ok) {
@@ -675,6 +682,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
     const offlineDaemon = new TekonWorkerDaemon({
       credentials: creds,
       policy: workerPolicy,
+      capabilities: workerCaps2,
       leaseRenewIntervalMs: 200,
       fetchFn: async (input, init) => {
         const url = String(input);
