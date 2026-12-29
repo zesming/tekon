@@ -263,6 +263,8 @@ export interface TaskNodeView {
   effort: string;
   contextMode: NodeContextMode;
   executionTarget: NodeExecutionTarget;
+  /** Effective execution target for the current attemptGeneration (stays 'external' after dynamic handoff completes even without evidence attachments). */
+  resolvedExecutionTarget?: NodeExecutionTarget;
   requiresCapabilities: string[];
   docKey: string | null;
   expectedDoc: string | null;
@@ -882,6 +884,8 @@ export function createWorkbenchRuntime(
       model?: string;
       effort?: string;
       executionTarget?: NodeExecutionTarget;
+      /** When true (e.g. dynamic planning), external/human targets are NOT exempted and fail closed. */
+      requireLocal?: boolean;
     },
   ): Promise<
     | { ok: true; snapshot: FrozenRoleSnapshot }
@@ -915,6 +919,19 @@ export function createWorkbenchRuntime(
       overrides?.executionTarget ?? loaded.agent.executionTarget ?? 'local';
     const isExternalTarget =
       effectiveTarget === 'external' || effectiveTarget === 'human';
+
+    if (overrides?.requireLocal && isExternalTarget) {
+      return {
+        ok: false,
+        blocker: {
+          roleId,
+          agentId: declaredDriver || effectiveTarget,
+          status: 'unsupported',
+          message: `动态编排角色「${loaded.agent.name ?? roleId}」声明为 ${effectiveTarget}，不支持作为本机动态编排器；请切换为本机可执行 Agent 角色`,
+        },
+      };
+    }
+
     const driver =
       declaredDriver ||
       readyAgents[0]?.id ||
@@ -1248,6 +1265,47 @@ export function createWorkbenchRuntime(
 
     const generalEntries = contextManager.listGeneralEntries(runId);
     const archives = contextManager.listArchives(runId);
+    const latestAttemptByNodeGen = new Map<
+      string,
+      { kind: string; driver: string | null }
+    >();
+    const attemptRows = db
+      .prepare(
+        `select node_id, attempt_generation, kind, driver
+         from execution_attempts
+         where run_id = ? and node_id is not null
+         order by started_at asc, rowid asc`,
+      )
+      .all(runId) as Array<{
+      node_id: string;
+      attempt_generation: number | null;
+      kind: string;
+      driver: string | null;
+    }>;
+    for (const att of attemptRows) {
+      latestAttemptByNodeGen.set(
+        `${att.node_id}:${att.attempt_generation ?? 1}`,
+        { kind: att.kind, driver: att.driver },
+      );
+    }
+
+    const externalTaskNodeGens = new Set<string>();
+    const extRows = db
+      .prepare(
+        `select et.node_id as node_id, ea.attempt_generation as attempt_generation
+         from external_tasks et
+         left join execution_attempts ea on ea.id = et.attempt_id
+         where et.run_id = ?`,
+      )
+      .all(runId) as Array<{
+      node_id: string;
+      attempt_generation: number | null;
+    }>;
+    for (const ext of extRows) {
+      if (ext.attempt_generation != null) {
+        externalTaskNodeGens.add(`${ext.node_id}:${ext.attempt_generation}`);
+      }
+    }
 
     const nodes: TaskNodeView[] = nodeRows.map((n, idx) => {
       const handoff = generalEntries
@@ -1327,6 +1385,21 @@ export function createWorkbenchRuntime(
         }
       }
 
+      const declaredTarget: NodeExecutionTarget = n.execution_target ?? 'local';
+      const attemptGen = n.attempt_generation ?? 1;
+      const genKey = `${n.id}:${attemptGen}`;
+      const latestAttempt = latestAttemptByNodeGen.get(genKey);
+      const resolvedExecutionTarget: NodeExecutionTarget =
+        declaredTarget === 'human'
+          ? 'human'
+          : declaredTarget === 'external'
+            ? 'external'
+            : latestAttempt?.kind === 'external' ||
+                latestAttempt?.driver === 'external' ||
+                externalTaskNodeGens.has(genKey)
+              ? 'external'
+              : 'local';
+
       return {
         id: n.id,
         name: n.name ?? n.id,
@@ -1337,7 +1410,8 @@ export function createWorkbenchRuntime(
         model: n.resolved_model ?? 'default',
         effort: n.resolved_effort ?? 'default',
         contextMode: n.context_mode ?? 'auto',
-        executionTarget: n.execution_target ?? 'local',
+        executionTarget: declaredTarget,
+        resolvedExecutionTarget,
         requiresCapabilities,
         docKey: n.doc_key ?? null,
         expectedDoc: n.expected_doc ?? null,
@@ -1673,8 +1747,8 @@ export function createWorkbenchRuntime(
             node.role,
             attemptGen,
             route.target,
-            model,
-            effort,
+            null,
+            null,
             extArtifacts.promptPath,
             extArtifacts.promptSha256,
             extArtifacts.contextManifestPath,
@@ -2396,7 +2470,9 @@ export function createWorkbenchRuntime(
     const sessionId = getSessionIdForRun(runId);
     const prefs = contextManager.getPreferences();
     const orchRoleId = prefs.defaultOrchestrator || 'orchestrator';
-    const resolved = await resolveRoleExecutionSpec(orchRoleId);
+    const resolved = await resolveRoleExecutionSpec(orchRoleId, {
+      requireLocal: true,
+    });
     const nowIso = () => new Date().toISOString();
 
     if (!resolved.ok) {
@@ -3191,7 +3267,26 @@ export function createWorkbenchRuntime(
         return { runId, sessionId, task: getTaskDetail(runId) };
       }
 
-      // Dynamic orchestration task
+      // Dynamic orchestration task: preflight requires an executable local driver
+      // for the orchestrator role (external/human targets are NOT exempted, MF-11).
+      const dynPrefs = contextManager.getPreferences();
+      const dynOrchRoleId = dynPrefs.defaultOrchestrator || 'orchestrator';
+      const dynOrchResolved = await resolveRoleExecutionSpec(dynOrchRoleId, {
+        requireLocal: true,
+      });
+      if (!dynOrchResolved.ok) {
+        const blocker: PreflightBlocker = {
+          nodeId: '__dynamic__',
+          nodeName: '动态编排',
+          ...dynOrchResolved.blocker,
+        };
+        const err = new Error(
+          `PREFLIGHT_BLOCKED: ${blocker.message}`,
+        ) as Error & { blockers?: PreflightBlocker[] };
+        err.blockers = [blocker];
+        throw err;
+      }
+
       await writeQueue.enqueue(() => {
         db.prepare(
           `insert into demands (id, title, body, source, created_at) values (?, ?, ?, 'workbench', ?)`,

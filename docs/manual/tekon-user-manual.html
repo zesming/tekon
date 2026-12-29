@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="Tekon 用户手册：从发起需求到检查、审批、交付与恢复。">
-<meta name="source-sha256" content="8f88a5cde722fc602e80287e53fe33b793da18111ea66242e8c037e61da1c41f">
+<meta name="source-sha256" content="f9fded97f87d1a6a5e0adff96bd9252f99e1621e77d5a1ed58babd606c83759b">
 <title>天工 Tekon · 用户手册</title>
 <style>:root{color-scheme:light;--ink:#192b35;--muted:#566971;--line:#e1e8e7;--accent:#116b59;--soft:#eef6f3;--paper:#fff;--page:#f8faf9;--sidebar:246px;--header:68px;--mono:ui-monospace,SFMono-Regular,Consolas,"Liberation Mono",monospace;--sans:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
 *{box-sizing:border-box}html{scroll-padding-top:94px}body{margin:0;background:var(--paper);color:var(--ink);font:15px/1.8 var(--sans);-webkit-font-smoothing:antialiased}a{color:var(--accent);text-decoration-thickness:1px;text-underline-offset:4px}a:hover{color:#064c3d}button{font:inherit;cursor:pointer}button,a{-webkit-tap-highlight-color:transparent}button:focus-visible,a:focus-visible,summary:focus-visible,[tabindex="0"]:focus-visible{outline:3px solid #358cba;outline-offset:4px}h1:focus,h2:focus,h3:focus,main:focus{outline:none}[hidden]{display:none!important}::selection{background:#cae9df}strong{font-weight:650}.sr-only{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}.skip-link{position:fixed;left:18px;top:-80px;z-index:30;background:var(--ink);color:#fff;padding:10px 18px;border-radius:6px}.skip-link:focus{top:10px;color:#fff}
@@ -25,7 +25,7 @@ main{margin-left:var(--sidebar);padding:112px clamp(28px,4.1vw,68px) 30px;max-wi
 <a class="skip-link" href="#main">跳到正文</a>
 <header class="site-header">
 <a class="brand" href="#1-天工是什么" aria-label="Tekon 手册首页"><span class="brand-mark" aria-hidden="true">T</span><strong>Tekon</strong><span class="brand-divider">/</span><span class="brand-label">用户手册</span></a>
-<div class="header-actions"><span class="version">v0.42.0</span><button class="read-toggle" type="button" aria-pressed="false">连续阅读</button><a class="source-link" href="https://github.com/zesming/tekon">GitHub <span aria-hidden="true">↗</span></a><button class="menu-toggle" type="button" aria-expanded="false" aria-controls="sidebar">目录</button></div>
+<div class="header-actions"><span class="version">v0.43.0</span><button class="read-toggle" type="button" aria-pressed="false">连续阅读</button><a class="source-link" href="https://github.com/zesming/tekon">GitHub <span aria-hidden="true">↗</span></a><button class="menu-toggle" type="button" aria-expanded="false" aria-controls="sidebar">目录</button></div>
 </header>
 <nav id="sidebar" class="sidebar" aria-label="手册章节">
 <p class="nav-heading">使用指南 <span>13 章</span></p>
@@ -46,12 +46,12 @@ main{margin-left:var(--sidebar);padding:112px clamp(28px,4.1vw,68px) 30px;max-wi
 </nav>
 <main id="main" tabindex="-1">
 <div class="doc-heading"><p class="eyebrow">DOCUMENTATION <span>·</span> 使用与参考</p><h1 id="天工tekon用户使用手册" tabindex="-1">天工（Tekon）用户使用手册</h1>
-<p>适用版本：<strong>v0.42.0</strong>（当前版本以根 <code>package.json</code> 为准）。固定入口：<a href="../README.md">文档总索引</a> · <a href="../product/tekon-current-product-scope.md">产品范围</a> · <a href="../technical/tekon-runtime-contract.md">运行时合同</a> · <a href="../design/tekon-run-control-design.md">运行控制设计</a> · <a href="#13-多-agent-工作台与部署指南">部署指南</a>。在目标项目根目录执行示例命令；跨仓库操作时追加 <code>--repo /path/to/project</code>。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。</p>
+<p>适用版本：<strong>v0.43.0</strong>（当前版本以根 <code>package.json</code> 为准）。固定入口：<a href="../README.md">文档总索引</a> · <a href="../product/tekon-current-product-scope.md">产品范围</a> · <a href="../technical/tekon-runtime-contract.md">运行时合同</a> · <a href="../design/tekon-run-control-design.md">运行控制设计</a> · <a href="#13-多-agent-工作台与部署指南">部署指南</a>。在目标项目根目录执行示例命令；跨仓库操作时追加 <code>--repo /path/to/project</code>。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。</p>
 </div>
 <section class="chapter" id="p0" aria-labelledby="1-天工是什么"><div class="chapter-layout"><article class="prose"><h2 id="1-天工是什么" tabindex="-1">1. 天工是什么</h2>
 <p>天工（Tekon）是本地 Agent workflow 框架。它把研发需求拆成角色任务，在隔离 worktree 中执行，运行验证关卡（Gate），并集中保存产物、日志、审批和交付证据。</p>
 <p>你可以通过 CLI 或 Web 发起任务、查看进展、处理审批，最后准备可人工审阅的 PR 材料。push 和创建 PR 需要当次人工批准；合入、上线、权限扩大及生产变更仍由人控制。</p>
-<p>当前支持 <code>codex</code>、<code>claude-code</code>、<code>mock</code>，以及 experimental 的 <code>dsh-headless</code>。DSH 必须显式选用，仅支持 Goal，联网不受限；使用前见 §5.7。</p>
+<p>当前支持 <code>codex</code>、<code>claude-code</code>、<code>agy</code>（Antigravity Desktop CLI）、<code>mock</code>，以及 experimental 的 <code>dsh-headless</code>。DSH 必须显式选用，仅支持 Goal，联网不受限；使用前见 §5.7。</p>
 <nav class="page-turn" aria-label="章节翻页"><span></span><a href="#2-天工解决什么问题"><small>下一章</small>解决什么问题 <span aria-hidden="true">→</span></a></nav></article></div></section><section class="chapter" id="p1" aria-labelledby="2-天工解决什么问题"><div class="chapter-layout"><article class="prose"><h2 id="2-天工解决什么问题" tabindex="-1">2. 天工解决什么问题</h2>
 <h3 id="21-需求进入研发前不清楚" tabindex="-1">2.1 需求进入研发前不清楚</h3>
 <p><code>draft shape</code> 把一句需求整理成需求卡：标题、正文、推荐模板、风险、非目标、开放问题和验收标准。先审阅并批准需求卡，再执行；需要终端交互澄清时使用 <code>draft new "需求文本"</code>。</p>

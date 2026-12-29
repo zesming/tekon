@@ -46,8 +46,10 @@ describe('provider registry (S1)', () => {
     expect(registry.has('mock')).toBe(true);
     expect(registry.has('claude-code')).toBe(true);
     expect(registry.has('codex')).toBe(true);
+    expect(registry.has('agy')).toBe(true);
     expect(registry.has('dsh-headless')).toBe(true);
     expect(registry.list().map((d) => d.name).sort()).toEqual([
+      'agy',
       'claude-code',
       'codex',
       'dsh-headless',

@@ -1,3 +1,4 @@
+import { createAgyAdapter } from './agy-adapter.js';
 import { createClaudeCodeAdapter } from './claude-code-adapter.js';
 import { createCodexAdapter } from './codex-adapter.js';
 import {
@@ -51,7 +52,7 @@ export class ProviderSnapshotVersionError extends Error {
 
 export interface ProviderDefinition {
   /** Provider name (matches RunProviderConfig.provider). */
-  name: 'mock' | 'claude-code' | 'codex' | 'dsh-headless';
+  name: 'mock' | 'claude-code' | 'codex' | 'agy' | 'dsh-headless';
   /**
    * Current snapshot schema version. Bump when `summarizeAgentConfig`'s shape
    * changes in a way older code cannot parse. Persisted snapshots default to 1
@@ -197,6 +198,51 @@ const codexDefinition: ProviderDefinition = {
   },
 };
 
+const agyDefinition: ProviderDefinition = {
+  name: 'agy',
+  snapshotVersion: 1,
+  create(config) {
+    const repoConfig = readTekonConfig(config.repoPath).providers?.agy;
+    const providerConfig = applyProviderRuntimeOverrides(
+      {
+        ...defaultProviderConfig('agy', config.repoPath, {
+          approvalDefault: config.approvalDefault,
+        }),
+        ...(repoConfig?.passthroughEnv ? { passthroughEnv: repoConfig.passthroughEnv } : {}),
+      },
+      config.runtime,
+    );
+    return {
+      adapter: createAgyAdapter(providerConfig, config.gateway),
+      provider: 'agy',
+      configSummary: {
+        ...summarizeAgentConfig(providerConfig),
+        schemaVersion: agyDefinition.snapshotVersion,
+      },
+    };
+  },
+  restore(input) {
+    assertSnapshotVersion(input.snapshot, this.snapshotVersion);
+    const parsed = agentAdapterConfigSchema.safeParse(
+      input.snapshot.configSummary,
+    );
+    if (!parsed.success || parsed.data.provider !== 'agy') {
+      throw new Error(
+        `Run ${input.snapshot.runId} has a non-replayable agy provider snapshot; it may be corrupted or from an incompatible version.`,
+      );
+    }
+    const config = applyProviderRuntimeOverrides(parsed.data, input.runtime);
+    return {
+      adapter: createAgyAdapter(config, input.gateway),
+      provider: 'agy',
+      configSummary: {
+        ...summarizeAgentConfig(config),
+        schemaVersion: agyDefinition.snapshotVersion,
+      },
+    };
+  },
+};
+
 const dshHeadlessDefinition: ProviderDefinition = {
   name: 'dsh-headless',
   snapshotVersion: 1,
@@ -300,6 +346,7 @@ const BUILT_IN: ProviderDefinition[] = [
   mockDefinition,
   claudeCodeDefinition,
   codexDefinition,
+  agyDefinition,
   dshHeadlessDefinition,
 ];
 

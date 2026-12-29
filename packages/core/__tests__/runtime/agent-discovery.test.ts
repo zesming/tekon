@@ -156,4 +156,75 @@ describe('agent-discovery', () => {
       expect(t).toBeLessThanOrEqual(5_000);
     }
   });
+
+  it('discovers installed agy CLI, merges real models from `agy models`, and isolates cross-provider secrets during probeAll (MF-01)', async () => {
+    const fakeHome = makeTempDir('tekon-agy-home-');
+    const fakeBin = join(fakeHome, 'bin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'agy'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    writeFileSync(join(fakeBin, 'claude'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+
+    const agyEnvs: NodeJS.ProcessEnv[] = [];
+    const claudeEnvs: NodeJS.ProcessEnv[] = [];
+    const registry = createAgentDiscoveryRegistry({
+      userHome: fakeHome,
+      env: {
+        PATH: fakeBin,
+        HOME: fakeHome,
+        OPENAI_API_KEY: 'sk-openai-secret',
+        ANTHROPIC_API_KEY: 'sk-ant-secret',
+        GEMINI_API_KEY: 'gem-secret',
+        GOOGLE_CLIENT_SECRET: 'google-client-secret',
+        NODE_OPTIONS: '--require evil.js',
+      },
+      probeDeps: {
+        runCommand: async (cmd, args, receivedEnv) => {
+          if (cmd.endsWith('/agy')) {
+            agyEnvs.push(receivedEnv);
+            if (args.includes('--version')) return '1.6.0';
+            if (args.includes('models')) {
+              return [
+                'Fetching available models...',
+                'gemini-4-neon-xhigh\tGemini Neon (XHigh)',
+                'claude-opus-5-5-high\tClaude Opus 5.5 (High)',
+              ].join('\n');
+            }
+          }
+          if (cmd.endsWith('/claude')) {
+            claudeEnvs.push(receivedEnv);
+            if (args.includes('--version')) return '2.1.0';
+            if (args.includes('auth')) {
+              return JSON.stringify({ loggedIn: true, authMethod: 'subscription' });
+            }
+          }
+          return undefined;
+        },
+      },
+    });
+    const snap = await registry.getSnapshot();
+    const agy = snap.agents.find((a) => a.id === 'agy');
+    expect(agy).toBeDefined();
+    expect(agy?.status).toBe('ready');
+    expect(agy?.version).toBe('1.6.0');
+    expect(agy?.models[0]).toBe('gemini-4-neon-xhigh');
+    expect(agy?.models).toContain('claude-opus-5-5-high');
+    expect(agy?.efforts).toContain('xhigh');
+
+    expect(agyEnvs.length).toBeGreaterThan(0);
+    for (const e of agyEnvs) {
+      expect(e.GEMINI_API_KEY).toBe('gem-secret');
+      expect(e.OPENAI_API_KEY).toBeUndefined();
+      expect(e.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(e.GOOGLE_CLIENT_SECRET).toBeUndefined();
+      expect(e.NODE_OPTIONS).toBeUndefined();
+    }
+    expect(claudeEnvs.length).toBeGreaterThan(0);
+    for (const e of claudeEnvs) {
+      expect(e.ANTHROPIC_API_KEY).toBe('sk-ant-secret');
+      expect(e.OPENAI_API_KEY).toBeUndefined();
+      expect(e.GEMINI_API_KEY).toBeUndefined();
+      expect(e.GOOGLE_CLIENT_SECRET).toBeUndefined();
+      expect(e.NODE_OPTIONS).toBeUndefined();
+    }
+  });
 });

@@ -1,5 +1,17 @@
 # 变更日志
 
+## 0.43.0 — 2026-12-29
+
+- **原生 Antigravity Desktop (`agy` CLI) 驱动与探测**：
+  - 新增 `agy` 原生适配器（`packages/core/src/runtime/agy-adapter.ts`）并注册至 `ProviderRegistry` 与 `defaultCommandPolicy`，支持 `--output-format json`、模型与 6 档 Effort（`none/low/medium/high/xhigh/max`）透传、只读沙箱（`--sandbox --mode plan`）与可写模式（`--mode accept-edits --add-dir`）、精确环境变量隔离、`session_not_found` 回退重放完整 `fallbackPrompt` 及缓存/Token 归一化解析。
+  - 本机 Agent 探测（`agent-discovery.ts` / `provider-probe.ts` / `tekon doctor`）新增原生 `agy` 探测，自动解析 `agy models` 可用模型列表并在 Web 工作台显示 Antigravity 图标。
+- **Web 管理端安全 Markdown 富文本渲染与外部节点交互修复**：
+  - 新增零依赖、纯 React 虚拟 DOM 的 XSS 安全 Markdown 渲染组件（`MarkdownContent.tsx`），支持标题、表格、代码块、列表/任务列表、引用、行内代码、加粗/斜体/删除线与安全链接（拒绝 `javascript:` / `data:` 协议），应用于节点结论正文、固化文档阅读器、外部交接 `task.md` 预览及归档/上下文条目，完整适配浅色与深色模式。
+  - 修复外部交接节点在 `awaiting_external` 时卡片副标题误显示「等待上游节点完成」及模型标签/执行回溯误回退显示默认本地模型的问题。
+- **Claude CLI 只读节点输出契约修复与 CLI 源码运行改进**：
+  - 修复 `workspace: none` 只读节点在 `Claude Code` 禁用 `Write/Edit/NotebookEdit` 的同时仍要求写入 `$TEKON_OUTPUT_DIR/*.md` 导致的权限冲突与冗余重试：只读节点改为明确的 stdout-only Markdown + 末尾 `json` 交接块契约，运行时自动解析 `summary`/`docTitle`/`docSummary` 并剥离尾部元数据块后再固化文档。
+  - `resolveTekonRoot()` 在未设置 `TEKON_HOME` 且无 `~/.tekon` 时自动回退识别当前 CLI 所在的 monorepo 源码根目录，源码目录可直接运行 `tekon ui`。
+
 ## 0.42.0 — 2026-12-29
 
 - **P0 上下文效率、审计追溯与执行安全加固**：

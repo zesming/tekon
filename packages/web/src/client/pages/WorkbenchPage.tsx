@@ -14,7 +14,6 @@ import { rpc } from '../lib/rpc-client.js';
 import { openSessionStream } from '../lib/session-stream.js';
 import type {
   agentDiscoverySnapshotSchema,
-  discoveredAgentSchema,
   dynamicBlueprintNodeRpcSchema,
   linearWorkflowRecordSchema,
   roleRecordSchema,
@@ -23,8 +22,18 @@ import type {
   taskNodeViewSchema,
   workbenchPreferencesSchema,
 } from '../../shared/workbench-contract.js';
-import { AgentIcon, WbIcons, roleColor } from '../components/workbench/AgentIcon.js';
+import {
+  AgentIcon,
+  WbIcons,
+  resolveNodeExecutionDisplay,
+  roleColor,
+} from '../components/workbench/AgentIcon.js';
 import { InspectorDrawer } from '../components/workbench/InspectorDrawer.js';
+import { MarkdownContent } from '../components/workbench/MarkdownContent.js';
+import {
+  computePreflightBlockers,
+  isExecutableAgent,
+} from '../components/workbench/preflight.js';
 import {
   RightVerticalRail,
   TopDotLineRail,
@@ -34,7 +43,6 @@ import { SettingsView, type SettingsTab } from '../components/workbench/Settings
 import { WidthMenu, type ContentWidthPreset } from '../components/workbench/WidthMenu.js';
 
 type AgentSnapshot = z.infer<typeof agentDiscoverySnapshotSchema>;
-type DiscoveredAgent = z.infer<typeof discoveredAgentSchema>;
 type RoleRecord = z.infer<typeof roleRecordSchema>;
 type WorkflowRecord = z.infer<typeof linearWorkflowRecordSchema>;
 type TaskListItem = z.infer<typeof taskListItemSchema>;
@@ -109,10 +117,6 @@ function mapNodeToRailState(
   if (node.status === 'cancelled' || node.status === 'interrupted') return 'cancelled';
   if (node.status === 'running') return 'running';
   return 'pending';
-}
-
-function isExecutableAgent(agent: DiscoveredAgent | undefined): boolean {
-  return Boolean(agent && agent.status === 'ready' && agent.executable !== false);
 }
 
 function statusDotClass(task: TaskListItem | TaskDetail): string {
@@ -547,44 +551,17 @@ export function WorkbenchPage() {
   );
   const roleMap = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
 
-  const preflightBlockers = useMemo(() => {
-    if (!agentsSnapshot) return [];
-    const readyAgent = agentsSnapshot.agents.find((a) => isExecutableAgent(a));
-    const neededRoleIds = new Set<string>();
-    if (heroSelection === '__dynamic__') {
-      neededRoleIds.add(prefs.defaultOrchestrator || 'orchestrator');
-    } else {
-      const wf = workflows.find((w) => w.id === heroSelection);
-      if (wf) {
-        for (const n of wf.nodes) neededRoleIds.add(n.role);
-      }
-    }
-    const blockers: Array<{ roleId: string; driver: string; status: DiscoveredAgent['status']; hint?: string }> = [];
-    for (const rid of neededRoleIds) {
-      const role = roleMap.get(rid);
-      if (!role) continue;
-      const effectiveDriver =
-        role.driver.trim() ||
-        readyAgent?.id ||
-        agentsSnapshot.agents[0]?.id ||
-        'claude-code';
-      const ag = agentMap.get(effectiveDriver);
-      if (!isExecutableAgent(ag)) {
-        blockers.push({
-          roleId: rid,
-          driver: effectiveDriver,
-          status: ag?.status ?? 'not_installed',
-          hint:
-            ag?.status === 'unauthenticated'
-              ? ag.loginHint
-              : ag?.status === 'unsupported'
-                ? ag.unsupportedHint
-                : ag?.installHint,
-        });
-      }
-    }
-    return blockers;
-  }, [agentsSnapshot, heroSelection, workflows, prefs.defaultOrchestrator, roleMap, agentMap]);
+  const preflightBlockers = useMemo(
+    () =>
+      computePreflightBlockers({
+        agentsSnapshot,
+        heroSelection,
+        workflows,
+        defaultOrchestrator: prefs.defaultOrchestrator,
+        roles,
+      }),
+    [agentsSnapshot, heroSelection, workflows, prefs.defaultOrchestrator, roles],
+  );
 
   // ── Hero Attachment Upload ──
   async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
@@ -612,7 +589,11 @@ export function WorkbenchPage() {
     const prompt = heroPrompt.trim();
     if (!prompt || creatingTask) return;
     if (preflightBlockers.length > 0) {
-      notify(`存在未就绪 Agent：${preflightBlockers.map((b) => b.driver).join(', ')}`);
+      notify(
+        `前置检查未通过：${preflightBlockers
+          .map((b) => (b.reason ? `${b.roleId}（${b.reason}）` : b.driver))
+          .join(', ')}`,
+      );
       return;
     }
     setCreatingTask(true);
@@ -1024,17 +1005,38 @@ export function WorkbenchPage() {
 
   const railSteps: RailStepItem[] = useMemo(() => {
     if (!currentTask) return [];
-    return currentTask.nodes.map((n) => ({
-      id: n.id,
-      name: n.name,
-      role: n.role,
-      driver: n.driver,
-      model: n.model,
-      effort: n.effort,
-      state: mapNodeToRailState(n, currentTask),
-      durationSec: n.durationMs ? `${(n.durationMs / 1000).toFixed(1)}s` : undefined,
-      reuseAnchorOrder: n.reuseAnchorOrder,
-    }));
+    const activeHandoff = currentTask.activeHandoff ?? null;
+    const evidenceItems = currentTask.evidenceItems ?? [];
+    return currentTask.nodes.map((n) => {
+      const isActiveHandoffNode = activeHandoff?.task.nodeId === n.id;
+      const hasExternalEvidence = evidenceItems.some((e) => e.nodeId === n.id);
+      const display = resolveNodeExecutionDisplay({
+        role: n.role,
+        driver: n.driver,
+        model: n.model,
+        effort: n.effort,
+        resolvedExecutionTarget: n.resolvedExecutionTarget,
+        executionTarget: n.executionTarget,
+        isActiveHandoffNode,
+        activeHandoffTargetAgent: isActiveHandoffNode
+          ? activeHandoff?.task.targetAgent
+          : null,
+        hasExternalEvidence,
+      });
+      return {
+        id: n.id,
+        name: n.name,
+        role: n.role,
+        driver: n.driver,
+        model: n.model,
+        effort: n.effort,
+        executionTarget: display.target,
+        resolvedExecutionTarget: n.resolvedExecutionTarget,
+        state: mapNodeToRailState(n, currentTask),
+        durationSec: n.durationMs ? `${(n.durationMs / 1000).toFixed(1)}s` : undefined,
+        reuseAnchorOrder: n.reuseAnchorOrder,
+      };
+    });
   }, [currentTask]);
 
   function scrollToNode(nodeId: string) {
@@ -1257,20 +1259,20 @@ export function WorkbenchPage() {
                   <div className="wb-action-strip" style={{ margin: '0 0 10px 0' }} data-testid="preflight-blocker">
                     <div className="wb-as-row">
                       <span className="wb-as-title">
-                        前置检查：以下 Agent 尚未就绪（
+                        前置检查：
                         {preflightBlockers
-                          .map(
-                            (b) =>
-                              `${b.driver}: ${
-                                b.status === 'unauthenticated'
-                                  ? '未登录'
-                                  : b.status === 'unsupported'
-                                    ? '未注册驱动'
-                                    : '未安装'
-                              }`,
+                          .map((b) =>
+                            b.reason
+                              ? `${b.roleId}: ${b.reason}`
+                              : `${b.driver}: ${
+                                  b.status === 'unauthenticated'
+                                    ? '未登录'
+                                    : b.status === 'unsupported'
+                                      ? '未注册驱动'
+                                      : '未安装'
+                                }`,
                           )
                           .join(' / ')}
-                        ）
                       </span>
                       <div className="wb-as-btns">
                         <button
@@ -1731,6 +1733,13 @@ export function WorkbenchPage() {
                                 agentsSnapshot?.agents.find((a) => isExecutableAgent(a))?.id ||
                                 agentsSnapshot?.agents[0]?.id ||
                                 'claude-code';
+                              const stepExecTarget =
+                                step.executionTarget ?? r?.executionTarget ?? 'local';
+                              const stepDisplay = resolveNodeExecutionDisplay({
+                                role: step.roleId,
+                                driver: r?.driver || readyAgentId,
+                                executionTarget: stepExecTarget,
+                              });
                               return (
                                 <div key={step.id} className="wb-step-row" style={{ marginBottom: 0 }}>
                                   <div className="wb-step-main">
@@ -1749,7 +1758,7 @@ export function WorkbenchPage() {
                                         }
                                       />
                                       <div className="wb-select-with-icon" style={{ minWidth: 130 }}>
-                                        <AgentIcon agentId={r?.driver || readyAgentId} size="sm" />
+                                        <AgentIcon agentId={stepDisplay.iconAgentId} size="sm" />
                                         <select
                                           className="wb-select"
                                           value={step.roleId}
@@ -1841,14 +1850,31 @@ export function WorkbenchPage() {
                         currentTask.status === 'paused' &&
                         currentTask.pauseReason === 'confirm_checkpoint' &&
                         currentTask.currentNodeId === node.id;
+                      const isActiveHandoffNode =
+                        currentTask.activeHandoff?.task.nodeId === node.id;
                       const isAwaitingExternal =
                         currentTask.executor === 'workbench' &&
                         currentTask.status === 'paused' &&
                         currentTask.pauseReason === 'awaiting_external' &&
-                        currentTask.activeHandoff?.task.nodeId === node.id;
+                        (isActiveHandoffNode ||
+                          (!currentTask.activeHandoff &&
+                            currentTask.currentNodeId === node.id));
                       const nodeEvidence = (currentTask.evidenceItems ?? []).filter(
                         (e) => e.nodeId === node.id,
                       );
+                      const execDisplay = resolveNodeExecutionDisplay({
+                        role: node.role,
+                        driver: node.driver,
+                        model: node.model,
+                        effort: node.effort,
+                        resolvedExecutionTarget: node.resolvedExecutionTarget,
+                        executionTarget: node.executionTarget,
+                        isActiveHandoffNode,
+                        activeHandoffTargetAgent: isActiveHandoffNode
+                          ? currentTask.activeHandoff?.task.targetAgent
+                          : null,
+                        hasExternalEvidence: nodeEvidence.length > 0,
+                      });
                       const retryOv = retryOverrides[node.id] ?? {
                         driver: node.driver,
                         model: node.model,
@@ -1881,10 +1907,8 @@ export function WorkbenchPage() {
                                 {idx + 1}. {node.name}
                               </span>
                               <span className="wb-ag-chip wb-nb-model">
-                                <AgentIcon agentId={node.driver} size="sm" />
-                                <span>
-                                  {node.role} · {node.driver}/{node.model}/{node.effort}
-                                </span>
+                                <AgentIcon agentId={execDisplay.iconAgentId} size="sm" />
+                                <span>{execDisplay.roleAndTargetLabel}</span>
                               </span>
                               {node.reuseAnchorOrder ? (
                                 <span className="wb-tb-tag" title="复用同角色历史会话">
@@ -1946,19 +1970,29 @@ export function WorkbenchPage() {
 
                           {/* Main conclusion body */}
                           <div className="wb-nb-body">
-                            {node.handoffBrief
-                              ? node.handoffBrief
-                              : railState === 'running'
-                                ? '正在执行中…'
-                                : railState === 'paused'
-                                  ? '已暂停，等待继续执行'
-                                  : railState === 'pending'
-                                    ? '等待上游节点完成'
-                                    : railState === 'failed'
-                                      ? node.errorMessage || '节点执行失败'
-                                      : railState === 'cancelled'
-                                        ? '已终止'
-                                        : '已完成'}
+                            {node.handoffBrief ? (
+                              <MarkdownContent content={node.handoffBrief} />
+                            ) : isAwaitingExternal ? (
+                              execDisplay.target === 'human'
+                                ? '等待人工执行回传'
+                                : '等待外部执行端回传'
+                            ) : railState === 'running' ? (
+                              execDisplay.target === 'human'
+                                ? '正在准备人工执行任务…'
+                                : execDisplay.target === 'external'
+                                  ? '正在准备外部交接任务…'
+                                  : '正在执行中…'
+                            ) : railState === 'paused' ? (
+                              '已暂停，等待继续执行'
+                            ) : railState === 'pending' ? (
+                              '等待上游节点完成'
+                            ) : railState === 'failed' ? (
+                              node.errorMessage || '节点执行失败'
+                            ) : railState === 'cancelled' ? (
+                              '已终止'
+                            ) : (
+                              '已完成'
+                            )}
                           </div>
 
                           {/* Document chips + promote handoff option */}
@@ -2045,9 +2079,12 @@ export function WorkbenchPage() {
 
                               <details className="wb-trace-inline">
                                 <summary>查看交接任务包正文 (task.md)</summary>
-                                <pre className="wb-arc-detail" style={{ maxHeight: 220, overflow: 'auto' }}>
-                                  {currentTask.activeHandoff.copyablePrompt}
-                                </pre>
+                                <div className="wb-md-doc-surface" style={{ maxHeight: 240 }}>
+                                  <MarkdownContent
+                                    content={currentTask.activeHandoff.copyablePrompt}
+                                    compact
+                                  />
+                                </div>
                               </details>
 
                               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -2437,6 +2474,8 @@ export function WorkbenchPage() {
           readOnly={currentTask.executor !== 'workbench'}
           nodes={currentTask.nodes}
           documents={currentTask.documents}
+          activeHandoff={currentTask.activeHandoff ?? null}
+          evidenceItems={currentTask.evidenceItems ?? []}
           selectedDocId={selectedDocId}
           selectedNodeId={selectedCtxNodeId}
           onTabChange={(t) => setDrawerTab(t)}

@@ -4,7 +4,7 @@
 
 本地 Agent workflow 框架：支持**静态模板编排**与**动态蓝图编排**，可自由定义角色（通过本机探测选择器绑定 Agent、模型、Effort 与自定义 Prompt）和跨 Provider 混排节点；通过**双层上下文传递**（通用上下文交接 + 固化 Markdown 文档版本/Diff/置顶 + 同角色会话续接与可逆归档压缩）实现多 Agent 协同。默认 `127.0.0.1` 本地运行，push、创建 PR、合入和上线保留人工控制。
 
-[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [产品范围](docs/product/tekon-current-product-scope.md) · [v0.41.0 自举验收](docs/reviews/2026-11-20-tekon-v2-bootstrap.md) · [更新记录](CHANGELOG.md)
+[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [产品范围](docs/product/tekon-current-product-scope.md) · [v0.43.0 三端原生验收](docs/reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md) · [更新记录](CHANGELOG.md)
 
 ## 快速开始
 

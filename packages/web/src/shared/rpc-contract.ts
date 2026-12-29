@@ -624,7 +624,7 @@ export const runWrapperOutputSchema = z.object({
 
 /** What the provider check found when a run started or resumed. */
 export const providerPreflightOutputSchema = z.object({
-  provider: z.enum(['claude-code', 'codex']),
+  provider: z.enum(['claude-code', 'codex', 'agy']),
   auth: z.enum(['api-key', 'auth-token', 'oauth-token', 'subscription', 'stored-login', 'none', 'unknown']),
   passthroughEnv: z.array(z.string()),
   warnings: z.array(z.string()),

@@ -1,6 +1,7 @@
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -447,6 +448,34 @@ describe('context-manager and artifact-store security invariants', () => {
       // windowTokens recalculated from actual remaining active content, NOT 170000 * 0.4 = 68000!
       const rsAfter = ctx.getRoleSession('r1', 'designer');
       expect(rsAfter!.windowTokens).toBeLessThan(10_000);
+
+      // Read-only workspace prompt contract must NOT ask the agent to write files to $TEKON_OUTPUT_DIR,
+      // uses dedicated ```tekon-handoff fence, and built-in role prompts do not contradict it (MF-06/MF-08)
+      const builtInRolesRoot = resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        '..',
+        '..',
+        '..',
+        '..',
+        'roles',
+      );
+      for (const roleName of ['explorer', 'designer', 'coder']) {
+        const roleSystemPrompt = readFileSync(
+          join(builtInRolesRoot, roleName, 'system.md'),
+          'utf8',
+        );
+        const roPrompt = renderNodeContextPrompt({
+          pkg: worktreePkg,
+          systemPrompt: roleSystemPrompt,
+          docKey: 'analysis',
+          expectedDoc: '分析报告',
+          readOnlyWorkspace: true,
+        });
+        expect(roPrompt).toContain('只读沙箱模式');
+        expect(roPrompt).toContain('```tekon-handoff');
+        expect(roPrompt).not.toContain('TEKON_OUTPUT_DIR');
+        expect(roPrompt).not.toContain('handoff.json');
+      }
     } finally {
       db.close();
     }

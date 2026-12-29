@@ -359,21 +359,30 @@ function renderOutputContract(input: {
     nodeDirectives.push(`## 节点补充指令\n${overridePrompt.trim()}`);
   }
   if (docKey) {
-    const lines = [
-      '## 输出契约（Tekon Artifact Protocol）',
-      `- 请将本节点的完整固化文档（${expectedDoc ?? docKey}）写入 \`$TEKON_OUTPUT_DIR/${docKey}.md\`（纯 Markdown）。`,
-      '- 请将面向下游节点的精炼交接摘要写入 `$TEKON_OUTPUT_DIR/handoff.json`，格式为：`{"summary":"≤500字核心结论与风险","docTitle":"文档标题","docSummary":"一句话摘要"}`。',
-      '- 切勿在文档或输出中写入任何真实密钥、Token 或凭据。',
-    ];
-    if (readOnlyWorkspace) {
-      lines.push(
-        '- 当前节点处于只读沙箱模式：禁止修改仓库源码；若写文件受限，直接以纯 Markdown 输出完整正文即可由运行时自动固化为文档。',
-      );
-    }
+    const lines = readOnlyWorkspace
+      ? [
+          '## 输出契约（Tekon 只读模式）',
+          '- 当前节点处于只读沙箱模式：Write / Edit / NotebookEdit 工具已由 Tekon 禁用以保护仓库源码，请勿尝试写文件或通过 Bash 重定向写文件。',
+          `- 请直接输出本节点的完整固化文档正文（${expectedDoc ?? docKey}，纯 Markdown），Tekon 运行时会自动将其落盘固化为 \`${docKey}.md\`。`,
+          '- 请在回复末尾单独附带一个 `tekon-handoff` 专用围栏代码块作为下游交接摘要，格式为：',
+          '```tekon-handoff',
+          '{"summary":"≤500字核心结论与风险","docTitle":"文档标题","docSummary":"一句话摘要"}',
+          '```',
+          '- 运行时仅会解析并剥离末尾的 `tekon-handoff` 代码块，不会修改正文中的普通 `json` 代码块；请务必提供实际文档正文，不要只输出交接块。',
+          '- 切勿在文档或输出中写入任何真实密钥、Token 或凭据。',
+        ]
+      : [
+          '## 输出契约（Tekon Artifact Protocol）',
+          `- 请将本节点的完整固化文档（${expectedDoc ?? docKey}）写入 \`$TEKON_OUTPUT_DIR/${docKey}.md\`（纯 Markdown）。`,
+          '- 请将面向下游节点的精炼交接摘要写入 `$TEKON_OUTPUT_DIR/handoff.json`，格式为：`{"summary":"≤500字核心结论与风险","docTitle":"文档标题","docSummary":"一句话摘要"}`。',
+          '- 切勿在文档或输出中写入任何真实密钥、Token 或凭据。',
+        ];
     nodeDirectives.push(lines.join('\n'));
   } else {
     nodeDirectives.push(
-      '## 输出契约\n- 请直接输出结构化清晰结论，并可将精炼交接摘要写入 `$TEKON_OUTPUT_DIR/handoff.json`。',
+      readOnlyWorkspace
+        ? '## 输出契约（Tekon 只读模式）\n- 当前节点处于只读沙箱模式（Write/Edit 已禁用），请勿写文件，直接输出结构化清晰结论即可；如需指定下游交接摘要，可在末尾附带 `tekon-handoff` 代码块。'
+        : '## 输出契约\n- 请直接输出结构化清晰结论，并可将精炼交接摘要写入 `$TEKON_OUTPUT_DIR/handoff.json`。',
     );
   }
   return nodeDirectives.join('\n\n');

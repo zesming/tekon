@@ -4,12 +4,19 @@ import { rpc } from '../../lib/rpc-client.js';
 import type {
   auditSummarySchema,
   contextArchiveEntrySchema,
+  evidenceItemSchema,
   executionAttemptSchema,
+  externalHandoffViewSchema,
   nodeContextPackageSchema,
   solidifiedDocSchema,
   taskNodeViewSchema,
 } from '../../../shared/workbench-contract.js';
-import { AgentIcon, WbIcons } from './AgentIcon.js';
+import {
+  AgentIcon,
+  WbIcons,
+  resolveNodeExecutionDisplay,
+} from './AgentIcon.js';
+import { MarkdownContent } from './MarkdownContent.js';
 
 type TaskNodeView = z.infer<typeof taskNodeViewSchema>;
 type SolidifiedDoc = z.infer<typeof solidifiedDocSchema>;
@@ -17,6 +24,8 @@ type NodeContextPackage = z.infer<typeof nodeContextPackageSchema>;
 type ContextArchive = z.infer<typeof contextArchiveEntrySchema>;
 type ExecutionAttempt = z.infer<typeof executionAttemptSchema>;
 type AuditSummary = z.infer<typeof auditSummarySchema>;
+type ExternalHandoffView = z.infer<typeof externalHandoffViewSchema>;
+type EvidenceItem = z.infer<typeof evidenceItemSchema>;
 
 interface DiffLine {
   type: 'context' | 'added' | 'removed';
@@ -29,6 +38,8 @@ export function InspectorDrawer({
   readOnly = false,
   nodes,
   documents,
+  activeHandoff = null,
+  evidenceItems = [],
   selectedDocId,
   selectedNodeId,
   onTabChange,
@@ -43,6 +54,8 @@ export function InspectorDrawer({
   readOnly?: boolean;
   nodes: TaskNodeView[];
   documents: SolidifiedDoc[];
+  activeHandoff?: ExternalHandoffView | null;
+  evidenceItems?: EvidenceItem[];
   selectedDocId: string | null;
   selectedNodeId: string | null;
   onTabChange: (tab: 'docs' | 'ctx') => void;
@@ -190,7 +203,7 @@ export function InspectorDrawer({
     if (tab === 'ctx' && activeNode) {
       void reloadContext();
     }
-  }, [tab, activeNode?.id, reloadContext]);
+  }, [tab, activeNode?.id, activeNode?.attemptGeneration, reloadContext]);
 
   async function handleTogglePin() {
     if (!activeDoc || busyAction) return;
@@ -426,9 +439,11 @@ export function InspectorDrawer({
                       ))}
                     </div>
                   ) : (
-                    <pre className="wb-md-pre" data-testid="doc-content-view">
-                      {docContent}
-                    </pre>
+                    <MarkdownContent
+                      content={docContent}
+                      className="wb-md-doc-surface"
+                      testId="doc-content-view"
+                    />
                   )}
                 </>
               ) : null}
@@ -452,7 +467,45 @@ export function InspectorDrawer({
 
             {ctxLoading && !ctxPkg ? (
               <div style={{ color: 'var(--text-t)', fontSize: 12 }}>加载上下文…</div>
-            ) : ctxPkg ? (
+            ) : ctxPkg ? (() => {
+              const ctxNode =
+                nodes.find((n) => n.id === ctxPkg.nodeId) ?? activeNode;
+              const isActiveHandoffNode =
+                activeHandoff?.task.nodeId === ctxPkg.nodeId;
+              const latestNodeAttempt = [...attempts]
+                .reverse()
+                .find(
+                  (a) =>
+                    a.nodeId === ctxPkg.nodeId &&
+                    (ctxNode?.attemptGeneration == null ||
+                      a.attemptGeneration === ctxNode.attemptGeneration),
+                );
+              const latestAttemptIsExternal = Boolean(
+                latestNodeAttempt &&
+                  (latestNodeAttempt.kind === 'external' ||
+                    latestNodeAttempt.driver === 'external' ||
+                    latestNodeAttempt.driver === 'human'),
+              );
+              const ctxDisplay = resolveNodeExecutionDisplay({
+                role: ctxPkg.roleId,
+                driver: ctxPkg.driver,
+                model: ctxPkg.model,
+                effort: ctxPkg.effort,
+                resolvedExecutionTarget: ctxNode?.resolvedExecutionTarget ?? null,
+                executionTarget: ctxNode?.executionTarget ?? null,
+                isActiveHandoffNode,
+                activeHandoffTargetAgent: isActiveHandoffNode
+                  ? activeHandoff?.task.targetAgent
+                  : null,
+                hasExternalEvidence: evidenceItems.some(
+                  (e) => e.nodeId === ctxPkg.nodeId,
+                ),
+                hasExternalAttempt: latestAttemptIsExternal,
+                externalAttemptDriver: latestAttemptIsExternal
+                  ? latestNodeAttempt?.driver ?? null
+                  : null,
+              });
+              return (
               <>
                 <div className="wb-kv-list" data-testid="context-summary-kv">
                   <div className="wb-kv-row">
@@ -462,10 +515,8 @@ export function InspectorDrawer({
                   <div className="wb-kv-row">
                     <span className="wb-kv-k">Agent</span>
                     <span className="wb-kv-v wb-ag-chip wb-mono">
-                      <AgentIcon agentId={ctxPkg.driver} size="sm" />
-                      <span>
-                        {ctxPkg.roleId} · {ctxPkg.driver}/{ctxPkg.model}/{ctxPkg.effort}
-                      </span>
+                      <AgentIcon agentId={ctxDisplay.iconAgentId} size="sm" />
+                      <span>{ctxDisplay.roleAndTargetLabel}</span>
                     </span>
                   </div>
                   <div className="wb-kv-row">
@@ -536,8 +587,8 @@ export function InspectorDrawer({
                           <span className="wb-tb-tag">待下节点注入</span>
                         ) : null}
                       </div>
-                      <div style={{ fontSize: 12, color: 'var(--text-s)', whiteSpace: 'pre-wrap' }}>
-                        {entry.content}
+                      <div style={{ fontSize: 12, color: 'var(--text-s)' }}>
+                        <MarkdownContent content={entry.content} compact />
                       </div>
                     </div>
                   ))}
@@ -616,7 +667,11 @@ export function InspectorDrawer({
                             {arc.summary}
                           </div>
                           {preview !== undefined ? (
-                            <pre className="wb-arc-detail">{preview}</pre>
+                            <MarkdownContent
+                              content={preview}
+                              compact
+                              className="wb-md-doc-surface"
+                            />
                           ) : null}
                         </div>
                       );
@@ -645,6 +700,15 @@ export function InspectorDrawer({
                   ) : (
                     attempts.map((att) => {
                       const promptPreview = expandedAttemptPrompts[att.id];
+                      const attDisplay = resolveNodeExecutionDisplay({
+                        role: att.roleId,
+                        driver: att.driver,
+                        model: att.model,
+                        effort: att.effort,
+                        hasExternalAttempt: att.kind === 'external',
+                        externalAttemptDriver:
+                          att.kind === 'external' ? att.driver : null,
+                      });
                       return (
                         <div key={att.id} className="wb-arc-row">
                           <div className="wb-arc-top">
@@ -661,7 +725,7 @@ export function InspectorDrawer({
                             </button>
                           </div>
                           <div style={{ fontSize: 11.5, color: 'var(--text-t)' }}>
-                            {att.driver ?? '-'} / {att.model ?? '-'}
+                            {attDisplay.attemptLabel}
                             {att.cacheReusePercent !== null ? ` · 缓存 ${att.cacheReusePercent}%` : ''}
                             {att.costUsd !== null ? ` · $${att.costUsd.toFixed(4)}` : ''}
                             {att.sourceCommit ? ` · ${att.sourceCommit.slice(0, 8)}` : ''}
@@ -675,7 +739,8 @@ export function InspectorDrawer({
                   )}
                 </div>
               </>
-            ) : null}
+              );
+            })() : null}
           </>
         )}
       </div>

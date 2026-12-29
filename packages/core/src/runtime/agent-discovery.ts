@@ -8,6 +8,7 @@ import { z } from 'zod';
 import {
   findExecutable,
   probeProvider,
+  type ProbedProvider,
   type ProviderAuthKind,
   type ProviderProbeDeps,
 } from './provider-probe.js';
@@ -67,7 +68,7 @@ const userAgentsFileSchema = z
 export type UserAgentEntry = z.infer<typeof userAgentEntrySchema>;
 
 const BUILT_IN_AGENT_CATALOG: Record<
-  'claude-code' | 'codex' | 'dsh-headless',
+  'claude-code' | 'codex' | 'agy' | 'dsh-headless',
   {
     name: string;
     iconKey: string;
@@ -103,6 +104,21 @@ const BUILT_IN_AGENT_CATALOG: Record<
     loginHint: '在终端运行 `codex login` 或配置 OPENAI_API_KEY',
     installHint: '安装 Codex CLI (`npm i -g @openai/codex`) 后刷新探测',
   },
+  agy: {
+    name: 'Antigravity (AGY)',
+    iconKey: 'antigravity',
+    models: [
+      'gemini-4-neon-high',
+      'gemini-4-neon-medium',
+      'gemini-4-carbon-low',
+      'claude-opus-5-5-high',
+      'claude-sonnet-5-5-medium',
+    ],
+    efforts: ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'],
+    capabilities: ['code_edit', 'shell', 'read_repo', 'antigravity_desktop'],
+    loginHint: '在终端运行 `agy login` 完成 Antigravity 登录',
+    installHint: '安装 Antigravity Desktop / `agy` CLI 后刷新探测',
+  },
   'dsh-headless': {
     name: 'DSH Headless',
     iconKey: 'antigravity',
@@ -135,6 +151,8 @@ export interface CreateAgentDiscoveryOptions {
   env?: NodeJS.ProcessEnv;
   ttlMs?: number;
   probeDeps?: ProviderProbeDeps;
+  /** Optional per-provider passthrough env lists; never shared across providers. */
+  providerPassthroughEnv?: Partial<Record<ProbedProvider, readonly string[]>>;
   includeMock?: boolean;
   now?: () => Date;
 }
@@ -230,16 +248,29 @@ export function createAgentDiscoveryRegistry(
   async function probeAll(): Promise<AgentDiscoverySnapshot> {
     const env = options.env ?? process.env;
     const userHome = options.userHome ?? env.HOME ?? homedir();
+    const { passthroughEnv: _ignoredSharedPassthrough, ...baseProbeDeps } =
+      options.probeDeps ?? {};
     const probeDeps: ProviderProbeDeps = {
       env,
       includeVersion: true,
-      ...options.probeDeps,
+      ...baseProbeDeps,
       timeoutMs: Math.min(options.probeDeps?.timeoutMs ?? 5_000, 5_000),
     };
 
-    const [claudeProbe, codexProbe] = await Promise.all([
-      probeProvider('claude-code', probeDeps),
-      probeProvider('codex', probeDeps),
+    const [claudeProbe, codexProbe, agyProbe] = await Promise.all([
+      probeProvider('claude-code', {
+        ...probeDeps,
+        passthroughEnv: options.providerPassthroughEnv?.['claude-code'],
+      }),
+      probeProvider('codex', {
+        ...probeDeps,
+        passthroughEnv: options.providerPassthroughEnv?.codex,
+      }),
+      probeProvider('agy', {
+        ...probeDeps,
+        passthroughEnv: options.providerPassthroughEnv?.agy,
+        includeModels: true,
+      }),
     ]);
 
     const agents: DiscoveredAgent[] = [];
@@ -285,7 +316,27 @@ export function createAgentDiscoveryRegistry(
       });
     }
 
-    // 3. dsh-headless (only probe executable presence to keep fast and side-effect-free)
+    // 3. agy (Antigravity Desktop CLI)
+    {
+      const cat = BUILT_IN_AGENT_CATALOG.agy;
+      const discoveredModels = agyProbe.models ?? [];
+      agents.push({
+        id: 'agy',
+        name: cat.name,
+        iconKey: cat.iconKey,
+        status: authToStatus(agyProbe.installed, agyProbe.auth),
+        authKind: agyProbe.auth,
+        version: agyProbe.version,
+        loginHint: cat.loginHint,
+        installHint: cat.installHint,
+        models: uniqueNonEmpty([...discoveredModels, ...cat.models]),
+        efforts: [...cat.efforts],
+        capabilities: [...cat.capabilities],
+        source: 'built-in',
+      });
+    }
+
+    // 4. dsh-headless (only probe executable presence to keep fast and side-effect-free)
     {
       const cat = BUILT_IN_AGENT_CATALOG['dsh-headless'];
       const dshExe = findExecutable('dsh', env);

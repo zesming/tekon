@@ -99,7 +99,7 @@ export const commandPolicySchema = z
 export type CommandPolicy = z.infer<typeof commandPolicySchema>;
 
 export const agentAdapterConfigSchema = z.object({
-  provider: z.enum(['mock', 'claude-code', 'codex', 'dsh-headless', 'custom']),
+  provider: z.enum(['mock', 'claude-code', 'codex', 'agy', 'dsh-headless', 'custom']),
   command: z.string().min(1).optional(),
   args: z.array(z.string()).default([]),
   profile: z

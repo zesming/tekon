@@ -28,7 +28,7 @@ export type ProviderRuntimeOverrides = Partial<
 
 export type ApprovalDefault = 'on-failure' | 'on-request';
 
-export type SupportedAgent = 'mock' | 'claude-code' | 'codex' | 'dsh-headless';
+export type SupportedAgent = 'mock' | 'claude-code' | 'codex' | 'agy' | 'dsh-headless';
 
 export interface AgentRuntimeConfig {
   agent: string;
@@ -64,7 +64,7 @@ export function createAgentRuntime(
   const def = createBuiltInProviderRegistry().get(config.agent);
   if (!def) {
     throw new Error(
-      `Unsupported agent: ${config.agent}. Supported agents: mock, claude-code, codex, dsh-headless`,
+      `Unsupported agent: ${config.agent}. Supported agents: mock, claude-code, codex, agy, dsh-headless`,
     );
   }
   return def.create(config);
@@ -81,7 +81,7 @@ export function createAgentAdapterFromSnapshot(
   const def = createBuiltInProviderRegistry().get(input.snapshot.provider);
   if (!def) {
     throw new Error(
-      'Custom agent provider snapshots cannot be safely replayed; only mock, claude-code, codex, and dsh-headless are supported.',
+      'Custom agent provider snapshots cannot be safely replayed; only mock, claude-code, codex, agy, and dsh-headless are supported.',
     );
   }
   return def.restore(input);
@@ -147,6 +147,29 @@ export function defaultProviderConfig(
     };
   }
 
+  if (agent === 'agy') {
+    return {
+      provider: 'agy',
+      command: 'agy',
+      args: [],
+      promptMode: 'stdin',
+      outputFormat: 'stream-json',
+      timeoutMs: DEFAULT_REAL_PROVIDER_TIMEOUT_MS,
+      progressHeartbeatMs: DEFAULT_COMMAND_PROGRESS_HEARTBEAT_MS,
+      noProgressTimeoutMs: DEFAULT_COMMAND_NO_PROGRESS_TIMEOUT_MS,
+      permissionProfile: {
+        sandbox: 'workspace-write',
+        approval,
+        filesystemScope: [repoPath],
+        network: 'restricted',
+        tools: {
+          allow: ['git', 'npm', 'pnpm'],
+          deny: ['rm', 'sudo', 'git push --force'],
+        },
+      },
+    };
+  }
+
   if (agent === 'dsh-headless') {
     // Delegates to the adapter module so the unrestricted-network ack and the
     // dsh-specific promptMode/profile live in one place (phase 5b).
@@ -154,7 +177,7 @@ export function defaultProviderConfig(
   }
 
   throw new Error(
-    `defaultProviderConfig only supports claude-code, codex, and dsh-headless, got: ${agent}`,
+    `defaultProviderConfig only supports claude-code, codex, agy, and dsh-headless, got: ${agent}`,
   );
 }
 

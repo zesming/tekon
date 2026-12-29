@@ -177,6 +177,7 @@ export function defaultCommandPolicy(repoPath: string): CommandPolicy {
       { tool: 'npm', args: [] },
       { tool: 'claude', args: [] },
       { tool: 'codex', args: [] },
+      { tool: 'agy', args: [] },
       { tool: 'dsh', args: [] },
     ],
     deny: [],

@@ -281,6 +281,60 @@ describe('P1-A: Cross-Agent Capability Handoff (External Task + EvidenceStore + 
       expect(auditSummary.valid).toBe(true);
       expect(auditSummary.coverageStatus).toBe('present');
       expect(auditSummary.eventCount).toBeGreaterThanOrEqual(5);
+
+      // MF-11 #10: Dynamic external handoff completed WITHOUT evidence attachments keeps resolvedExecutionTarget='external'
+      saveLinearWorkflow({ repoPath, builtInWorkflowsDir: BUILT_IN_WORKFLOWS }, {
+        id: 'ext-no-evidence-wf',
+        name: '无附件动态外部交接测试',
+        nodes: [
+          {
+            id: 'n1',
+            name: '动态外部节点',
+            role: 'designer',
+            workspace: 'none',
+            executionTarget: 'local',
+            requires: ['computer_use'],
+          },
+        ],
+      });
+      const noEvTask = await runtime.createTask({
+        mode: 'static',
+        templateId: 'ext-no-evidence-wf',
+        prompt: '动态转外部并无附件回传',
+      });
+      await runtime.waitForIdle(noEvTask.runId);
+      const noEvOffer = runtime.getActiveHandoff(noEvTask.runId)!;
+      expect(noEvOffer).not.toBeNull();
+      await runtime.submitExternalHandoff(noEvTask.runId, {
+        requestId: noEvOffer.task.requestId,
+        handoffToken: noEvOffer.handoffToken!,
+        summary: '无附件完成',
+      });
+      await runtime.waitForIdle(noEvTask.runId);
+      const noEvFinished = runtime.getTaskDetail(noEvTask.runId);
+      expect(noEvFinished.status).toBe('passed');
+      expect(noEvFinished.activeHandoff).toBeNull();
+      expect(noEvFinished.evidenceItems).toHaveLength(0);
+      expect(noEvFinished.nodes[0]?.executionTarget).toBe('local');
+      expect(noEvFinished.nodes[0]?.resolvedExecutionTarget).toBe('external');
+
+      // MF-11 #11: Dynamic orchestration rejects external/human orchestrator role at preflight
+      saveRoleConfig(
+        { repoPath, builtInRolesDir: BUILT_IN_ROLES, builtInWorkflowsDir: BUILT_IN_WORKFLOWS },
+        {
+          id: 'ext-orch',
+          name: '外部编排器',
+          executionTarget: 'external',
+          systemPrompt: 'External orchestrator',
+        },
+      );
+      await runtime.contextManager.updatePreferences({ defaultOrchestrator: 'ext-orch' });
+      await expect(
+        runtime.createTask({
+          mode: 'dynamic',
+          prompt: '尝试用 external 角色进行动态编排',
+        }),
+      ).rejects.toThrow(/PREFLIGHT_BLOCKED/u);
     } finally {
       await runtime.shutdown();
       db.close();

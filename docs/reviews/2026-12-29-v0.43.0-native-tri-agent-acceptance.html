@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Tekon v0.43.0 三端原生协同全局验收与 Codex Astra 联审归档</title>
+  <style>
+    :root{--ink:#19313b;--muted:#5b6f77;--line:#dce7e8;--accent:#126b62;--page:#f5f8f7;--paper:#fff;--ok-bg:#e9f7ef;--ok-ink:#146c43;--ok-bd:#a9dfc2}
+    *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.8 system-ui,-apple-system,"Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+    .masthead{background:#163c43;color:#eaf7f4;padding:20px max(20px,calc((100vw - 1120px)/2));letter-spacing:.12em;font-size:12px}
+    main{max-width:1120px;margin:28px auto;padding:38px 50px 50px;background:var(--paper);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 35px rgba(23,57,61,.06)}
+    h1{margin:0 0 8px;color:#123f46;font-size:30px;line-height:1.35}h2{margin:34px 0 14px;padding-top:18px;border-top:2px solid var(--line);font-size:21px}p{margin:12px 0 16px}
+    code{padding:2px 5px;border-radius:4px;background:#edf4f2;font:.88em ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}
+    .badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:13px;font-weight:600;background:var(--ok-bg);color:var(--ok-ink);border:1px solid var(--ok-bd);vertical-align:middle}
+    .scroll{overflow:auto;border:1px solid var(--line);border-radius:8px;margin:16px 0 20px}
+    table{width:100%;min-width:680px;border-collapse:collapse;font-size:14px;line-height:1.7}th,td{padding:11px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}th{background:#e9f4f1;color:#194c50}tr:nth-child(even) td{background:#fbfdfc}tr:last-child td{border-bottom:0}
+    li{margin:8px 0}
+    figure{margin:18px 0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#fafcfc}
+    figure img{display:block;width:100%;height:auto}
+    figcaption{padding:10px 14px;font-size:13px;color:var(--muted);border-top:1px solid var(--line)}
+    @media(max-width:700px){main{margin:12px;padding:24px 18px}h1{font-size:24px}}
+  </style>
+</head>
+<body>
+  <header class="masthead">TEKON / NATIVE TRI-AGENT ACCEPTANCE &amp; ASTRA REVIEW / v0.43.0 / 2026-12-29</header>
+  <main>
+    <h1>Tekon v0.43.0 三端原生协同全局验收与 Codex Astra 联审归档 <span class="badge">PASS</span></h1>
+    <p>验证日期：2026-12-29 · 分支：<code>feat/p0-p1a-context-audit-handoff</code> · 适用版本：<code>v0.43.0</code></p>
+
+    <h2>1. 验收结论与核心验证</h2>
+    <ul>
+      <li><strong>原生三端协同闭环</strong>：不设 <code>TEKON_HOME</code> 直接从源码根目录启动 <code>tekon ui</code>（端口 <code>3430</code>），<code>tekon doctor</code> 与 Web 设置同时原生就绪 <code>claude-code 2.1.352</code>、<code>codex-cli 0.180.0-alpha.5.1</code>（<code>gpt-6.3-astra</code>）与 <strong><code>Antigravity (AGY) 1.6.5</code></strong>（自动解析 23 个实机模型 + Antigravity 图标）。</li>
+      <li><strong>Claude 只读零权限报错</strong>：移除内置角色硬编码写文件路径、只读节点切换专用 <code>```tekon-handoff</code> 围栏契约并将只读 <code>--allowedTools</code> 收敛为 3 条只读 Git 命令；节点 1 实测 <code>9.0s</code> 完成，<code>permission_denials: []</code>，零权限提示。</li>
+      <li><strong>Web 安全 Markdown 富文本渲染</strong>：零依赖纯 React 虚拟 DOM（零 <code>dangerouslySetInnerHTML</code>，严格协议白名单与 O(N) 解析器），节点正文与文档抽屉均渲染真实标题/表格/列表/行内代码（<code>&lt;pre&gt;: 0</code>），深浅色模式清晰无横向溢出。</li>
+      <li><strong>外部交接统一身份与预检</strong>：静态模板显式 <code>external</code>/<code>human</code> 豁免本地预检（<code>__dynamic__</code> 动态编排角色强制要求本地可执行驱动）；主卡、双进度轨、上下文与回溯抽屉统一展示 <code>外部交接</code> / <code>等待外部执行端回传</code>。</li>
+    </ul>
+
+    <h2>2. 真机三端协同实测证据（<code>run_a77da32b-eb2</code>）</h2>
+    <div class="scroll"><table><thead><tr><th>维度</th><th>实测记录</th></tr></thead><tbody>
+      <tr><td>节点 1（原生 Claude CLI）</td><td><code>claude-code / opus</code> · <code>passed</code> · <code>9,017 ms</code> · <code>input=52,764</code> · <code>cached=6,144</code> · <code>output=866</code> · 缓存 <code>10%</code> · <code>$0.2885</code> · <code>permission_denials=[]</code></td></tr>
+      <tr><td>节点 2（原生 ChatGPT Codex）</td><td><code>codex / gpt-6.3-astra / low</code> · <code>passed</code> · <code>26,053 ms</code> · <code>input=56,229</code> · <code>cached=37,283</code> · <code>output=558</code> · 缓存 <code>66%</code></td></tr>
+      <tr><td>节点 3（原生 AGY Desktop）</td><td><code>agy / gemini-4-carbon-low / low</code> · <code>passed</code> · <code>20,957 ms</code> · <code>input=31,726</code> · <code>cached=27,371</code> · <code>output=943</code> · 缓存 <code>86%</code></td></tr>
+      <tr><td>节点 4（外部交接核验）</td><td><code>req_d2db462f11764cd1</code> · <code>awaiting_external</code> · <code>driver=external, model=null</code> · 全场景统一显示 <code>外部交接</code></td></tr>
+      <tr><td>哈希链审计与沙盒清理</td><td><code>verifyDetailed</code> → <code>valid=true</code>，<code>eventCount=10</code>，<code>coverageStatus=present</code>，<code>git status</code> 空；沙盒与进程已精确清理</td></tr>
+    </tbody></table></div>
+
+    <figure>
+      <img src="assets/v0.43.0-native-acceptance/01-tri-agent-dark-mode.png" alt="Tekon v0.43.0 三端原生协同深色模式实机截图">
+      <figcaption>图 1：原生 Claude → 原生 Codex → 原生 AGY 三端协同完成后停在节点 4 外部交接卡片（深色模式、零溢出、Markdown 渲染）</figcaption>
+    </figure>
+
+    <h2>3. 自动化回归与 Codex Astra 联审结果</h2>
+    <ul>
+      <li><strong>Codex <code>gpt-6.3-astra</code> 对抗式联审</strong>：5 轮收敛（12 → 11 → 6 → 3 → <strong><code>Must Fix: 0</code></strong>）。</li>
+      <li><strong>全仓自动化验证</strong>：<code>pnpm test --run</code> <strong>286/286 文件通过（3,016 passed, 1 skipped, 0 failed）</strong>；<code>pnpm typecheck</code> 通过；Playwright Chromium E2E <strong>10/10 通过</strong>。</li>
+    </ul>
+
+    <h2>4. 已知微瑕疵与边界</h2>
+    <p>在 <code>1009px</code> 宽度同时展开右侧抽屉时，顶栏超长任务标题与右上角图标存在轻微靠近（非阻断，无横向溢出）；AGY 非只读 <code>on-request</code> 审批按 fail-closed 策略显式拒绝；远端 push/PR/合入保持人工控制。</p>
+  </main>
+</body>
+</html>

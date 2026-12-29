@@ -8,6 +8,7 @@ import {
   ProviderPreflightError,
   claudeAuthKind,
   createProviderPreflight,
+  parseAgyModelsOutput,
   probeProvider,
 } from '../../src/index.js';
 
@@ -58,15 +59,25 @@ describe('probeProvider', () => {
     expect(ran).toBe(false);
   });
 
-  it('asks Claude for its auth status with the given environment', async () => {
-    const env = { PATH: binDir('claude') };
+  it('asks Claude for its auth status with an isolated provider environment (MF-01)', async () => {
+    const env = {
+      PATH: binDir('claude'),
+      ANTHROPIC_API_KEY: 'ant-key',
+      OPENAI_API_KEY: 'openai-leak',
+      GEMINI_API_KEY: 'gemini-leak',
+      NODE_OPTIONS: '--require evil.js',
+    };
     const calls: string[][] = [];
     const probe = await probeProvider('claude-code', {
       env,
       includeVersion: true,
       runCommand: async (_command, args, received) => {
         calls.push(args);
-        expect(received).toBe(env);
+        expect(received.PATH).toBe(env.PATH);
+        expect(received.ANTHROPIC_API_KEY).toBe('ant-key');
+        expect(received.OPENAI_API_KEY).toBeUndefined();
+        expect(received.GEMINI_API_KEY).toBeUndefined();
+        expect(received.NODE_OPTIONS).toBeUndefined();
         return args[0] === '--version'
           ? '2.1.0 (Claude Code)\n'
           : JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: 'hidden' });
@@ -80,6 +91,80 @@ describe('probeProvider', () => {
       version: '2.1.0 (Claude Code)',
     });
     expect(calls).toEqual([['--version'], ['auth', 'status', '--json']]);
+  });
+
+  it('isolates agy probe environment and caps parsed model IDs at 64 chars (MF-01)', async () => {
+    const dir = binDir('agy');
+    const seenEnvs: NodeJS.ProcessEnv[] = [];
+    const longId = `gemini-${'a'.repeat(60)}`; // 67 chars > 64
+    const probe = await probeProvider('agy', {
+      env: {
+        PATH: dir,
+        HOME: '/Users/dev',
+        GEMINI_API_KEY: 'gem-ok',
+        GOOGLE_API_KEY: 'g-ok',
+        GOOGLE_CLIENT_SECRET: 'g-secret-drop',
+        OPENAI_API_KEY: 'openai-drop',
+        ANTHROPIC_API_KEY: 'ant-drop',
+        NODE_OPTIONS: '--require evil.js',
+      },
+      includeVersion: true,
+      includeModels: true,
+      runCommand: async (_cmd, args, received) => {
+        seenEnvs.push(received);
+        if (args.includes('--version')) return '1.6.0';
+        return `${longId}\tToo Long\ngemini-4-neon-high\tGemini Neon\n`;
+      },
+    });
+    expect(probe.models).toEqual(['gemini-4-neon-high']);
+    expect(seenEnvs.length).toBe(2);
+    for (const received of seenEnvs) {
+      expect(received.GEMINI_API_KEY).toBe('gem-ok');
+      expect(received.GOOGLE_API_KEY).toBe('g-ok');
+      expect(received.GOOGLE_CLIENT_SECRET).toBeUndefined();
+      expect(received.OPENAI_API_KEY).toBeUndefined();
+      expect(received.ANTHROPIC_API_KEY).toBeUndefined();
+      expect(received.NODE_OPTIONS).toBeUndefined();
+    }
+    expect(parseAgyModelsOutput(`${longId}\tToo Long\n`)).toEqual([]);
+  });
+
+  it('validates passthroughEnv via passthroughEnvSchema in both probeProvider and createProviderPreflight (MF-01)', async () => {
+    const dir = binDir('claude');
+    let receivedEnv: NodeJS.ProcessEnv | undefined;
+
+    // Legitimate passthroughEnv is preserved
+    await probeProvider('claude-code', {
+      env: { PATH: dir, AWS_PROFILE: 'bedrock-dev', NODE_OPTIONS: '--require evil.js' },
+      passthroughEnv: ['AWS_PROFILE'],
+      runCommand: async (_cmd, _args, env) => {
+        receivedEnv = env;
+        return JSON.stringify({ loggedIn: true, authMethod: 'subscription' });
+      },
+    });
+    expect(receivedEnv?.AWS_PROFILE).toBe('bedrock-dev');
+    expect(receivedEnv?.NODE_OPTIONS).toBeUndefined();
+
+    // Reserved variables like NODE_OPTIONS are rejected before spawning
+    await expect(
+      probeProvider('claude-code', {
+        env: { PATH: dir, NODE_OPTIONS: '--require evil.js' },
+        passthroughEnv: ['NODE_OPTIONS'],
+        runCommand: async () => undefined,
+      }),
+    ).rejects.toThrow(/INVALID_PASSTHROUGH_ENV/);
+
+    const preflight = createProviderPreflight({
+      env: { PATH: dir, NODE_OPTIONS: '--require evil.js' },
+      runCommand: async () => undefined,
+    });
+    await expect(
+      preflight({
+        provider: 'claude-code',
+        phase: 'resume',
+        configSummary: { passthroughEnv: ['NODE_OPTIONS'] },
+      }),
+    ).rejects.toThrow(/INVALID_PASSTHROUGH_ENV/);
   });
 
   it('times out a hanging auth status as unknown', async () => {

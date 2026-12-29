@@ -7,10 +7,117 @@ export type AgentIconKind =
   | 'claude'
   | 'generic';
 
+export type ExecutionDisplayTarget = 'local' | 'external' | 'human';
+
+export interface NodeExecutionDisplayInput {
+  role?: string | null;
+  driver?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  resolvedExecutionTarget?: ExecutionDisplayTarget | null;
+  executionTarget?: ExecutionDisplayTarget | null;
+  isActiveHandoffNode?: boolean;
+  activeHandoffTargetAgent?: string | null;
+  hasExternalEvidence?: boolean;
+  hasExternalAttempt?: boolean;
+  externalAttemptDriver?: string | null;
+}
+
+export interface NodeExecutionDisplay {
+  target: ExecutionDisplayTarget;
+  isExternal: boolean;
+  iconAgentId: string;
+  targetLabel: string;
+  shortTargetLabel: string;
+  roleAndTargetLabel: string;
+  roleAndShortLabel: string;
+  attemptLabel: string;
+}
+
+export function resolveNodeExecutionDisplay(
+  input: NodeExecutionDisplayInput,
+): NodeExecutionDisplay {
+  let target: ExecutionDisplayTarget;
+  if (
+    input.resolvedExecutionTarget === 'local' ||
+    input.resolvedExecutionTarget === 'external' ||
+    input.resolvedExecutionTarget === 'human'
+  ) {
+    target = input.resolvedExecutionTarget;
+  } else {
+    const isHuman =
+      input.executionTarget === 'human' ||
+      input.driver === 'human' ||
+      input.externalAttemptDriver === 'human' ||
+      Boolean(input.isActiveHandoffNode && input.activeHandoffTargetAgent === 'human');
+
+    const isExternal =
+      !isHuman &&
+      (input.executionTarget === 'external' ||
+        input.driver === 'external' ||
+        Boolean(input.isActiveHandoffNode) ||
+        Boolean(input.hasExternalEvidence) ||
+        Boolean(input.hasExternalAttempt) ||
+        input.externalAttemptDriver === 'external');
+
+    target = isHuman ? 'human' : isExternal ? 'external' : 'local';
+  }
+
+  const role = input.role?.trim() || '';
+
+  if (target === 'human') {
+    const label = '人工执行';
+    return {
+      target: 'human',
+      isExternal: true,
+      iconAgentId: 'human',
+      targetLabel: label,
+      shortTargetLabel: label,
+      roleAndTargetLabel: role ? `${role} · ${label}` : label,
+      roleAndShortLabel: role ? `${role} · ${label}` : label,
+      attemptLabel: label,
+    };
+  }
+
+  if (target === 'external') {
+    const label = '外部交接';
+    return {
+      target: 'external',
+      isExternal: true,
+      iconAgentId: 'external',
+      targetLabel: label,
+      shortTargetLabel: label,
+      roleAndTargetLabel: role ? `${role} · ${label}` : label,
+      roleAndShortLabel: role ? `${role} · ${label}` : label,
+      attemptLabel: label,
+    };
+  }
+
+  const driver = input.driver?.trim() || 'unknown';
+  const model = input.model?.trim() || 'default';
+  const effort = input.effort?.trim() || 'default';
+  const targetLabel = `${driver}/${model}/${effort}`;
+  const shortTargetLabel = `${model}/${effort}`;
+  const attemptLabel = `${input.driver ?? '-'}${input.model ? ` / ${input.model}` : ''}`;
+
+  return {
+    target: 'local',
+    isExternal: false,
+    iconAgentId: driver,
+    targetLabel,
+    shortTargetLabel,
+    roleAndTargetLabel: role ? `${role} · ${targetLabel}` : targetLabel,
+    roleAndShortLabel: role ? `${role} · ${shortTargetLabel}` : shortTargetLabel,
+    attemptLabel,
+  };
+}
+
 export function resolveAgentIconKind(agentId?: string | null): AgentIconKind {
   const id = String(agentId ?? '').toLowerCase();
   if (id.includes('chatgpt') || id.includes('openai')) return 'chatgpt';
   if (
+    id === 'agy' ||
+    id.startsWith('agy-') ||
     id.includes('antigravity') ||
     id.includes('gemini') ||
     id.includes('dsh')

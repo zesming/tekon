@@ -1,6 +1,6 @@
 # 天工（Tekon）用户使用手册
 
-适用版本：**v0.42.0**（当前版本以根 `package.json` 为准）。固定入口：[文档总索引](../README.md) · [产品范围](../product/tekon-current-product-scope.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [部署指南](#13-多-agent-工作台与部署指南)。在目标项目根目录执行示例命令；跨仓库操作时追加 `--repo /path/to/project`。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。
+适用版本：**v0.43.0**（当前版本以根 `package.json` 为准）。固定入口：[文档总索引](../README.md) · [产品范围](../product/tekon-current-product-scope.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [部署指南](#13-多-agent-工作台与部署指南)。在目标项目根目录执行示例命令；跨仓库操作时追加 `--repo /path/to/project`。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。
 
 ## 1. 天工是什么
 
@@ -8,7 +8,7 @@
 
 你可以通过 CLI 或 Web 发起任务、查看进展、处理审批，最后准备可人工审阅的 PR 材料。push 和创建 PR 需要当次人工批准；合入、上线、权限扩大及生产变更仍由人控制。
 
-当前支持 `codex`、`claude-code`、`mock`，以及 experimental 的 `dsh-headless`。DSH 必须显式选用，仅支持 Goal，联网不受限；使用前见 §5.7。
+当前支持 `codex`、`claude-code`、`agy`（Antigravity Desktop CLI）、`mock`，以及 experimental 的 `dsh-headless`。DSH 必须显式选用，仅支持 Goal，联网不受限；使用前见 §5.7。
 
 ## 2. 天工解决什么问题
 

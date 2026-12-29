@@ -204,16 +204,52 @@ export function resolveAgentCommand(
   }
 }
 
+function isCompleteTekonInstallDir(dir: string): boolean {
+  return (
+    existsSync(join(dir, 'package.json')) &&
+    existsSync(join(dir, 'packages', 'web', 'package.json'))
+  );
+}
+
+/**
+ * Resolves the Tekon root directory for `tekon ui`.
+ * Prefers explicit `TEKON_HOME`, then a complete `~/.tekon` installation, and
+ * falls back to the local monorepo source checkout when running from source.
+ */
+export function resolveTekonUiRoot(): string {
+  if (process.env.TEKON_HOME) {
+    return resolve(process.env.TEKON_HOME);
+  }
+  const home = process.env.HOME ?? process.env.USERPROFILE ?? '';
+  const defaultPath = join(home, '.tekon');
+  if (home && isCompleteTekonInstallDir(defaultPath)) {
+    return defaultPath;
+  }
+  const checkoutRoot = getRepoRoot();
+  if (isCompleteTekonInstallDir(checkoutRoot)) {
+    return checkoutRoot;
+  }
+  throw new Error(
+    '未找到 Tekon 安装目录。请设置 TEKON_HOME 环境变量，或运行安装脚本: curl -fsSL https://raw.githubusercontent.com/zesming/tekon/main/scripts/install.sh | bash',
+  );
+}
+
+/**
+ * Resolves the Tekon installation directory for `tekon update` (MF-12).
+ * Accepts ONLY explicit `TEKON_HOME` or a complete `~/.tekon` installation;
+ * never falls back to a local development source checkout so `tekon update`
+ * cannot run `git checkout/pull` on a developer repository.
+ */
 export function resolveTekonRoot(): string {
   if (process.env.TEKON_HOME) {
     return resolve(process.env.TEKON_HOME);
   }
   const home = process.env.HOME ?? process.env.USERPROFILE ?? '';
   const defaultPath = join(home, '.tekon');
-  if (existsSync(defaultPath)) {
+  if (home && isCompleteTekonInstallDir(defaultPath)) {
     return defaultPath;
   }
   throw new Error(
-    '未找到 Tekon 安装目录。请设置 TEKON_HOME 环境变量，或运行安装脚本: curl -fsSL https://raw.githubusercontent.com/zesming/tekon/main/scripts/install.sh | bash',
+    '未找到完整的 Tekon 安装目录（~/.tekon）。为避免误改本地开发源码仓库，tekon update 仅操作 ~/.tekon 或显式指定的 TEKON_HOME；请设置 TEKON_HOME，或运行安装脚本: curl -fsSL https://raw.githubusercontent.com/zesming/tekon/main/scripts/install.sh | bash',
   );
 }

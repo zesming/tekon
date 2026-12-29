@@ -306,6 +306,8 @@ export const auditSummarySchema = z.union([
   }),
 ]);
 
+export const nodeExecutionTargetSchema = z.enum(['local', 'external', 'human']);
+
 export const taskNodeViewSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -316,7 +318,8 @@ export const taskNodeViewSchema = z.object({
   model: z.string(),
   effort: z.string(),
   contextMode: z.enum(['auto', 'full', 'isolated', 'reuse']),
-  executionTarget: z.enum(['local', 'external', 'human']).default('local'),
+  executionTarget: nodeExecutionTargetSchema.default('local'),
+  resolvedExecutionTarget: nodeExecutionTargetSchema.optional(),
   requiresCapabilities: z.array(z.string()).default([]),
   docKey: z.string().nullable(),
   expectedDoc: z.string().nullable(),

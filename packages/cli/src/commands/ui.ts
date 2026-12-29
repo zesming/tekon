@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import type { CliIO } from '../lib/context.js';
 import { ensureInitialized } from '../lib/context.js';
 import { resolveProjectRepoPath } from '../lib/path-utils.js';
-import { resolveTekonRoot, silentExec } from '../lib/utils.js';
+import { resolveTekonRoot, resolveTekonUiRoot, silentExec } from '../lib/utils.js';
 
 export async function commandUi(
   argv: string[],
@@ -45,7 +45,7 @@ export async function commandUi(
     );
   }
 
-  const tekonRoot = resolveTekonRoot();
+  const tekonRoot = resolveTekonUiRoot();
   const webDir = join(tekonRoot, 'packages', 'web');
   if (!existsSync(webDir)) {
     throw new Error(

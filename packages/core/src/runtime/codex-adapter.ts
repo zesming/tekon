@@ -205,17 +205,23 @@ export function createCodexAdapter(
       let sessionResumeFallback = false;
       let { command, result } = await executeOnce(input.resumeThreadId);
 
-      // T3: Only fall back to stateless invocation when the failure explicitly
-      // indicates a missing/expired session/thread. Ordinary errors must NOT double-run.
+      let parsedStdout =
+        result.status === 'executed'
+          ? parseProviderStdout('codex', result.stdoutPath)
+          : undefined;
+
+      // T3 + MF-05: Only fall back to stateless invocation when the failure
+      // explicitly indicates a missing/expired session/thread from stderr or
+      // structured protocolError (covering exit-0 protocol errors too).
       if (
         input.resumeThreadId &&
         !input.signal?.aborted &&
         result.status === 'executed' &&
-        result.exitCode !== 0 &&
         !result.timedOut &&
+        (result.exitCode !== 0 || Boolean(parsedStdout?.protocolError)) &&
         isSessionNotFoundFailure(
           readTail(result.stderrPath) ?? '',
-          readTail(result.stdoutPath) ?? '',
+          parsedStdout?.protocolError,
         )
       ) {
         sessionResumeFallback = true;
@@ -223,6 +229,10 @@ export function createCodexAdapter(
           undefined,
           input.fallbackPrompt ?? input.prompt,
         ));
+        parsedStdout =
+          result.status === 'executed'
+            ? parseProviderStdout('codex', result.stdoutPath)
+            : undefined;
       }
 
       if (result.status !== 'executed') {
@@ -254,7 +264,47 @@ export function createCodexAdapter(
             })
           : undefined;
 
-      const parsedStdout = parseProviderStdout('codex', result.stdoutPath);
+      const resolvedStdout = parsedStdout ?? {};
+
+      // MF-04: Always fail on structured Codex protocolError (`type: "error"` /
+      // `type: "turn.failed"`) even when exitCode === 0 (including after retry).
+      if (
+        result.exitCode === 0 &&
+        !result.timedOut &&
+        resolvedStdout.protocolError
+      ) {
+        return {
+          provider: 'codex',
+          exitCode: 1,
+          durationMs: result.durationMs,
+          outputFiles: [result.stdoutPath, result.stderrPath],
+          timedOut: result.timedOut,
+          ...(sessionResumeFallback ? { sessionResumeFallback: true } : {}),
+          diagnostic: classifyProviderFailure({
+            provider: 'codex',
+            command: command.tool,
+            result,
+            protocolError: resolvedStdout.protocolError,
+          }),
+        };
+      }
+
+      // MF-09: Read-only nodes MUST NEVER enter manifest ingestion or flip
+      // non-zero exit / timeout into success.
+      if (input.readOnlyWorkspace && (result.exitCode !== 0 || result.timedOut)) {
+        return {
+          provider: 'codex',
+          exitCode: result.exitCode === 0 ? 1 : result.exitCode,
+          durationMs: result.durationMs,
+          outputFiles: [result.stdoutPath, result.stderrPath],
+          artifacts: [],
+          ...(sessionResumeFallback ? { sessionResumeFallback: true } : {}),
+          cancelled: Boolean(input.signal?.aborted),
+          timedOut: result.timedOut,
+          ...(processFailure ? { diagnostic: processFailure } : {}),
+        };
+      }
+
       let artifacts: Artifact[] = [];
       let artifactOutputFiles: string[] = [];
       let handoffBrief: string | undefined;
@@ -263,20 +313,38 @@ export function createCodexAdapter(
       const hasNonZeroExitCode =
         typeof result.exitCode === 'number' && result.exitCode !== 0;
       const shouldTryArtifactIngestion =
-        result.exitCode === 0 || result.timedOut || hasNonZeroExitCode;
+        !input.readOnlyWorkspace &&
+        (result.exitCode === 0 || result.timedOut || hasNonZeroExitCode);
 
       if (
         result.exitCode === 0 &&
-        input.allowGeneralFallback &&
-        !existsSync(manifestPath)
+        (input.readOnlyWorkspace ||
+          (input.allowGeneralFallback && !existsSync(manifestPath)))
       ) {
         const ingested = await ingestGeneralNodeOutput({
           runInput: input,
-          assistantText: parsedStdout.assistantText,
+          assistantText: resolvedStdout.assistantText,
         });
         artifacts = ingested.artifacts;
         artifactOutputFiles = artifacts.map((a) => a.path);
         handoffBrief = ingested.handoffBrief;
+        if (ingested.missingDocumentBody) {
+          const diagnostic = createMissingRequiredArtifactsDiagnostic({
+            required: input.requiredArtifactTypes,
+            artifacts,
+          });
+          if (diagnostic) {
+            return {
+              provider: 'codex',
+              exitCode: 1,
+              durationMs: result.durationMs,
+              outputFiles: [result.stdoutPath, result.stderrPath],
+              artifacts,
+              timedOut: result.timedOut,
+              diagnostic,
+            };
+          }
+        }
       } else if (shouldTryArtifactIngestion && input.artifactStore) {
         try {
           artifacts = await ingestAgentManifestArtifacts({
@@ -319,10 +387,13 @@ export function createCodexAdapter(
             artifacts,
           });
       const hasCompleteRequiredArtifacts =
-        requiredArtifactTypes.length > 0 && missingRequiredTypes.length === 0;
+        !input.readOnlyWorkspace &&
+        requiredArtifactTypes.length > 0 &&
+        missingRequiredArtifactTypes(requiredArtifactTypes, artifacts).length === 0;
       if (
         (result.timedOut || hasNonZeroExitCode) &&
         !artifactIngestionFailed &&
+        !resolvedStdout.protocolError &&
         hasCompleteRequiredArtifacts
       ) {
         return {
@@ -335,14 +406,14 @@ export function createCodexAdapter(
             ...artifactOutputFiles,
           ],
           artifacts,
-          ...(parsedStdout.assistantText
-            ? { assistantText: parsedStdout.assistantText }
+          ...(resolvedStdout.assistantText
+            ? { assistantText: resolvedStdout.assistantText }
             : {}),
-          ...(parsedStdout.providerThreadId
-            ? { providerThreadId: parsedStdout.providerThreadId }
+          ...(resolvedStdout.providerThreadId
+            ? { providerThreadId: resolvedStdout.providerThreadId }
             : {}),
-          ...(parsedStdout.tokenUsage
-            ? { tokenUsage: parsedStdout.tokenUsage }
+          ...(resolvedStdout.tokenUsage
+            ? { tokenUsage: resolvedStdout.tokenUsage }
             : {}),
           ...(handoffBrief ? { handoffBrief } : {}),
           ...(sessionResumeFallback ? { sessionResumeFallback: true } : {}),
@@ -378,14 +449,14 @@ export function createCodexAdapter(
           ...artifactOutputFiles,
         ],
         artifacts,
-        ...(parsedStdout.assistantText
-          ? { assistantText: parsedStdout.assistantText }
+        ...(resolvedStdout.assistantText
+          ? { assistantText: resolvedStdout.assistantText }
           : {}),
-        ...(parsedStdout.providerThreadId
-          ? { providerThreadId: parsedStdout.providerThreadId }
+        ...(resolvedStdout.providerThreadId
+          ? { providerThreadId: resolvedStdout.providerThreadId }
           : {}),
-        ...(parsedStdout.tokenUsage
-          ? { tokenUsage: parsedStdout.tokenUsage }
+        ...(resolvedStdout.tokenUsage
+          ? { tokenUsage: resolvedStdout.tokenUsage }
           : {}),
         ...(handoffBrief ? { handoffBrief } : {}),
         ...(sessionResumeFallback ? { sessionResumeFallback: true } : {}),

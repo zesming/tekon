@@ -182,6 +182,7 @@ export async function commandHandoff(
       adapters.mock = mockAdapter;
       adapters['claude-code'] = mockAdapter;
       adapters.codex = mockAdapter;
+      adapters.agy = mockAdapter;
     }
     const discovery = createAgentDiscoveryRegistry({
       includeMock: mockRequested,

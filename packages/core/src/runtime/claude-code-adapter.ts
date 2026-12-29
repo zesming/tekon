@@ -3,8 +3,8 @@ import { join } from 'node:path';
 
 import type { AgentAdapterConfig, CommandPolicy } from '../types/config.js';
 import type { Artifact, CommandInvocation } from '../types/domain.js';
-import type { CommandGateway, CommandGatewayResult } from './command-gateway.js';
-import type { AgentAdapter, AgentRunDiagnostic, RoleProviderOverrides } from './agent-adapter.js';
+import type { CommandGateway } from './command-gateway.js';
+import type { AgentAdapter, RoleProviderOverrides } from './agent-adapter.js';
 import { assertAgentProviderCapabilities } from './agent-adapter.js';
 import { buildClaudeProviderEnv } from './claude-code-support.js';
 import { compileClaudePermissions } from './claude-code-permissions.js';
@@ -21,9 +21,14 @@ import {
 import { assertSafeProviderOverrideValue } from '../role/override-safety.js';
 import {
   classifyProviderFailure,
-  lastClaudeError,
   readTail,
 } from './provider-diagnostics.js';
+
+const READ_ONLY_CLAUDE_ALLOW_RULES = new Set([
+  'Bash(git status)',
+  'Bash(git diff)',
+  'Bash(git log)',
+]);
 
 export interface BuiltClaudeCodeCommand extends CommandInvocation {
   stdin?: string;
@@ -81,10 +86,15 @@ export function buildClaudeCodeCommand(
     config.permissionProfile,
     commandPolicy,
   );
+  // MF-07: In read-only workspace mode, strip writable script allow rules
+  // (npm/pnpm test/build/lint/typecheck) and retain only read-only git commands.
+  const allowTools = input.readOnlyWorkspace
+    ? permissions.allow.filter((rule) => READ_ONLY_CLAUDE_ALLOW_RULES.has(rule))
+    : permissions.allow;
   const denyTools = input.readOnlyWorkspace
     ? [...new Set([...permissions.deny, 'Edit', 'Write', 'NotebookEdit'])]
     : permissions.deny;
-  appendToolRules(args, '--allowedTools', permissions.allow);
+  appendToolRules(args, '--allowedTools', allowTools);
   appendToolRules(args, '--disallowedTools', denyTools);
   if (permissions.ask.length > 0) {
     args.push(
@@ -168,18 +178,23 @@ export function createClaudeCodeAdapter(
       let sessionResumeFallback = false;
       let { command, result } = await executeOnce(input.resumeThreadId);
 
-      // T3: Only fall back to stateless invocation when the failure explicitly
-      // indicates a missing/expired session. Ordinary task/API/permission errors
-      // must NOT trigger a second full run.
+      let parsedStdout =
+        result.status === 'executed'
+          ? parseProviderStdout('claude-code', result.stdoutPath)
+          : undefined;
+
+      // T3 + MF-05: Only fall back to stateless invocation when the failure
+      // explicitly indicates a missing/expired session from stderr or structured
+      // protocolError (covering both non-zero exit and exit-0 protocol errors).
       if (
         input.resumeThreadId &&
         !input.signal?.aborted &&
         result.status === 'executed' &&
-        result.exitCode !== 0 &&
         !result.timedOut &&
+        (result.exitCode !== 0 || Boolean(parsedStdout?.protocolError)) &&
         isSessionNotFoundFailure(
           readTail(result.stderrPath) ?? '',
-          readTail(result.stdoutPath) ?? '',
+          parsedStdout?.protocolError,
         )
       ) {
         sessionResumeFallback = true;
@@ -187,6 +202,10 @@ export function createClaudeCodeAdapter(
           undefined,
           input.fallbackPrompt ?? input.prompt,
         ));
+        parsedStdout =
+          result.status === 'executed'
+            ? parseProviderStdout('claude-code', result.stdoutPath)
+            : undefined;
       }
 
       if (result.status !== 'executed') {
@@ -221,23 +240,61 @@ export function createClaudeCodeAdapter(
             result,
             signal: input.signal,
             cwd: input.worktreeLease.worktreePath,
+            protocolError: parsedStdout?.protocolError,
           }),
         };
       }
 
-      const parsedStdout = parseProviderStdout('claude-code', result.stdoutPath);
+      // MF-04: Always fail on structured protocolError (`is_error: true`) even
+      // when exitCode === 0 and allowGeneralFallback === true.
+      if (parsedStdout?.protocolError) {
+        return {
+          provider: 'claude-code',
+          exitCode: 1,
+          durationMs: result.durationMs,
+          outputFiles: [result.stdoutPath, result.stderrPath],
+          timedOut: result.timedOut,
+          diagnostic: classifyProviderFailure({
+            provider: 'claude-code',
+            command: command.tool,
+            result,
+            protocolError: parsedStdout.protocolError,
+          }),
+        };
+      }
+
       let artifacts: Artifact[] = [];
       let artifactOutputFiles: string[] = [];
       let handoffBrief: string | undefined;
 
-      if (input.allowGeneralFallback && !existsSync(manifestPath)) {
+      if (
+        input.readOnlyWorkspace ||
+        (input.allowGeneralFallback && !existsSync(manifestPath))
+      ) {
         const ingested = await ingestGeneralNodeOutput({
           runInput: input,
-          assistantText: parsedStdout.assistantText,
+          assistantText: parsedStdout?.assistantText,
         });
         artifacts = ingested.artifacts;
         artifactOutputFiles = artifacts.map((a) => a.path);
         handoffBrief = ingested.handoffBrief;
+        if (ingested.missingDocumentBody) {
+          const diagnostic = createMissingRequiredArtifactsDiagnostic({
+            required: input.requiredArtifactTypes,
+            artifacts,
+          });
+          if (diagnostic) {
+            return {
+              provider: 'claude-code',
+              exitCode: 1,
+              durationMs: result.durationMs,
+              outputFiles: [result.stdoutPath, result.stderrPath],
+              artifacts,
+              timedOut: result.timedOut,
+              diagnostic,
+            };
+          }
+        }
       } else if (input.artifactStore) {
         try {
           artifacts = await ingestAgentManifestArtifacts({
@@ -246,9 +303,7 @@ export function createClaudeCodeAdapter(
           });
           artifactOutputFiles = artifacts.map((artifact) => artifact.path);
         } catch (error) {
-          const diagnostic =
-            reportedErrorDiagnostic(result, command.tool) ??
-            artifactDiagnosticFromError(error);
+          const diagnostic = artifactDiagnosticFromError(error);
           return {
             provider: 'claude-code',
             exitCode: 1,
@@ -277,7 +332,7 @@ export function createClaudeCodeAdapter(
             ],
             artifacts,
             timedOut: result.timedOut,
-            diagnostic: reportedErrorDiagnostic(result, command.tool) ?? diagnostic,
+            diagnostic,
           };
         }
       }
@@ -292,13 +347,13 @@ export function createClaudeCodeAdapter(
           ...artifactOutputFiles,
         ],
         artifacts,
-        ...(parsedStdout.assistantText
+        ...(parsedStdout?.assistantText
           ? { assistantText: parsedStdout.assistantText }
           : {}),
-        ...(parsedStdout.providerThreadId
+        ...(parsedStdout?.providerThreadId
           ? { providerThreadId: parsedStdout.providerThreadId }
           : {}),
-        ...(parsedStdout.tokenUsage
+        ...(parsedStdout?.tokenUsage
           ? { tokenUsage: parsedStdout.tokenUsage }
           : {}),
         ...(handoffBrief ? { handoffBrief } : {}),
@@ -307,19 +362,6 @@ export function createClaudeCodeAdapter(
       };
     },
   };
-}
-
-/**
- * Claude can exit 0 with an error result (e.g. not logged in). When artifacts
- * are then missing, that error explains the failure better than the
- * artifact list does.
- */
-function reportedErrorDiagnostic(
-  result: Extract<CommandGatewayResult, { status: 'executed' }>,
-  command: string,
-): AgentRunDiagnostic | undefined {
-  if (!lastClaudeError(readTail(result.stdoutPath))) return undefined;
-  return classifyProviderFailure({ provider: 'claude-code', command, result });
 }
 
 function permissionModeFor(config: AgentAdapterConfig): string {

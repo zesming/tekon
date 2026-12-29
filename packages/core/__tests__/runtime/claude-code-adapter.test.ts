@@ -879,7 +879,7 @@ describe('claude code adapter', () => {
     expect(fallbackRes.sessionResumeFallback).toBe(true);
   });
 
-  it('enforces read-only disallowedTools (Edit, Write, NotebookEdit) when readOnlyWorkspace is true', () => {
+  it('enforces read-only disallowedTools (Edit, Write, NotebookEdit) and restricts Bash allowedTools to read-only git commands when readOnlyWorkspace is true (MF-07)', () => {
     const config = defaultProviderConfig('claude-code', '/tmp/repo');
     const cmd = buildClaudeCodeCommand(
       config,
@@ -889,6 +889,126 @@ describe('claude code adapter', () => {
     const disallowIdx = cmd.args.indexOf('--disallowedTools');
     expect(disallowIdx).toBeGreaterThanOrEqual(0);
     expect(cmd.args).toEqual(expect.arrayContaining(['Edit', 'Write', 'NotebookEdit']));
+
+    const allowIdx = cmd.args.indexOf('--allowedTools');
+    expect(allowIdx).toBeGreaterThanOrEqual(0);
+    const allowedSlice = cmd.args.slice(allowIdx + 1, disallowIdx);
+    expect(allowedSlice).toEqual(
+      expect.arrayContaining(['Bash(git status)', 'Bash(git diff)', 'Bash(git log)']),
+    );
+    expect(allowedSlice.some((rule) => /npm|pnpm/i.test(rule))).toBe(false);
+  });
+
+  it('fails cleanly on Claude exit-0 is_error even when allowGeneralFallback is true (MF-04)', async () => {
+    const repoPath = mkdtempSync(join(tmpdir(), 'tekon-claude-gen-err-'));
+    tempDirs.push(repoPath);
+    const script = join(repoPath, 'is-error.mjs');
+    writeFileSync(
+      script,
+      `process.stdout.write(${JSON.stringify(
+        `${JSON.stringify({ type: 'result', is_error: true, result: 'Not logged in · Please run /login' })}\n`,
+      )});\n`,
+      'utf8',
+    );
+    const result = await createClaudeCodeAdapter(
+      {
+        provider: 'claude-code',
+        command: process.execPath,
+        args: [script],
+        promptMode: 'arg-append',
+        outputFormat: 'json',
+        timeoutMs: 2_000,
+        permissionProfile: safePermissionProfile(repoPath),
+      },
+      createCommandGateway(),
+    ).runAgent({
+      ...baseRunInput(repoPath),
+      allowGeneralFallback: true,
+      readOnlyWorkspace: true,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.diagnostic?.code).toBe('not-authenticated');
+  });
+
+  it('MF-05: does NOT retry on permission denied / 401 errors, and DOES retry on exit-0 protocol session_not_found', async () => {
+    const repoPath = mkdtempSync(join(tmpdir(), 'tekon-claude-mf05-'));
+    tempDirs.push(repoPath);
+
+    // 1. permission denied -> must NOT retry
+    let permCalls = 0;
+    const permRes = await createClaudeCodeAdapter(
+      defaultProviderConfig('claude-code', repoPath),
+      {
+        async run() {
+          permCalls += 1;
+          const stdoutPath = join(repoPath, `perm-out-${permCalls}.log`);
+          const stderrPath = join(repoPath, `perm-err-${permCalls}.log`);
+          writeFileSync(stdoutPath, '', 'utf8');
+          writeFileSync(stderrPath, 'Error: cannot resume: permission denied (401 Unauthorized)\n', 'utf8');
+          return {
+            status: 'executed',
+            exitCode: 1,
+            signal: null,
+            timedOut: false,
+            stdoutPath,
+            stderrPath,
+            durationMs: 5,
+          };
+        },
+      },
+    ).runAgent({
+      ...baseRunInput(repoPath),
+      resumeThreadId: 'sess_perm',
+    });
+    expect(permCalls).toBe(1);
+    expect(permRes.exitCode).toBe(1);
+
+    // 2. exit-0 is_error with No conversation found -> SHOULD retry once
+    let zeroCalls = 0;
+    const zeroRes = await createClaudeCodeAdapter(
+      defaultProviderConfig('claude-code', repoPath),
+      {
+        async run() {
+          zeroCalls += 1;
+          const stdoutPath = join(repoPath, `zero-out-${zeroCalls}.log`);
+          const stderrPath = join(repoPath, `zero-err-${zeroCalls}.log`);
+          writeFileSync(
+            stdoutPath,
+            zeroCalls === 1
+              ? JSON.stringify({
+                  type: 'result',
+                  is_error: true,
+                  result: 'No conversation found with session ID sess_gone',
+                })
+              : JSON.stringify({
+                  type: 'result',
+                  session_id: 'sess_fresh',
+                  result: 'Recovered cleanly',
+                }),
+            'utf8',
+          );
+          writeFileSync(stderrPath, '', 'utf8');
+          return {
+            status: 'executed',
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            stdoutPath,
+            stderrPath,
+            durationMs: 5,
+          };
+        },
+      },
+    ).runAgent({
+      ...baseRunInput(repoPath),
+      resumeThreadId: 'sess_gone',
+      fallbackPrompt: 'FULL_PROMPT',
+      allowGeneralFallback: true,
+    });
+    expect(zeroCalls).toBe(2);
+    expect(zeroRes.exitCode).toBe(0);
+    expect(zeroRes.sessionResumeFallback).toBe(true);
+    expect(zeroRes.providerThreadId).toBe('sess_fresh');
   });
 });
 

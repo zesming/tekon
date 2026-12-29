@@ -54,6 +54,7 @@ export * from './workflow/external-handoff.js';
 export * from './workflow/workbench-runtime.js';
 export { buildClaudeProviderEnv } from './runtime/claude-code-support.js';
 export * from './workflow/run-failure.js';
+export * from './runtime/agy-adapter.js';
 export * from './runtime/dsh-headless-adapter.js';
 export * from './runtime/dsh-bridge-probe.js';
 export * from './runtime/mock-agent-adapter.js';

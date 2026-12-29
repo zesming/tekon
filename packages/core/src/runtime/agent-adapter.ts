@@ -183,7 +183,7 @@ function boundRedactedText(
 }
 
 export interface AgentRunResult {
-  provider: 'mock' | 'claude-code' | 'codex' | 'dsh-headless' | 'custom';
+  provider: 'mock' | 'claude-code' | 'codex' | 'agy' | 'dsh-headless' | 'custom';
   exitCode: number | null;
   durationMs: number;
   outputFiles: string[];
