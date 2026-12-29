@@ -1,5 +1,12 @@
 # 变更日志
 
+## 0.43.1 — 2026-12-29
+
+- **跨设备 × 跨 Agent ADE 产品方案重构与全仓文档整合**：
+  - 新增 [ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md)（同步人审 HTML）与 [2026-12-29 主流 ADE 生态调研快照](docs/research/2026-12-29-ade-landscape.md)，确立自托管「跨设备 × 跨 Agent 多角色工作流 ADE 控制面」定位、四维正交绑定模型（`Role × Agent × Placement × Isolation&Gate`）、7 条安全红线及 `M1a`/`M1b`/`M2`/`M3` 分期路线。
+  - 将 [现行产品范围](docs/product/tekon-current-product-scope.md)、[运行控制设计](docs/design/tekon-run-control-design.md)、[运行时合同](docs/technical/tekon-runtime-contract.md)、[验收索引](docs/reviews/current.md)、[文档总索引](docs/README.md) 及全部同步 HTML 人审版统一刷新至 `v0.43.x` 现行事实（对齐多 Agent 工作台、完成后 `followUp`、原生 `agy` 与外部交接边界）。
+  - 归并并清理工作树残留过程文档（`docs/design/tekon-cockpit-mockup.html`、`docs/reviews/2026-11-05-project-audit.*`、`docs/reviews/2026-11-14-claude-provider-acceptance.*`），历史过程记录统一保留于 Git 历史。
+
 ## 0.43.0 — 2026-12-29
 
 - **原生 Antigravity Desktop (`agy` CLI) 驱动与探测**：

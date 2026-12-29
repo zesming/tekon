@@ -1,6 +1,6 @@
 # Tekon 运行时与 Harness 集成合同
 
-2026-09-08 · 当前版本以根 `package.json` 为准 · 状态：现行维护合同；验证结果见[正式审阅入口](../reviews/current.md) · [文档总索引](../README.md)
+2026-12-29 · 适用 `v0.43.0`（当前版本以根 `package.json` 为准）· 状态：现行维护合同；验证结果见[正式审阅入口](../reviews/current.md) · [文档总索引](../README.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)
 
 本文归并已落地的计划受理、Session/Job、运行控制和 Provider 边界。产品范围见[产品说明](../product/tekon-current-product-scope.md)，操作见[手册](../manual/tekon-user-manual.md)。规范描述预期不变式，不以本文代替发布验收。
 
@@ -28,7 +28,7 @@ Claude 子进程使用精确环境（[claude-code-support.ts](../../packages/cor
 | Session 事实源 | 持久 Run/Node/Job/Artifact/Gate/Audit/Delivery 是领域事实源；`session_events` 只做观察投影，完整模型历史、durable inbox 和全域 outbox 尚未实现。 |
 | Harness 接入 | headless 只用于 experimental Goal；SDK 与 ACP 是不同控制面，不能把 SDK 的初始化/提示接口解释成持续协作或完整权限合同。 |
 | 高风险动作 | push、创建 PR、合入、上线及权限扩大保留人工控制；Gateway 与角色提示不能扩大为 OS/provider 沙箱。 |
-| Collaborate 与导出 | follow-up、steer、持续会话恢复和完整导出仍在独立工作项中，不能由 Session feed、分页或新接口名称推断已完成。 |
+| Collaborate 与导出 | 运行完成后多轮追问（`followUp`）已在工作台开放；运行中 steer、持续会话恢复和完整导出仍在独立工作项中，不能由 Session feed、分页或新接口名称推断已完成。 |
 
 PMO 的流程检查点提示将已通过或跳过的可见 Gate 结果以 JSON 提供，包含持久记录中的 nodeId、gateType、gateKey 和 status；模型必须逐字复制稳定 key，缺失时登记 missingInformation，不能重构或缩写。process-completeness 仍按真实节点、产物与 Gate 状态精确验证。评审返工生成的节点把产物和 Gate 结果记在原节点上，原节点 Gate 会重跑，所以只检查返工节点的状态，不单独要求它的产物和 Gate 证据。QA 的 AC 证据继续使用 gateResultId，不能与 gateKey 混用。
 
@@ -129,7 +129,7 @@ Web/CLI 审批后恢复共用守卫：能预见退出风险时不写审批；审
 
 ## 7. Session 观察合同
 
-事件携带 schema version、sessionId、单调 seq、时间、payload、visibility/modelVisible 和可选关联来源。未知事件可忽略；`modelVisible: true` 表示该事件可进入模型上下文，不保证模型实际看到了完整历史。legacy adapter 将一次 `runAgent` 映射为一个 Step，合成 Tool 与 Artifact 摘要；DSH 使用官方最终 assistant 文本。当前不是逐块模型原文 streaming，不支持 followUp/steer 或持续会话恢复。
+事件携带 schema version、sessionId、单调 seq、时间、payload、visibility/modelVisible 和可选关联来源。未知事件可忽略；`modelVisible: true` 表示该事件可进入模型上下文，不保证模型实际看到了完整历史。legacy adapter 将一次 `runAgent` 映射为一个 Step，合成 Tool 与 Artifact 摘要；DSH 使用官方最终 assistant 文本。工作台已支持运行完成后的多轮 `followUp`；当前仍不支持逐块模型原文 streaming、运行中 steer 或持续会话恢复。
 
 SSE 使用 token 鉴权和物理仓库 scope，先订阅后回放，按 sinceSeq/Last-Event-ID 去重追平。在线回放有界，超预算明确告知切换最近记录；历史仍可分页。首连/重连及治理变更触发领域快照刷新，迟到响应不能覆盖新状态。分页、事件 replay 和 API 字段不代表完整导出、durable inbox 或权威上下文重建。
 
@@ -145,22 +145,11 @@ SSE 使用 token 鉴权和物理仓库 scope，先订阅后回放，按 sinceSeq
 
 DSH 要求 Node `^22.19.0 || >=24.0.0`，Tekon 主合同为 `^20.19.0 || >=22.12.0`，两者不能混用；Tekon preflight 对不满足其 DSH 宿主策略的版本先行拒绝。兼容性升级按 [#17](https://github.com/zesming/tekon/issues/17)保存实际完整依赖树/lock、包来源和 integrity，再做 Wrapped L2 与真实模型 L3；跳过 preflight 版本检查不等于受支持的升级路径。
 
-## 9. 验证与过程文档归档
+## 9. 验证边界与文档维护
 
-验证需覆盖受理回滚/并发重试、计划漂移/历史兼容、取消补偿/终态赢家、真实 SQLite 多连接 owner 竞争、Job scope 退出、确认过期/无 Job、queued 暂停的认领交错以及 CLI/Web 恢复。真实进程用例证明执行与退出边界；真实 Provider 交付还需 Artifact、实际 Gate、同 Run 中断恢复、Audit 和 eval，不以 mock 代替。
+验证需覆盖受理回滚/并发重试、计划漂移/历史兼容、取消补偿/终态赢家、真实 SQLite 多连接 owner 竞争、Job scope 退出、确认过期/无 Job、queued 暂停的认领交错、工作台双层上下文与外部交接校验以及 CLI/Web 恢复。真实进程用例证明执行与退出边界；真实 Provider 交付还需 Artifact、实际 Gate、同 Run 中断恢复、Audit 和 eval，不以 mock 代替。
 
-已完成过程计划迁移映射：阶段 1–4 的 Session/Job/治理合同归入 §1–7；阶段 5b 的 Provider 边界归入 §8；后续 Admission/RunPlan 与 R26 生命周期整改归入 §2–6。旧 roadmap 中尚未实现的持续协作、导出和平台隔离归入[产品边界](../product/tekon-current-product-scope.md)，不能因删除过程文件标成已完成。旧过程方案与报告可从[基线 86a3d48 的 docs 目录](https://github.com/zesming/tekon/tree/86a3d48/docs)和 Git 历史检索，正式 reviews 保留原证据范围。
-
-### 9.1 历史方案迁移对照
-
-| 已清理的旧入口 | 仍适用内容 | 现行入口 |
-| --- | --- | --- |
-| `tekon-v2-technical-plan.md/html` | 角色、Workflow、Gate、Artifact、Worktree、CLI/Web 的早期架构词汇；其中未来计划和权限承诺已失效 | 本合同 §1–§7；用户操作见[手册](../manual/tekon-user-manual.md) |
-| `tekon-web-architecture.md/html` | Sessions/Advanced 信息责任、路由与证据导航的设计输入 | [运行控制设计](../design/tekon-run-control-design.md)；本合同 §1、§7 |
-| `tekon-replatform-current-scope.md/html` | 阶段完成标签不能替代真实能力，Session feed 不是权威日志 | 本合同 §1、§7；[产品范围](../product/tekon-current-product-scope.md) |
-| `adr-0001-runtime-authority-and-collaborate.md/html` | SQLite owner fence、关停、headless/SDK/ACP、Collaborate 递延的修订结论 | 本合同 §1.1、§4–§8；[产品范围](../product/tekon-current-product-scope.md) |
-
-删除旧入口只减少重复正文，不删除固定快照、正式验收证据或截图资产。新结论必须先更新本合同、产品范围、设计或手册，再由 Git 历史承载过程讨论。
+早期技术方案、架构草案、ADR 与 PR #37 全面审查的有效结论已全部归并至本合同及产品、设计、手册固定入口，重复过程正文已从工作树移除；需要追溯历史讨论时可从 Git 历史检索，正式验收证据保留在 `docs/reviews/`。未实现的持续协作、跨设备 Worker 与强隔离档位统一在[现行产品范围](../product/tekon-current-product-scope.md)与[ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)中标注。
 
 ## 10. 工作台回溯、只读隔离与跨 Agent 能力交接合同（v0.42.0 / Schema v9）
 

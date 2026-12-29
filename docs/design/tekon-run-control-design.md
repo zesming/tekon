@@ -1,10 +1,10 @@
 # Tekon Web 发起与运行控制设计
 
-2026-09-08 · 当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [产品范围](../product/tekon-current-product-scope.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [操作手册](../manual/tekon-user-manual.md)
+2026-12-29 · 适用 `v0.43.0`（当前版本以根 `package.json` 为准）· [文档总索引](../README.md) · [现行产品范围](../product/tekon-current-product-scope.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [操作手册](../manual/tekon-user-manual.md)
 
 ## 1. 页面与信息责任
 
-默认 Sessions 列表和 Session 详情提供受控交付发起、feed、审批和原 Run 控制；Advanced 下的 Runs 列表和 Run 详情保留运行与证据视角。Approvals、Delivery、Config、Eval 四个页面分别承载审批、远端动作、配置和质量判断。相同运行的控制共用 RunControls，Run/Session 恢复提示以同一服务端快照为准。
+Web 端以 **Semi Design 浅色/深色双主题多 Agent 工作台**为主入口（支持正常 760px / 宽 1080px / 全宽 100% 三档内容宽度、窄屏自动收窄零横溢、顶部默认收起可切换右侧竖向的进度轨、带品牌图标的本机 Agent 级联选择器、纯 React 安全 Markdown 渲染、文档/上下文右侧抽屉以及跨 Agent 外部交接卡片）。旧 `/sessions/*` 与 `/advanced/*` 路由平滑重定向至主工作台，底层同时保留全部受控交付、Approvals、Delivery、Config、Eval 能力；相同运行的控制共用 RunControls，Run/Session 恢复提示以同一服务端快照为准。
 
 用户应能判断三件事：请求是否被受理、运行当前实际状态、下一步能做什么。按钮回执、领域状态和进程退出证据分别呈现，不用 Toast 推导执行已经开始或已停止。
 
@@ -34,7 +34,7 @@
 
 ## 4. 观察、错误与可访问性
 
-Session feed 是可实时刷新的观察投影，首连/重连与治理事件触发最新状态读取；旧响应不能覆盖新状态。模型逐块流式输出、follow-up 和 steer 暂未开放。Advanced 页面在控制操作完成后会自动读取一次状态；要持续查看后续进展，仍需手动刷新或重新进入页面。这次自动读取不等于持续实时订阅。
+Session feed 是可实时刷新的观察投影，首连/重连与治理事件触发最新状态读取；旧响应不能覆盖新状态。运行完成后多轮追问（`followUp`）已在工作台开放；模型逐块原文流式输出与运行中 steer 暂未开放。Advanced 视角在控制操作完成后会自动读取一次状态；要持续查看后续进展，仍需手动刷新或重新进入页面。这次自动读取不等于持续实时订阅。
 
 请求中禁用对应重复动作；错误保留可见，提供下一步而不只闪过通知。终态反馈在控制按钮消失后仍应可读。通知使用常驻 Live Region，状态/错误不只靠颜色表达。键盘可以触达控制、确认与观察入口，焦点样式清晰；长错误、长身份和按钮文字可换行，不遮挡主要内容。
 
@@ -46,6 +46,6 @@ Session feed 是可实时刷新的观察投影，首连/重连与治理事件触
 
 ## 5. 演进边界
 
-本设计沿用现有路由、表单、RunControls、服务端领域状态和 Job 机制，不新增调度服务或并行取消状态体系。持续协作与完整导出需要独立产品和技术合同。旧 [Cockpit 原型](tekon-cockpit-mockup.html)作为历史视觉输入，不代表当前界面或权限合同；原 Web 架构方案的有效边界已归入[运行时合同的历史迁移对照](../technical/tekon-runtime-contract.md#91-历史方案迁移对照)。
+本设计沿用现有服务端领域状态、Job 机制与会话鉴权 RPC，不新增并行取消状态体系。后续面向标准 ADE 的工作区 Code Diff 审阅器（含行级批注打回）、一键 IDE/终端逃生舱（`M1a`）、响应式移动 PWA / IM 随身控制面（`M1b`）与运行中流式 steer（`M3`）见 [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)。历史原型与旧 Web 架构草案已归并并移出工作树，需要时从 Git 历史检索。
 
-本设计的验证入口是[正式审阅索引](../reviews/current.md)：R26/R27 的截图和交互证据可从索引进入。视口与键盘要求描述应验证的行为，不代表每个浏览器、读屏、操作系统或生产负载已通过验收。
+本设计的验证入口是[正式审阅索引](../reviews/current.md)：v0.41–v0.43 真实工作台验收以及 R26/R27 视口与交互证据可从索引进入。视口与键盘要求描述应验证的行为，不代表每个浏览器、读屏、操作系统或生产负载已通过验收。

@@ -1,42 +1,63 @@
 # Tekon 现行产品范围
 
-2026-09-08 · 当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [用户手册](../manual/tekon-user-manual.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md)
+2026-12-29 · 适用 `v0.43.0`，当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [用户手册](../manual/tekon-user-manual.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [ADE 产品蓝图](tekon-ade-product-blueprint.md)
+
+> 本文只记录已落地、有代码与验收证据支撑的能力和当前未开放项。Tekon 的长期定位（跨设备、跨 Agent 的多角色工作流 ADE）、分期路线与目标对象模型见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)，蓝图中的规划项不构成当前能力承诺。
 
 ## 用户与价值
 
-Tekon 面向需要把研发需求推进到可审阅交付材料的仓库维护者。用户提出目标、确认计划与风险，Agent 在隔离 worktree 中执行角色任务，Tekon 收集 Artifact、Gate、Audit、diff 和 PR 准备包。用户据证据决定是否创建 PR、合入和上线。
+Tekon 面向需要把研发需求推进到可审阅交付材料的仓库维护者。用户提出目标、确认计划与风险，Tekon 按工作流把任务拆给不同角色，并为每个节点选择本机已安装的 Agent（Claude Code、Codex、Antigravity `agy` 等）执行；节点在隔离 worktree 或只读快照中运行，Tekon 收集 Artifact、Gate、交接文档、Audit、diff 和 PR 准备包。用户依据证据决定是否创建 PR、合入和上线。
 
-适合边界清楚、能用仓库命令验证的小功能、缺陷修复、测试和文档任务。需求不清晰时先塑形和批准需求卡；命令画像不完整时先确认检查如何执行。它是本地工作台，当前不提供远程多租户服务。
+适合边界清楚、能用仓库命令验证的小功能、缺陷修复、测试、文档和调研任务。需求不清晰时先塑形和批准需求卡；命令画像不完整时先确认检查如何执行。它是**本地、单项目**工作台：一个 `tekon ui` 进程服务一个仓库，Web 默认只绑定回环地址，当前不提供远程多租户服务、移动端或 IM 入口。
 
 ## 已开放的路径
 
 | 场景 | 用户操作与得到的结果 | 判断结果 |
 | --- | --- | --- |
-| 受控交付 Deliver | Web 入口或 `tekon run` 默认进入轻量 `lightweight-delivery`（plan→实现→人工确认）；`standard-delivery` 等其他内置或自定义模板显式选择 | 审阅角色产物、Gate 和 diff；Run 通过不等于 PR/CI 已就绪。能否交付由冻结计划中的模板 `delivery:` 声明裁决：五个产代码模板可按自身声明走向 PR，轻量/plan-only/goal 无声明、结构性不可交付且不自动产出 PR，Web Prepare 按钮禁用并显示原因 |
-| 可靠发起 | 审阅执行计划、仓库检查和风险后提交；保存 Request ID | 同意图重试找回原 Run/Session/Job；已受理与已执行分别展示 |
-| 中断与恢复 | 暂停请求在活动步骤边界生效；取消记录意图并停止受管理执行；显式恢复原 Run | 查看持久状态、旧 Job 退出证据和当前恢复结果；未知退出需人工检查确认 |
-| 审批与交付 | 查看证据后批准 human gate；准备 PR 包；显式批准 push/创建 PR | 审批记录、实际运行状态、PR URL 和 CI 证据分别核对 |
+| 受控交付 Deliver | Web 入口或 `tekon run` 默认进入轻量 `lightweight-delivery`（plan→实现→人工确认）；`standard-delivery` 等其他内置或自定义模板需显式选择 | 审阅角色产物、Gate 和 diff；Run 通过不等于 PR/CI 已就绪。能否交付由冻结计划中的模板 `delivery:` 声明裁决：五个产代码模板可按自身声明走向 PR，轻量/plan-only/goal 没有声明，结构性不可交付、不会自动产出 PR，Web Prepare 按钮禁用并显示原因 |
+| 多 Agent 工作台 | Web 工作台按节点混排不同 Provider：在角色管理中为角色绑定「Agent → 模型 → Effort」，静态模板（如 `deep-research`、`quick-dev`）或动态蓝图中的各节点可由不同 Agent 执行 | 节点卡片显示实际驱动、模型、耗时、Token、缓存命中率与费用；节点**按顺序**执行，`dependsOn` 可声明但不会并行运行 |
+| 动态编排 | 编排角色根据需求生成工作流蓝图（阶段、节点、角色、产物、Gate），失败时最多自动纠偏 2 次再回退；用户可编辑、确认后执行，也可另存为模板 | 每版蓝图留存于 `blueprint_versions`。动态规划只决定图结构与角色，节点用哪个 Agent、模型由角色绑定或静态配置决定 |
+| 上下文与协同 | 节点之间通过通用交接摘要和固化文档（按版本保存，支持 Diff、Pin、安全导出）传递信息；支持锚定压缩与归档挂载、同角色会话复用、确认点、定点上游返工、单节点换模型重试、运行完成后的多轮追问 | 上下文检查器展示节点实际收到的上下文；同角色复用默认无状态，显式 `reuse` 需同时满足四个条件才走增量 Prompt |
+| 跨 Agent 外部交接 | 节点可声明 `requires` 与 `executionTarget`（`local`/`external`/`human`）。路由顺序为本机确定性模拟器 CLI > 本机 Agent > 外部交接；缺少能力时生成交接包并暂停在 `awaiting_external`，在 Web 卡片或 `tekon handoff show\|export\|submit\|reject` 回传结果和截图/录屏/日志 | 回传会校验 `handoffToken`、有效期、输入指纹/提交绑定、幂等键并做凭据扫描；证据通过后续跑下游。任务包需要人工复制给外部执行端，没有网络化 Worker |
+| 可靠发起 | 审阅执行计划、仓库检查和风险后提交；保存 Request ID | 同一意图重试会找回原 Run/Session/Job；“已受理”和“已执行”分开展示 |
+| 中断与恢复 | 暂停请求在活动步骤边界生效；取消记录意图并停止受管理执行；显式恢复原 Run | 查看持久状态、旧 Job 退出证据和当前恢复结果；退出状态未知时需人工检查确认 |
+| 审批与交付 | 查看证据后批准 human gate 或工作台确认点（带版本 CAS，过期返回 `CHECKPOINT_STALE`）；准备 PR 包；显式批准 push/创建 PR | 审批记录、实际运行状态、PR URL 和 CI 证据分别核对 |
+| 执行回溯与审计 | 每次节点、规划、追问、外部交接尝试都落盘脱敏 Prompt 与 `context-manifest.json`，关键状态写入 `audit_events` 哈希链 | `verifyDetailed` 区分“链完整但没有覆盖”和“有效覆盖”；回溯证明执行记录，不证明产物正确 |
 | Goal 实验 | `--goal` 使用内置 Goal 模板；实验性 DSH 只用于此路径 | 单次目标结果，不冒充完整 Deliver 或持续对话 |
-| 观察与诊断 | Session feed、Run 详情、审批、交付和 eval 页面 | feed 是观察投影；以领域记录与实际产物核对结论 |
+| 观察与诊断 | Session feed、工作台时间线与上下文抽屉、Run 详情、审批、交付和 eval 页面；`tekon doctor` 与 Web「Agent 探测」显示本机 Provider 版本、登录状态与模型清单 | feed 是观察投影；结论以领域记录和实际产物为准 |
 
-Profile `human-web` 保留人工点；`autonomous-delivery` 在长驻服务中可自动准备通过运行的交付包，但不会自动 push 或创建 PR。CLI 退出后不承诺后台自动准备。Goal 不绕过 Deliver 的治理要求来生成已验证交付结论。
+Profile `human-web` 保留人工点；`autonomous-delivery` 在常驻服务中可自动准备已通过运行的交付包，但不会自动 push 或创建 PR。CLI 退出后不承诺后台自动准备。Goal 不绕过 Deliver 的治理要求来生成已验证的交付结论。
+
+## 已接入的 Provider
+
+| Provider | 状态与边界 |
+| --- | --- |
+| `claude-code` | 原生 CLI；`workspace: none` 只读节点禁用 `Edit`/`Write`/`NotebookEdit`，Bash 只放行 `git status/diff/log`，采用 stdout + 末尾交接块输出契约 |
+| `codex` | 原生 CLI，默认输出 JSON；只读节点使用 `--sandbox read-only`；协议错误统一拦截，不降级为成功 |
+| `agy`（Antigravity） | 原生 CLI，经 stdin `stream-json` 传入 prompt；支持模型与 6 档 Effort；只读节点使用 `--sandbox --mode plan`，可写节点用 `--mode accept-edits --add-dir`（拒绝软链与越界目录）；非只读 `on-request` 审批桥尚未映射为交互弹窗，按 fail-closed 拒绝 |
+| `dsh-headless` | 实验性，默认关闭，网络不受限，只能在 Goal 下使用，需显式确认 |
+| 自定义 Agent | 只能从 `~/.tekon/agents.yaml` 扩展；项目内 `.tekon/config.yaml` 不能注入可执行命令 |
 
 ## 人工控制与失败恢复
 
-push、创建 PR、合入、上线及高危动作保留人工控制。网络无约束的 Provider 必须显式确认，其风险确认写入运行记录。Provider 报错不能降级为 mock 成功；退出 0 也不能替代 Artifact、Gate 和 readiness 的检查。
+push、创建 PR、合入、上线及高危动作保留人工控制。网络不受约束的 Provider 必须显式确认，确认记录写入运行记录。Provider 报错不能降级为 mock 成功；退出码 0 也不能替代 Artifact、Gate 和 readiness 检查。
 
-发起结果未知时先查原 Request ID，不另建重复任务。目录未就绪时保留身份，修复目录后按原请求恢复。暂停不会立即冻结操作系统进程；取消回执不证明全部进程退出。租约过期的已认领 Job 转为 interrupted，等待显式恢复，不自动重跑旧 Agent/Gate。恢复确认绑定上一代 Job；审批成功但恢复未受理时继续处理原 Run。
+发起结果未知时，先查原 Request ID，不另建重复任务。目录未就绪时保留身份，修复目录后按原请求恢复。暂停不会立即冻结操作系统进程；取消回执不证明所有进程都已退出。租约过期的已认领 Job 转为 interrupted，等待显式恢复，不会自动重跑旧 Agent/Gate。恢复确认绑定上一代 Job；审批成功但恢复未受理时，继续处理原 Run。
+
+远程使用只建议通过 SSH 本地端口转发访问回环地址（见[手册 §13.6](../manual/tekon-user-manual.md#136-安全边界与远程访问建议)）；Web 写操作校验会话令牌、Host 白名单和 Origin/`Sec-Fetch-Site`。
 
 ## 尚未开放与独立工作项
 
-- 持续协作、follow-up、steer、完整 Provider 增量流，以及 Collaborate→Deliver 升级路径：[SDK/ACP 集成 #14](https://github.com/zesming/tekon/issues/14)、[持续协作 #19](https://github.com/zesming/tekon/issues/19)。
+- **跨设备与多端控制**：没有设备配对、移动端/PWA、推送通知、远程中继或 IM 网关；没有网络化的跨设备 Worker；一个 Web 进程只服务一个项目，没有多仓库 Hub。方向见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)。
+- **并行与动态编排的边界**：工作台节点串行执行，没有并行 DAG/fan-in；动态蓝图不选择 Agent、模型或执行设备。
+- **持续协作**：运行中 steer、完整 Provider 增量流以及 Collaborate→Deliver 升级路径未开放（[SDK/ACP 集成 #14](https://github.com/zesming/tekon/issues/14)、[持续协作 #19](https://github.com/zesming/tekon/issues/19)）；已开放的只有运行完成后的追问。
 - 完整只读导出、snapshot/manifest、retention/purge 和生命周期安全清理：[#18](https://github.com/zesming/tekon/issues/18)、[#33](https://github.com/zesming/tekon/issues/33)。当前 `clean` 只清理已结束运行的 worktree 和节点分支，不删除证据和审计；历史分页不等于完整导出。
 - DSH 新发行版本与完整依赖树的兼容性验收：[#17](https://github.com/zesming/tekon/issues/17)。tested CLI pin 保持 `0.1.2-alpha.3`，不代表整棵传递依赖树已锁定。
-- 全域权威事件日志、OS 级隔离及所有外部副作用的硬 fencing。现有 SQLite owner fence 保护其覆盖的写入，不等于能停止逃逸进程或撤回外部动作。
-- `roles/*/tools.yaml`、`permissionProfile` 和 workflow helper 主要提供角色提示与顶层命令策略；它们不是 Provider 内部工具或 OS 沙箱。Gateway/Human Gate 能约束 Tekon 管理的顶层动作，但当前验证不足以证明 Agent 在 Provider 内部自行调用 `git`、`gh` 或其他外部工具时会被完整阻断。
+- 全域权威事件日志、OS 级隔离以及所有外部副作用的硬 fencing。现有 SQLite owner fence 保护其覆盖的写入，但不能停止逃逸进程或撤回外部动作。
+- `roles/*/tools.yaml`、`permissionProfile` 和 workflow helper 主要提供角色提示和顶层命令策略，不是 Provider 内部工具限制或 OS 沙箱。`workspace: none` 的只读保护依赖各 Provider 的原生沙箱参数。Gateway/Human Gate 能约束 Tekon 管理的顶层动作，但现有验证不足以证明 Agent 在 Provider 内部自行调用 `git`、`gh` 或其他外部工具时会被完整阻断。
 
 ## 证据与发布口径
 
-[正式审阅入口](../reviews/current.md)记录各轮结论与边界；[第 26/27 轮正式验收](../reviews/current.md#保留的正式验收与发布证据)提供可复核的运行与截图证据。单元测试、真实 SQLite 竞争、真实进程 e2e、Chromium 交互和真实 Provider 任务各有不同证明范围；mock 或只读 smoke 不能替代真实交付。没有 push/PR/CI 的样本不能宣称 readiness 全通过；浏览器视口矩阵不等于读屏、其他 OS 或生产负载验收。
+[正式审阅入口](../reviews/current.md)记录各轮结论与边界。[v0.43.0 三端原生协同验收](../reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md)覆盖 Claude → Codex → AGY → 外部交接的真机运行 `run_a77da32b-eb2` 及哈希链校验；早期第 26/27 轮正式验收保留在[验收索引](../reviews/current.md#保留的正式验收与发布证据)。单元测试、真实 SQLite 竞争、真实进程 e2e、Chromium 交互和真实 Provider 任务各自证明的范围不同；mock 或只读 smoke 不能替代真实交付。没有 push/PR/CI 的样本不能宣称 readiness 全部通过；浏览器视口矩阵不等于读屏、其他 OS 或生产负载验收。
 
-旧阶段计划已完成归并，不再作为当前能力承诺。历史方案和过程报告可由[基线 86a3d48 的文档目录](https://github.com/zesming/tekon/tree/86a3d48/docs)或 Git 历史检索；正式验收和发布证据仍保留在 `docs/reviews/`。
+历史方案与过程记录不再作为当前能力承诺，需要时可从 Git 历史检索；正式验收和发布证据保留在 `docs/reviews/`。

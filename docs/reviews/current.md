@@ -48,15 +48,7 @@ R23–R25 的视觉证据资产仍保留，报告正文已归并并删除：
 
 ## 历史过程资料的归并
 
-重复的增量报告、方案批注和多轮复审正文已从工作树清理，仍适用的判断已写入固定入口：
-
-| 历史资料组 | 归并位置 | 处理 |
-| --- | --- | --- |
-| 2026-06-08 需求塑形、审批摘要、Gate triage、repo profile、CI、证据导航、secret governance、Web 多运行和工作可用性增量 | [产品范围](../product/tekon-current-product-scope.md)、[运行时合同](../technical/tekon-runtime-contract.md)、[运行控制设计](../design/tekon-run-control-design.md)、[手册](../manual/tekon-user-manual.md) | 正文删除，当前边界保留；历史可由 Git 检索 |
-| 2026-06-09–06-13 CLI/手册评审、标准交付 bootstrap、seed run、长程任务和 Web UI 过程记录 | [手册](../manual/tekon-user-manual.md)、[产品范围](../product/tekon-current-product-scope.md)、[运行时合同](../technical/tekon-runtime-contract.md) | 重复过程删除；真实 Codex/最终自举正式记录保留 |
-| 2026-08-20–09-06 Harness/replatform、人类可用性、Runtime/产品多轮复审 | [产品范围](../product/tekon-current-product-scope.md)、[运行控制设计](../design/tekon-run-control-design.md)、[运行时合同](../technical/tekon-runtime-contract.md) | 多轮正文删除；R26/R27 正式验收和证据资产保留 |
-
-完整旧目录仍可从[基线 86a3d48 的 docs 目录](https://github.com/zesming/tekon/tree/86a3d48/docs)和 Git 历史检索。技术方案的逐文件迁移对照见[运行时合同 §9.1](../technical/tekon-runtime-contract.md#91-历史方案迁移对照)。
+历史增量报告、方案批注、多轮复审正文以及 PR #37 过程性审查清单（`2026-11-05-project-audit`、`2026-11-14-claude-provider-acceptance`）的有效结论均已归并至[产品范围](../product/tekon-current-product-scope.md)、[ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)、[运行控制设计](../design/tekon-run-control-design.md)、[运行时合同](../technical/tekon-runtime-contract.md)与[用户手册](../manual/tekon-user-manual.md)，重复过程正文已从工作树移除，历史原文可随时从 Git 历史检索；正式验收归档与证据资产保留在 `docs/reviews/`。
 
 ## 维护边界
 

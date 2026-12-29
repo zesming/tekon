@@ -1,10 +1,10 @@
 # 天工 Tekon
 
-**简洁透明的本地多 Agent Workflow 桌面工作台。**
+**自托管的跨设备 × 跨 Agent 多角色工作流 ADE 控制面（当前基线 `v0.43.0`：本地多 Agent 工作台 + 跨 Agent 交接，正在向随身控制与跨设备执行网演进）。**
 
-本地 Agent workflow 框架：支持**静态模板编排**与**动态蓝图编排**，可自由定义角色（通过本机探测选择器绑定 Agent、模型、Effort 与自定义 Prompt）和跨 Provider 混排节点；通过**双层上下文传递**（通用上下文交接 + 固化 Markdown 文档版本/Diff/置顶 + 同角色会话续接与可逆归档压缩）实现多 Agent 协同。默认 `127.0.0.1` 本地运行，push、创建 PR、合入和上线保留人工控制。
+Tekon 将异构 Agent（原生支持 `claude-code`、`codex`、`agy` 及外部能力交接）按静态模板或动态蓝图编入可追溯的角色工作流：通过**双层上下文传递**（通用上下文交接 + 固化 Markdown 文档版本/Diff/置顶 + 严格 4 条件复用与自动压缩）、**Schema v9 复盘与防篡改哈希审计链**及**门禁/人工确认点**实现受控交付。当前默认 `127.0.0.1` 单项目本地运行，push、创建 PR、合入和上线保留人工控制；跨设备随身控制与分布式 Worker 规划见[ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md)。
 
-[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [产品范围](docs/product/tekon-current-product-scope.md) · [v0.43.0 三端原生验收](docs/reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md) · [更新记录](CHANGELOG.md)
+[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [现行产品范围](docs/product/tekon-current-product-scope.md) · [ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md) · [v0.43.0 三端原生验收](docs/reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md) · [更新记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -77,8 +77,8 @@ v0.41.0 已完成全仓自动化测试、Chromium Playwright 9 项全流程 E2E 
 
 | 可用 | 限制 |
 | --- | --- |
-| 本地 CLI / Web、受控 workflow、结构化产物、检查与审计 | Session 尚不支持连续追问、中途转向或完整模型流式输出 |
-| mock、Codex、Claude Code | `dsh-headless` 为实验性 Provider，默认关闭、网络不受限、仅 Goal 可用 |
+| 本地 CLI / Web、受控 workflow、结构化产物、检查与审计 | 支持运行完成后多轮追问；运行中 steer、持续协作与完整模型流式输出未开放 |
+| mock、Claude Code、Codex、Antigravity (`agy`) | `dsh-headless` 为实验性 Provider，默认关闭、网络不受限、仅 Goal 可用 |
 | 原请求重试、暂停与显式恢复 | 取消为不可恢复终态；Goal 不接交付流程，默认拒绝源码改动 |
 | 当前项目与历史运行查看、清理已结束运行的 worktree 和节点分支 | 无多 Workspace 管理；运行证据和审计不随清理删除 |
 
