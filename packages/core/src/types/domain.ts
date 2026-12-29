@@ -44,8 +44,16 @@ export const workflowPauseReasonSchema = z.enum([
   'user_pause',
   'confirm_checkpoint',
   'blueprint_review',
+  'awaiting_external',
 ]);
 export type WorkflowPauseReason = z.infer<typeof workflowPauseReasonSchema>;
+
+export const nodeExecutionTargetSchema = z.enum([
+  'local',
+  'external',
+  'human',
+]);
+export type NodeExecutionTarget = z.infer<typeof nodeExecutionTargetSchema>;
 
 export const blueprintStatusSchema = z.enum([
   'planning',
@@ -413,7 +421,7 @@ export type DeliveryPullRequest = z.infer<typeof deliveryPullRequestSchema>;
 
 export const runProviderConfigSchema = z.object({
   runId: z.string().min(1),
-  provider: z.enum(['mock', 'claude-code', 'codex', 'dsh-headless', 'custom']),
+  provider: z.enum(['mock', 'claude-code', 'codex', 'agy', 'dsh-headless', 'custom']),
   configSummary: z.record(z.string(), z.unknown()).default({}),
   createdAt: isoDateStringSchema,
 });

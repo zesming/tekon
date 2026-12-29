@@ -41,6 +41,17 @@ export interface WorktreeManager {
     branchName?: string;
   }): Promise<string>;
   releaseLease(leaseId: string): Promise<void>;
+  /**
+   * Creates a temporary detached read-only worktree checked out at `commitSha`
+   * under `.tekon/worktrees/<runId>/ro-*`, so downstream `workspace: none` nodes
+   * inspect the exact promoted delivery commit instead of a dirty primary tree.
+   */
+  createReadOnlySnapshot?(input: {
+    repoPath: string;
+    runId: string;
+    nodeId: string;
+    commitSha: string;
+  }): Promise<{ worktreePath: string; release: () => Promise<void> }>;
   pruneStaleLeases(repoPath: string): Promise<void>;
   listLeases(runId: string): Promise<WorktreeLease[]>;
   /**
@@ -252,6 +263,49 @@ export function createWorktreeManager(options: {
         leaseId,
         new Date().toISOString(),
       );
+    },
+
+    async createReadOnlySnapshot(input) {
+      const repoPath = resolve(input.repoPath);
+      const runSegment = assertSafePathSegment(input.runId);
+      const nodeSegment = assertSafePathSegment(input.nodeId);
+      if (!/^[0-9a-f]{7,64}$/iu.test(input.commitSha.trim())) {
+        throw new Error(`unsafe commit SHA for read-only snapshot: ${input.commitSha}`);
+      }
+      const suffix = `ro-${nodeSegment}-${randomUUID().slice(0, 8)}`;
+      const worktreePath = join(
+        repoPath,
+        '.tekon',
+        'worktrees',
+        runSegment,
+        suffix,
+      );
+      assertManagedWorktreePath(repoPath, worktreePath);
+      await runGit(options.gateway, {
+        repoPath,
+        runId: runSegment,
+        args: ['worktree', 'add', '--detach', worktreePath, input.commitSha.trim()],
+      });
+      return {
+        worktreePath,
+        async release() {
+          try {
+            if (existsSync(worktreePath)) {
+              await runGit(options.gateway, {
+                repoPath,
+                runId: runSegment,
+                args: ['worktree', 'remove', '--force', worktreePath],
+              });
+            }
+          } finally {
+            await runGit(options.gateway, {
+              repoPath,
+              runId: runSegment,
+              args: ['worktree', 'prune'],
+            }).catch(() => {});
+          }
+        },
+      };
     },
 
     async pruneStaleLeases(repoPath) {

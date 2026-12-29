@@ -921,4 +921,224 @@ describe('workbench-runtime end-to-end multi-provider workflow', () => {
       db.close();
     }
   });
+
+  it('P0-B: records retrospective attempts/invocations/blueprints + prompt.redacted.md, writes audit hash-chain, enforces checkpoint CAS, fixes dynamic attachments & delta followUp, normalizes empty overrides, and isolates quick-dev reviewer onto committed sourceCommit snapshot', async () => {
+    const repoPath = makeTempRepo();
+    // Initialize a real git repo with an initial commit so quick-dev worktree + detached snapshot work
+    const { execFileSync } = await import('node:child_process');
+    execFileSync('git', ['init'], { cwd: repoPath });
+    execFileSync('git', ['config', 'user.name', 'Tekon Test'], { cwd: repoPath });
+    execFileSync('git', ['config', 'user.email', 'tekon@example.com'], { cwd: repoPath });
+    writeFileSync(join(repoPath, 'app.ts'), 'export const v = 1;\n', 'utf8');
+    execFileSync('git', ['add', 'app.ts'], { cwd: repoPath });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoPath });
+
+    const db = openTekonDatabase(join(repoPath, '.tekon', 'tekon.db'));
+    migrateDatabase(db);
+    const writeQueue = createWriteQueue();
+
+    const capturedInputs: Array<{
+      nodeId: string;
+      role: string;
+      cwd: string;
+      prompt: string;
+      readOnlyWorkspace?: boolean;
+      providerOverrides?: unknown;
+      resumeThreadId?: string;
+      seenAppContent?: string;
+    }> = [];
+
+    const stubAdapter: AgentAdapter = {
+      async runAgent(input) {
+        const appPath = join(input.worktreeLease.worktreePath, 'app.ts');
+        const seenAppContent = existsSync(appPath) ? readFileSync(appPath, 'utf8') : undefined;
+        capturedInputs.push({
+          nodeId: input.runContext.nodeId,
+          role: input.roleConfig.role,
+          cwd: input.worktreeLease.worktreePath,
+          prompt: input.prompt,
+          readOnlyWorkspace: input.readOnlyWorkspace,
+          providerOverrides: input.providerOverrides,
+          resumeThreadId: input.resumeThreadId,
+          seenAppContent,
+        });
+
+        // Coder mutates app.ts inside its isolated worktree; also simulate dirty user working tree in primary repo!
+        if (input.roleConfig.role === 'coder') {
+          writeFileSync(join(input.worktreeLease.worktreePath, 'app.ts'), 'export const v = 2; // committed by coder\n', 'utf8');
+          // Dirty the primary working tree BEFORE reviewer runs -> reviewer MUST NOT see this dirty file!
+          writeFileSync(join(repoPath, 'app.ts'), 'export const v = 999; // DIRTY PRIMARY WORKTREE\n', 'utf8');
+        }
+
+        const docKey = input.requiredArtifactTypes?.[0];
+        if (docKey) {
+          writeFileSync(join(input.outputDir, `${docKey}.md`), `# ${docKey}\n结果输出`, 'utf8');
+          writeFileSync(
+            join(input.outputDir, 'handoff.json'),
+            JSON.stringify({ summary: `${input.roleConfig.role} 完成交接` }),
+            'utf8',
+          );
+          const { ingestGeneralNodeOutput } = await import('../../src/runtime/general-output.js');
+          const ingested = await ingestGeneralNodeOutput({ runInput: input, assistantText: '完成' });
+          return {
+            provider: 'claude-code',
+            exitCode: 0,
+            durationMs: 12,
+            outputFiles: [],
+            artifacts: ingested.artifacts,
+            handoffBrief: ingested.handoffBrief,
+            assistantText: '完成',
+            providerThreadId: `th_${input.roleConfig.role}_1`,
+            tokenUsage: {
+              inputTokens: 200,
+              cachedInputTokens: 800,
+              cacheWriteTokens: 0,
+              outputTokens: 100,
+              totalInputTokens: 1000,
+              cacheReusePercent: 80,
+              costUsd: 0.015,
+            },
+          };
+        }
+
+        if (input.runContext.nodeId.startsWith('plan-attempt-')) {
+          return {
+            provider: 'claude-code',
+            exitCode: 0,
+            durationMs: 8,
+            outputFiles: [],
+            assistantText: JSON.stringify({
+              summary: '基于附件定制的 1 步计划',
+              nodes: [{ name: '调研', roleId: 'explorer', docKey: 'research', expectedDoc: '调研报告', reason: '覆盖附件需求' }],
+            }),
+            tokenUsage: { inputTokens: 100, outputTokens: 50, totalInputTokens: 100 },
+          };
+        }
+
+        // Follow-up reply
+        return {
+          provider: 'claude-code',
+          exitCode: 0,
+          durationMs: 9,
+          outputFiles: [],
+          assistantText: '追问增量回复',
+          providerThreadId: 'th_followup_updated',
+          tokenUsage: { inputTokens: 50, cachedInputTokens: 50, outputTokens: 30, totalInputTokens: 100, cacheReusePercent: 50 },
+        };
+      },
+    };
+
+    const roleCtx = { repoPath, builtInRolesDir: BUILT_IN_ROLES, builtInWorkflowsDir: BUILT_IN_WORKFLOWS };
+    for (const id of ['designer', 'coder', 'reviewer', 'explorer', 'orchestrator'] as const) {
+      saveRoleConfig(roleCtx, {
+        id,
+        driver: 'claude-code',
+        model: 'default',
+        effort: 'default',
+        isolated: id === 'reviewer',
+        systemPrompt: `ROLE_PROMPT_${id.toUpperCase()}`,
+      });
+    }
+
+    const runtime = createWorkbenchRuntime({
+      db,
+      writeQueue,
+      repoPath,
+      builtInRolesDir: BUILT_IN_ROLES,
+      builtInWorkflowsDir: BUILT_IN_WORKFLOWS,
+      discovery: makeMockDiscovery(),
+      resolver: createProviderAdapterResolver({
+        repoPath,
+        defaultDriver: 'claude-code',
+        adapters: { 'claude-code': stubAdapter },
+      }),
+    });
+
+    try {
+      // 1. Run quick-dev (designer none -> coder worktree -> reviewer none + confirmAfter)
+      const qd = await runtime.createTask({
+        mode: 'static',
+        templateId: 'quick-dev',
+        prompt: '实现版本升级并独立评审',
+      });
+      await runtime.waitForIdle(qd.runId);
+
+      const atConfirm = runtime.getTaskDetail(qd.runId);
+      expect(atConfirm.status).toBe('paused');
+      expect(atConfirm.pauseReason).toBe('confirm_checkpoint');
+      expect(atConfirm.sourceCommit).toMatch(/^[0-9a-f]{40}$/u);
+      expect(atConfirm.decisionVersion).toBeGreaterThanOrEqual(1);
+
+      // Verify empty providerOverrides normalized to undefined
+      const designerCall = capturedInputs.find((c) => c.role === 'designer')!;
+      expect(designerCall.providerOverrides).toBeUndefined();
+      expect(designerCall.readOnlyWorkspace).toBe(true);
+
+      // Verify coder ran in worktree (readOnlyWorkspace=false) and reviewer ran in detached snapshot at sourceCommit!
+      const reviewerCall = capturedInputs.find((c) => c.role === 'reviewer')!;
+      expect(reviewerCall.readOnlyWorkspace).toBe(true);
+      expect(reviewerCall.cwd).not.toBe(repoPath);
+      expect(reviewerCall.seenAppContent).toContain('committed by coder');
+      expect(reviewerCall.seenAppContent).not.toContain('DIRTY PRIMARY WORKTREE');
+
+      // Verify CAS on approveCheckpoint rejects stale decisionVersion or wrong nodeId!
+      await expect(
+        runtime.approveCheckpoint(qd.runId, { expectedDecisionVersion: atConfirm.decisionVersion + 99 }),
+      ).rejects.toThrow(/CHECKPOINT_STALE/u);
+      await expect(
+        runtime.approveCheckpoint(qd.runId, { expectedNodeId: 'wrong_node' }),
+      ).rejects.toThrow(/CHECKPOINT_STALE/u);
+
+      // Valid CAS succeeds
+      await runtime.approveCheckpoint(qd.runId, {
+        expectedDecisionVersion: atConfirm.decisionVersion,
+        expectedNodeId: atConfirm.currentNodeId ?? undefined,
+      });
+      await runtime.waitForIdle(qd.runId);
+      expect(runtime.getTaskDetail(qd.runId).status).toBe('passed');
+
+      // Verify retrospective attempts, prompt.redacted.md, context-manifest.json, and audit chain coverage!
+      const attempts = runtime.listExecutionAttempts(qd.runId);
+      expect(attempts.length).toBeGreaterThanOrEqual(3);
+      const revAttempt = attempts.find((a) => a.roleId === 'reviewer')!;
+      expect(revAttempt.sourceCommit).toBe(atConfirm.sourceCommit);
+      expect(revAttempt.costUsd).toBeCloseTo(0.015);
+      expect(revAttempt.cacheReusePercent).toBe(80);
+      const attemptDetail = runtime.getAttemptDetail(qd.runId, revAttempt.id);
+      expect(attemptDetail.promptRedacted).toContain('ROLE_PROMPT_REVIEWER');
+      expect(attemptDetail.contextManifest).toBeTruthy();
+      expect(attemptDetail.invocations).toHaveLength(1);
+
+      const auditSummary = await runtime.getAuditSummary(qd.runId);
+      expect(auditSummary.valid).toBe(true);
+      expect(auditSummary.coverageStatus).toBe('present');
+      expect(auditSummary.eventCount).toBeGreaterThanOrEqual(4);
+
+      // Verify delta followUp (T6): uses delta prompt when reusing designer thread, updates threadId, records attempt!
+      await runtime.followUp(qd.runId, { roleId: 'designer', prompt: '补充性能评估' });
+      const followCall = capturedInputs.at(-1)!;
+      expect(followCall.resumeThreadId).toBe('th_designer_1');
+      expect(followCall.prompt).toContain('补充性能评估');
+      expect(followCall.prompt).not.toContain('ROLE_PROMPT_DESIGNER');
+      expect(runtime.contextManager.getRoleSession(qd.runId, 'designer')?.providerThreadId).toBe('th_followup_updated');
+      expect(runtime.listExecutionAttempts(qd.runId).some((a) => a.kind === 'followup')).toBe(true);
+
+      // 2. Dynamic planning injects task_attachments & records blueprint_versions + planning attempt (T7)
+      const dyn = await runtime.createTask({
+        mode: 'dynamic',
+        prompt: '分析架构方案',
+        attachments: [{ name: 'arch-ref.md', content: 'UNIQUE_ATTACHMENT_MARKER_FOR_PLANNER' }],
+      });
+      await runtime.waitForIdle(dyn.runId);
+      const planCall = capturedInputs.find((c) => c.nodeId.startsWith('plan-attempt-'))!;
+      expect(planCall.prompt).toContain('UNIQUE_ATTACHMENT_MARKER_FOR_PLANNER');
+      expect(runtime.listExecutionAttempts(dyn.runId).some((a) => a.kind === 'planning')).toBe(true);
+      const bpVersions = runtime.listBlueprintVersions(dyn.runId);
+      expect(bpVersions).toHaveLength(1);
+      expect(bpVersions[0]?.summary).toBe('基于附件定制的 1 步计划');
+    } finally {
+      await runtime.shutdown();
+      db.close();
+    }
+  });
 });

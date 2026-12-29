@@ -454,7 +454,7 @@ describe('web write authorization', () => {
           args: [],
           profile: 'internal',
           promptMode: 'stdin',
-          outputFormat: 'text',
+          outputFormat: 'json',
           timeoutMs: 7_200_000,
           noProgressTimeoutMs: 1_200_000,
           progressHeartbeatMs: 30_000,

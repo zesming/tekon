@@ -2,17 +2,30 @@ import { useCallback, useEffect, useState } from 'react';
 import type { z } from 'zod';
 import { rpc } from '../../lib/rpc-client.js';
 import type {
+  auditSummarySchema,
   contextArchiveEntrySchema,
+  evidenceItemSchema,
+  executionAttemptSchema,
+  externalHandoffViewSchema,
   nodeContextPackageSchema,
   solidifiedDocSchema,
   taskNodeViewSchema,
 } from '../../../shared/workbench-contract.js';
-import { AgentIcon, WbIcons } from './AgentIcon.js';
+import {
+  AgentIcon,
+  WbIcons,
+  resolveNodeExecutionDisplay,
+} from './AgentIcon.js';
+import { MarkdownContent } from './MarkdownContent.js';
 
 type TaskNodeView = z.infer<typeof taskNodeViewSchema>;
 type SolidifiedDoc = z.infer<typeof solidifiedDocSchema>;
 type NodeContextPackage = z.infer<typeof nodeContextPackageSchema>;
 type ContextArchive = z.infer<typeof contextArchiveEntrySchema>;
+type ExecutionAttempt = z.infer<typeof executionAttemptSchema>;
+type AuditSummary = z.infer<typeof auditSummarySchema>;
+type ExternalHandoffView = z.infer<typeof externalHandoffViewSchema>;
+type EvidenceItem = z.infer<typeof evidenceItemSchema>;
 
 interface DiffLine {
   type: 'context' | 'added' | 'removed';
@@ -25,6 +38,8 @@ export function InspectorDrawer({
   readOnly = false,
   nodes,
   documents,
+  activeHandoff = null,
+  evidenceItems = [],
   selectedDocId,
   selectedNodeId,
   onTabChange,
@@ -39,6 +54,8 @@ export function InspectorDrawer({
   readOnly?: boolean;
   nodes: TaskNodeView[];
   documents: SolidifiedDoc[];
+  activeHandoff?: ExternalHandoffView | null;
+  evidenceItems?: EvidenceItem[];
   selectedDocId: string | null;
   selectedNodeId: string | null;
   onTabChange: (tab: 'docs' | 'ctx') => void;
@@ -70,6 +87,9 @@ export function InspectorDrawer({
   const [ctxLoading, setCtxLoading] = useState(false);
   const [archives, setArchives] = useState<ContextArchive[]>([]);
   const [expandedArchiveIds, setExpandedArchiveIds] = useState<Record<string, string>>({});
+  const [attempts, setAttempts] = useState<ExecutionAttempt[]>([]);
+  const [auditSummary, setAuditSummary] = useState<AuditSummary | null>(null);
+  const [expandedAttemptPrompts, setExpandedAttemptPrompts] = useState<Record<string, string>>({});
   const [busyAction, setBusyAction] = useState(false);
 
   // Reset version & diff when switching doc
@@ -137,17 +157,21 @@ export function InspectorDrawer({
     };
   }, [tab, diffMode, runId, activeDoc?.docKey, activeDoc?.versions, selectedVer]);
 
-  // Load context inspection + archives
+  // Load context inspection + archives + retrospective attempts & audit summary
   const reloadContext = useCallback(async () => {
     if (!activeNode) return;
     setCtxLoading(true);
     try {
-      const [inspected, arcRes] = await Promise.all([
+      const [inspected, arcRes, attRes, auditRes] = await Promise.all([
         rpc.call('context.inspectNode', { runId, nodeId: activeNode.id }),
         rpc.call('context.listArchives', { runId }),
+        rpc.call('task.attempts', { runId }),
+        rpc.call('task.auditSummary', { runId }),
       ]);
       setCtxPkg(inspected.context);
       setArchives(arcRes.archives);
+      setAttempts(attRes.attempts);
+      setAuditSummary(auditRes);
     } catch (err) {
       onNotify(`加载上下文失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -155,11 +179,31 @@ export function InspectorDrawer({
     }
   }, [runId, activeNode?.id, onNotify]);
 
+  async function handleToggleAttemptPrompt(attemptId: string) {
+    if (expandedAttemptPrompts[attemptId] !== undefined) {
+      setExpandedAttemptPrompts((prev) => {
+        const next = { ...prev };
+        delete next[attemptId];
+        return next;
+      });
+      return;
+    }
+    try {
+      const detail = await rpc.call('task.attemptDetail', { runId, attemptId });
+      setExpandedAttemptPrompts((prev) => ({
+        ...prev,
+        [attemptId]: detail.promptRedacted ?? '（无已落盘 Prompt）',
+      }));
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '读取回溯 Prompt 失败');
+    }
+  }
+
   useEffect(() => {
     if (tab === 'ctx' && activeNode) {
       void reloadContext();
     }
-  }, [tab, activeNode?.id, reloadContext]);
+  }, [tab, activeNode?.id, activeNode?.attemptGeneration, reloadContext]);
 
   async function handleTogglePin() {
     if (!activeDoc || busyAction) return;
@@ -395,9 +439,11 @@ export function InspectorDrawer({
                       ))}
                     </div>
                   ) : (
-                    <pre className="wb-md-pre" data-testid="doc-content-view">
-                      {docContent}
-                    </pre>
+                    <MarkdownContent
+                      content={docContent}
+                      className="wb-md-doc-surface"
+                      testId="doc-content-view"
+                    />
                   )}
                 </>
               ) : null}
@@ -421,7 +467,45 @@ export function InspectorDrawer({
 
             {ctxLoading && !ctxPkg ? (
               <div style={{ color: 'var(--text-t)', fontSize: 12 }}>加载上下文…</div>
-            ) : ctxPkg ? (
+            ) : ctxPkg ? (() => {
+              const ctxNode =
+                nodes.find((n) => n.id === ctxPkg.nodeId) ?? activeNode;
+              const isActiveHandoffNode =
+                activeHandoff?.task.nodeId === ctxPkg.nodeId;
+              const latestNodeAttempt = [...attempts]
+                .reverse()
+                .find(
+                  (a) =>
+                    a.nodeId === ctxPkg.nodeId &&
+                    (ctxNode?.attemptGeneration == null ||
+                      a.attemptGeneration === ctxNode.attemptGeneration),
+                );
+              const latestAttemptIsExternal = Boolean(
+                latestNodeAttempt &&
+                  (latestNodeAttempt.kind === 'external' ||
+                    latestNodeAttempt.driver === 'external' ||
+                    latestNodeAttempt.driver === 'human'),
+              );
+              const ctxDisplay = resolveNodeExecutionDisplay({
+                role: ctxPkg.roleId,
+                driver: ctxPkg.driver,
+                model: ctxPkg.model,
+                effort: ctxPkg.effort,
+                resolvedExecutionTarget: ctxNode?.resolvedExecutionTarget ?? null,
+                executionTarget: ctxNode?.executionTarget ?? null,
+                isActiveHandoffNode,
+                activeHandoffTargetAgent: isActiveHandoffNode
+                  ? activeHandoff?.task.targetAgent
+                  : null,
+                hasExternalEvidence: evidenceItems.some(
+                  (e) => e.nodeId === ctxPkg.nodeId,
+                ),
+                hasExternalAttempt: latestAttemptIsExternal,
+                externalAttemptDriver: latestAttemptIsExternal
+                  ? latestNodeAttempt?.driver ?? null
+                  : null,
+              });
+              return (
               <>
                 <div className="wb-kv-list" data-testid="context-summary-kv">
                   <div className="wb-kv-row">
@@ -431,10 +515,8 @@ export function InspectorDrawer({
                   <div className="wb-kv-row">
                     <span className="wb-kv-k">Agent</span>
                     <span className="wb-kv-v wb-ag-chip wb-mono">
-                      <AgentIcon agentId={ctxPkg.driver} size="sm" />
-                      <span>
-                        {ctxPkg.roleId} · {ctxPkg.driver}/{ctxPkg.model}/{ctxPkg.effort}
-                      </span>
+                      <AgentIcon agentId={ctxDisplay.iconAgentId} size="sm" />
+                      <span>{ctxDisplay.roleAndTargetLabel}</span>
                     </span>
                   </div>
                   <div className="wb-kv-row">
@@ -505,8 +587,8 @@ export function InspectorDrawer({
                           <span className="wb-tb-tag">待下节点注入</span>
                         ) : null}
                       </div>
-                      <div style={{ fontSize: 12, color: 'var(--text-s)', whiteSpace: 'pre-wrap' }}>
-                        {entry.content}
+                      <div style={{ fontSize: 12, color: 'var(--text-s)' }}>
+                        <MarkdownContent content={entry.content} compact />
                       </div>
                     </div>
                   ))}
@@ -585,7 +667,71 @@ export function InspectorDrawer({
                             {arc.summary}
                           </div>
                           {preview !== undefined ? (
-                            <pre className="wb-arc-detail">{preview}</pre>
+                            <MarkdownContent
+                              content={preview}
+                              compact
+                              className="wb-md-doc-surface"
+                            />
+                          ) : null}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Retrospective Execution Attempts & Audit Chain Coverage (P0-B) */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div className="wb-arc-top">
+                    <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-t)' }}>
+                      执行回溯与审计 ({attempts.length})
+                    </span>
+                    {auditSummary ? (
+                      <span className="wb-tb-tag" data-testid="audit-coverage-badge">
+                        {auditSummary.valid
+                          ? auditSummary.coverageStatus === 'present'
+                            ? `✓ 审计链完整 (${auditSummary.eventCount})`
+                            : '审计链空'
+                          : '✕ 审计链断裂'}
+                      </span>
+                    ) : null}
+                  </div>
+                  {attempts.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--text-t)' }}>暂无执行记录</div>
+                  ) : (
+                    attempts.map((att) => {
+                      const promptPreview = expandedAttemptPrompts[att.id];
+                      const attDisplay = resolveNodeExecutionDisplay({
+                        role: att.roleId,
+                        driver: att.driver,
+                        model: att.model,
+                        effort: att.effort,
+                        hasExternalAttempt: att.kind === 'external',
+                        externalAttemptDriver:
+                          att.kind === 'external' ? att.driver : null,
+                      });
+                      return (
+                        <div key={att.id} className="wb-arc-row">
+                          <div className="wb-arc-top">
+                            <span style={{ fontWeight: 550, color: 'var(--text)' }}>
+                              [{att.kind}] {att.roleId} · gen#{att.attemptGeneration} ({att.status})
+                            </span>
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs wb-btn-ghost"
+                              onClick={() => void handleToggleAttemptPrompt(att.id)}
+                              title="查看脱敏 Prompt"
+                            >
+                              {WbIcons.eye} Prompt
+                            </button>
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-t)' }}>
+                            {attDisplay.attemptLabel}
+                            {att.cacheReusePercent !== null ? ` · 缓存 ${att.cacheReusePercent}%` : ''}
+                            {att.costUsd !== null ? ` · $${att.costUsd.toFixed(4)}` : ''}
+                            {att.sourceCommit ? ` · ${att.sourceCommit.slice(0, 8)}` : ''}
+                          </div>
+                          {promptPreview !== undefined ? (
+                            <pre className="wb-arc-detail">{promptPreview}</pre>
                           ) : null}
                         </div>
                       );
@@ -593,7 +739,8 @@ export function InspectorDrawer({
                   )}
                 </div>
               </>
-            ) : null}
+              );
+            })() : null}
           </>
         )}
       </div>

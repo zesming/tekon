@@ -164,7 +164,7 @@ describe('defaultProviderConfig', () => {
     expect(config.command).toBe('codex');
     // No default profile: repo config `providers.codex.profile` sets one.
     expect(config.profile).toBeUndefined();
-    expect(config.outputFormat).toBe('text');
+    expect(config.outputFormat).toBe('json');
     expect(config.permissionProfile.approval).toBe('on-failure');
   });
 
@@ -183,7 +183,7 @@ describe('defaultProviderConfig', () => {
   it('throws for mock agent (mock has no config)', () => {
     expect(() =>
       defaultProviderConfig('mock', '/tmp/repo'),
-    ).toThrow(/only supports claude-code, codex, and dsh-headless/);
+    ).toThrow(/only supports claude-code, codex, agy, and dsh-headless/);
   });
 });
 

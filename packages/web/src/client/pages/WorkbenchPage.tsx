@@ -14,7 +14,6 @@ import { rpc } from '../lib/rpc-client.js';
 import { openSessionStream } from '../lib/session-stream.js';
 import type {
   agentDiscoverySnapshotSchema,
-  discoveredAgentSchema,
   dynamicBlueprintNodeRpcSchema,
   linearWorkflowRecordSchema,
   roleRecordSchema,
@@ -23,8 +22,18 @@ import type {
   taskNodeViewSchema,
   workbenchPreferencesSchema,
 } from '../../shared/workbench-contract.js';
-import { AgentIcon, WbIcons, roleColor } from '../components/workbench/AgentIcon.js';
+import {
+  AgentIcon,
+  WbIcons,
+  resolveNodeExecutionDisplay,
+  roleColor,
+} from '../components/workbench/AgentIcon.js';
 import { InspectorDrawer } from '../components/workbench/InspectorDrawer.js';
+import { MarkdownContent } from '../components/workbench/MarkdownContent.js';
+import {
+  computePreflightBlockers,
+  isExecutableAgent,
+} from '../components/workbench/preflight.js';
 import {
   RightVerticalRail,
   TopDotLineRail,
@@ -34,7 +43,6 @@ import { SettingsView, type SettingsTab } from '../components/workbench/Settings
 import { WidthMenu, type ContentWidthPreset } from '../components/workbench/WidthMenu.js';
 
 type AgentSnapshot = z.infer<typeof agentDiscoverySnapshotSchema>;
-type DiscoveredAgent = z.infer<typeof discoveredAgentSchema>;
 type RoleRecord = z.infer<typeof roleRecordSchema>;
 type WorkflowRecord = z.infer<typeof linearWorkflowRecordSchema>;
 type TaskListItem = z.infer<typeof taskListItemSchema>;
@@ -109,10 +117,6 @@ function mapNodeToRailState(
   if (node.status === 'cancelled' || node.status === 'interrupted') return 'cancelled';
   if (node.status === 'running') return 'running';
   return 'pending';
-}
-
-function isExecutableAgent(agent: DiscoveredAgent | undefined): boolean {
-  return Boolean(agent && agent.status === 'ready' && agent.executable !== false);
 }
 
 function statusDotClass(task: TaskListItem | TaskDetail): string {
@@ -227,6 +231,16 @@ export function WorkbenchPage() {
   const [bpSaveName, setBpSaveName] = useState('');
   const [bpSaveOpen, setBpSaveOpen] = useState(false);
   const [busyControl, setBusyControl] = useState(false);
+
+  // ── P1-A External Handoff Form State ──
+  const [handoffSummary, setHandoffSummary] = useState('');
+  const [handoffDocBody, setHandoffDocBody] = useState('');
+  const [handoffExecutor, setHandoffExecutor] = useState('chatgpt-desktop');
+  const [handoffRejectReason, setHandoffRejectReason] = useState('');
+  const [handoffRejectOpen, setHandoffRejectOpen] = useState(false);
+  const [handoffEvidenceFiles, setHandoffEvidenceFiles] = useState<
+    Array<{ title: string; filename: string; mimeType: string; base64: string; sizeBytes: number }>
+  >([]);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -537,44 +551,17 @@ export function WorkbenchPage() {
   );
   const roleMap = useMemo(() => new Map(roles.map((r) => [r.id, r])), [roles]);
 
-  const preflightBlockers = useMemo(() => {
-    if (!agentsSnapshot) return [];
-    const readyAgent = agentsSnapshot.agents.find((a) => isExecutableAgent(a));
-    const neededRoleIds = new Set<string>();
-    if (heroSelection === '__dynamic__') {
-      neededRoleIds.add(prefs.defaultOrchestrator || 'orchestrator');
-    } else {
-      const wf = workflows.find((w) => w.id === heroSelection);
-      if (wf) {
-        for (const n of wf.nodes) neededRoleIds.add(n.role);
-      }
-    }
-    const blockers: Array<{ roleId: string; driver: string; status: DiscoveredAgent['status']; hint?: string }> = [];
-    for (const rid of neededRoleIds) {
-      const role = roleMap.get(rid);
-      if (!role) continue;
-      const effectiveDriver =
-        role.driver.trim() ||
-        readyAgent?.id ||
-        agentsSnapshot.agents[0]?.id ||
-        'claude-code';
-      const ag = agentMap.get(effectiveDriver);
-      if (!isExecutableAgent(ag)) {
-        blockers.push({
-          roleId: rid,
-          driver: effectiveDriver,
-          status: ag?.status ?? 'not_installed',
-          hint:
-            ag?.status === 'unauthenticated'
-              ? ag.loginHint
-              : ag?.status === 'unsupported'
-                ? ag.unsupportedHint
-                : ag?.installHint,
-        });
-      }
-    }
-    return blockers;
-  }, [agentsSnapshot, heroSelection, workflows, prefs.defaultOrchestrator, roleMap, agentMap]);
+  const preflightBlockers = useMemo(
+    () =>
+      computePreflightBlockers({
+        agentsSnapshot,
+        heroSelection,
+        workflows,
+        defaultOrchestrator: prefs.defaultOrchestrator,
+        roles,
+      }),
+    [agentsSnapshot, heroSelection, workflows, prefs.defaultOrchestrator, roles],
+  );
 
   // ── Hero Attachment Upload ──
   async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
@@ -602,7 +589,11 @@ export function WorkbenchPage() {
     const prompt = heroPrompt.trim();
     if (!prompt || creatingTask) return;
     if (preflightBlockers.length > 0) {
-      notify(`存在未就绪 Agent：${preflightBlockers.map((b) => b.driver).join(', ')}`);
+      notify(
+        `前置检查未通过：${preflightBlockers
+          .map((b) => (b.reason ? `${b.roleId}（${b.reason}）` : b.driver))
+          .join(', ')}`,
+      );
       return;
     }
     setCreatingTask(true);
@@ -691,7 +682,11 @@ export function WorkbenchPage() {
     const targetRunId = currentTask.runId;
     setBusyControl(true);
     try {
-      const res = await rpc.call('task.approveCheckpoint', { runId: targetRunId });
+      const res = await rpc.call('task.approveCheckpoint', {
+        runId: targetRunId,
+        expectedDecisionVersion: currentTask.decisionVersion,
+        expectedNodeId: currentTask.currentNodeId ?? undefined,
+      });
       if (routeRunIdRef.current === targetRunId) {
         setActiveTask(res.task);
         setReworkOpenNodeId(null);
@@ -700,6 +695,103 @@ export function WorkbenchPage() {
       notify('已确认，继续下一节点');
     } catch (err) {
       notify(err instanceof Error ? err.message : '确认失败');
+    } finally {
+      setBusyControl(false);
+    }
+  }
+
+  async function handleHandoffEvidenceSelect(e: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    const next = [...handoffEvidenceFiles];
+    let totalBytes = next.reduce((sum, f) => sum + f.sizeBytes, 0);
+    for (const file of files) {
+      if (file.size > 10 * 1024 * 1024) {
+        notify(`证据文件 ${file.name} 超过 Web 单文件 10MB 限制，大文件请使用 tekon handoff submit`);
+        continue;
+      }
+      if (totalBytes + file.size > 12 * 1024 * 1024) {
+        notify('Web 单次证据总大小上限为 12MB，更大文件请使用 tekon handoff submit');
+        break;
+      }
+      totalBytes += file.size;
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 1) {
+        binary += String.fromCharCode(bytes[i]!);
+      }
+      next.push({
+        title: file.name,
+        filename: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        base64: btoa(binary),
+        sizeBytes: file.size,
+      });
+    }
+    setHandoffEvidenceFiles(next);
+  }
+
+  async function handleSubmitHandoff() {
+    if (!currentTask?.activeHandoff || !handoffSummary.trim() || busyControl) return;
+    const targetRunId = currentTask.runId;
+    const offer = currentTask.activeHandoff;
+    if (!offer.handoffToken) {
+      notify('当前任务缺少本地交接令牌，请使用 CLI 回传');
+      return;
+    }
+    setBusyControl(true);
+    try {
+      const res = await rpc.call('handoff.submit', {
+        runId: targetRunId,
+        requestId: offer.task.requestId,
+        handoffToken: offer.handoffToken,
+        summary: handoffSummary.trim(),
+        documentContent: handoffDocBody.trim() || undefined,
+        executorIdentity: handoffExecutor.trim() || 'chatgpt-desktop',
+        evidenceFiles: handoffEvidenceFiles.map((f) => ({
+          title: f.title,
+          filename: f.filename,
+          mimeType: f.mimeType,
+          base64: f.base64,
+        })),
+      });
+      if (routeRunIdRef.current === targetRunId) {
+        setActiveTask(res.task);
+        setHandoffSummary('');
+        setHandoffDocBody('');
+        setHandoffEvidenceFiles([]);
+        setHandoffRejectOpen(false);
+      }
+      await refreshTaskList();
+      notify('外部交接结果已校验并入库，继续执行');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '回传失败');
+    } finally {
+      setBusyControl(false);
+    }
+  }
+
+  async function handleRejectHandoff() {
+    if (!currentTask?.activeHandoff || !handoffRejectReason.trim() || busyControl) return;
+    const targetRunId = currentTask.runId;
+    setBusyControl(true);
+    try {
+      const res = await rpc.call('handoff.reject', {
+        runId: targetRunId,
+        requestId: currentTask.activeHandoff.task.requestId,
+        reason: handoffRejectReason.trim(),
+      });
+      if (routeRunIdRef.current === targetRunId) {
+        setActiveTask(res.task);
+        setHandoffRejectReason('');
+        setHandoffRejectOpen(false);
+      }
+      await refreshTaskList();
+      notify('已驳回外部交接任务');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '驳回失败');
     } finally {
       setBusyControl(false);
     }
@@ -913,17 +1005,38 @@ export function WorkbenchPage() {
 
   const railSteps: RailStepItem[] = useMemo(() => {
     if (!currentTask) return [];
-    return currentTask.nodes.map((n) => ({
-      id: n.id,
-      name: n.name,
-      role: n.role,
-      driver: n.driver,
-      model: n.model,
-      effort: n.effort,
-      state: mapNodeToRailState(n, currentTask),
-      durationSec: n.durationMs ? `${(n.durationMs / 1000).toFixed(1)}s` : undefined,
-      reuseAnchorOrder: n.reuseAnchorOrder,
-    }));
+    const activeHandoff = currentTask.activeHandoff ?? null;
+    const evidenceItems = currentTask.evidenceItems ?? [];
+    return currentTask.nodes.map((n) => {
+      const isActiveHandoffNode = activeHandoff?.task.nodeId === n.id;
+      const hasExternalEvidence = evidenceItems.some((e) => e.nodeId === n.id);
+      const display = resolveNodeExecutionDisplay({
+        role: n.role,
+        driver: n.driver,
+        model: n.model,
+        effort: n.effort,
+        resolvedExecutionTarget: n.resolvedExecutionTarget,
+        executionTarget: n.executionTarget,
+        isActiveHandoffNode,
+        activeHandoffTargetAgent: isActiveHandoffNode
+          ? activeHandoff?.task.targetAgent
+          : null,
+        hasExternalEvidence,
+      });
+      return {
+        id: n.id,
+        name: n.name,
+        role: n.role,
+        driver: n.driver,
+        model: n.model,
+        effort: n.effort,
+        executionTarget: display.target,
+        resolvedExecutionTarget: n.resolvedExecutionTarget,
+        state: mapNodeToRailState(n, currentTask),
+        durationSec: n.durationMs ? `${(n.durationMs / 1000).toFixed(1)}s` : undefined,
+        reuseAnchorOrder: n.reuseAnchorOrder,
+      };
+    });
   }, [currentTask]);
 
   function scrollToNode(nodeId: string) {
@@ -1146,20 +1259,20 @@ export function WorkbenchPage() {
                   <div className="wb-action-strip" style={{ margin: '0 0 10px 0' }} data-testid="preflight-blocker">
                     <div className="wb-as-row">
                       <span className="wb-as-title">
-                        前置检查：以下 Agent 尚未就绪（
+                        前置检查：
                         {preflightBlockers
-                          .map(
-                            (b) =>
-                              `${b.driver}: ${
-                                b.status === 'unauthenticated'
-                                  ? '未登录'
-                                  : b.status === 'unsupported'
-                                    ? '未注册驱动'
-                                    : '未安装'
-                              }`,
+                          .map((b) =>
+                            b.reason
+                              ? `${b.roleId}: ${b.reason}`
+                              : `${b.driver}: ${
+                                  b.status === 'unauthenticated'
+                                    ? '未登录'
+                                    : b.status === 'unsupported'
+                                      ? '未注册驱动'
+                                      : '未安装'
+                                }`,
                           )
                           .join(' / ')}
-                        ）
                       </span>
                       <div className="wb-as-btns">
                         <button
@@ -1620,6 +1733,13 @@ export function WorkbenchPage() {
                                 agentsSnapshot?.agents.find((a) => isExecutableAgent(a))?.id ||
                                 agentsSnapshot?.agents[0]?.id ||
                                 'claude-code';
+                              const stepExecTarget =
+                                step.executionTarget ?? r?.executionTarget ?? 'local';
+                              const stepDisplay = resolveNodeExecutionDisplay({
+                                role: step.roleId,
+                                driver: r?.driver || readyAgentId,
+                                executionTarget: stepExecTarget,
+                              });
                               return (
                                 <div key={step.id} className="wb-step-row" style={{ marginBottom: 0 }}>
                                   <div className="wb-step-main">
@@ -1638,7 +1758,7 @@ export function WorkbenchPage() {
                                         }
                                       />
                                       <div className="wb-select-with-icon" style={{ minWidth: 130 }}>
-                                        <AgentIcon agentId={r?.driver || readyAgentId} size="sm" />
+                                        <AgentIcon agentId={stepDisplay.iconAgentId} size="sm" />
                                         <select
                                           className="wb-select"
                                           value={step.roleId}
@@ -1730,6 +1850,31 @@ export function WorkbenchPage() {
                         currentTask.status === 'paused' &&
                         currentTask.pauseReason === 'confirm_checkpoint' &&
                         currentTask.currentNodeId === node.id;
+                      const isActiveHandoffNode =
+                        currentTask.activeHandoff?.task.nodeId === node.id;
+                      const isAwaitingExternal =
+                        currentTask.executor === 'workbench' &&
+                        currentTask.status === 'paused' &&
+                        currentTask.pauseReason === 'awaiting_external' &&
+                        (isActiveHandoffNode ||
+                          (!currentTask.activeHandoff &&
+                            currentTask.currentNodeId === node.id));
+                      const nodeEvidence = (currentTask.evidenceItems ?? []).filter(
+                        (e) => e.nodeId === node.id,
+                      );
+                      const execDisplay = resolveNodeExecutionDisplay({
+                        role: node.role,
+                        driver: node.driver,
+                        model: node.model,
+                        effort: node.effort,
+                        resolvedExecutionTarget: node.resolvedExecutionTarget,
+                        executionTarget: node.executionTarget,
+                        isActiveHandoffNode,
+                        activeHandoffTargetAgent: isActiveHandoffNode
+                          ? currentTask.activeHandoff?.task.targetAgent
+                          : null,
+                        hasExternalEvidence: nodeEvidence.length > 0,
+                      });
                       const retryOv = retryOverrides[node.id] ?? {
                         driver: node.driver,
                         model: node.model,
@@ -1762,10 +1907,8 @@ export function WorkbenchPage() {
                                 {idx + 1}. {node.name}
                               </span>
                               <span className="wb-ag-chip wb-nb-model">
-                                <AgentIcon agentId={node.driver} size="sm" />
-                                <span>
-                                  {node.role} · {node.driver}/{node.model}/{node.effort}
-                                </span>
+                                <AgentIcon agentId={execDisplay.iconAgentId} size="sm" />
+                                <span>{execDisplay.roleAndTargetLabel}</span>
                               </span>
                               {node.reuseAnchorOrder ? (
                                 <span className="wb-tb-tag" title="复用同角色历史会话">
@@ -1783,6 +1926,11 @@ export function WorkbenchPage() {
                               {node.cacheReusePercent !== null ? (
                                 <span className="wb-mono" style={{ color: 'var(--accent-h)' }}>
                                   缓存 {node.cacheReusePercent}%
+                                </span>
+                              ) : null}
+                              {node.costUsd !== null && node.costUsd !== undefined ? (
+                                <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
+                                  ${node.costUsd.toFixed(4)}
                                 </span>
                               ) : null}
                               <button
@@ -1822,19 +1970,29 @@ export function WorkbenchPage() {
 
                           {/* Main conclusion body */}
                           <div className="wb-nb-body">
-                            {node.handoffBrief
-                              ? node.handoffBrief
-                              : railState === 'running'
-                                ? '正在执行中…'
-                                : railState === 'paused'
-                                  ? '已暂停，等待继续执行'
-                                  : railState === 'pending'
-                                    ? '等待上游节点完成'
-                                    : railState === 'failed'
-                                      ? node.errorMessage || '节点执行失败'
-                                      : railState === 'cancelled'
-                                        ? '已终止'
-                                        : '已完成'}
+                            {node.handoffBrief ? (
+                              <MarkdownContent content={node.handoffBrief} />
+                            ) : isAwaitingExternal ? (
+                              execDisplay.target === 'human'
+                                ? '等待人工执行回传'
+                                : '等待外部执行端回传'
+                            ) : railState === 'running' ? (
+                              execDisplay.target === 'human'
+                                ? '正在准备人工执行任务…'
+                                : execDisplay.target === 'external'
+                                  ? '正在准备外部交接任务…'
+                                  : '正在执行中…'
+                            ) : railState === 'paused' ? (
+                              '已暂停，等待继续执行'
+                            ) : railState === 'pending' ? (
+                              '等待上游节点完成'
+                            ) : railState === 'failed' ? (
+                              node.errorMessage || '节点执行失败'
+                            ) : railState === 'cancelled' ? (
+                              '已终止'
+                            ) : (
+                              '已完成'
+                            )}
                           </div>
 
                           {/* Document chips + promote handoff option */}
@@ -1864,6 +2022,135 @@ export function WorkbenchPage() {
                                 >
                                   + 固化为文档
                                 </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          {/* Binary Evidence badges (P1-A) */}
+                          {nodeEvidence.length > 0 ? (
+                            <div className="wb-doc-chips" style={{ marginTop: 4 }}>
+                              {nodeEvidence.map((ev) => (
+                                <span key={ev.id} className="wb-tb-tag" title={ev.filePath}>
+                                  📎 {ev.title} ({ev.kind} · {Math.max(1, Math.round(ev.sizeBytes / 1024))}KB)
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          {/* External Capability Handoff Action Card (P1-A) */}
+                          {isAwaitingExternal && currentTask.activeHandoff ? (
+                            <div className="wb-action-strip" data-testid="external-handoff-card">
+                              <div className="wb-as-row">
+                                <span className="wb-as-title">
+                                  跨 Agent 能力交接 · 等待外部执行（{currentTask.activeHandoff.task.targetAgent || 'external'}）
+                                </span>
+                                <div className="wb-as-btns">
+                                  <button
+                                    type="button"
+                                    className="wb-btn wb-btn-xs"
+                                    onClick={() => {
+                                      void navigator.clipboard
+                                        ?.writeText(currentTask.activeHandoff!.copyablePrompt)
+                                        .then(() => notify('已复制任务交接包（可直接粘贴到 ChatGPT Desktop）'))
+                                        .catch(() => notify('复制失败，请展开下方正文手动复制'));
+                                    }}
+                                  >
+                                    复制交接包
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="wb-btn wb-btn-xs"
+                                    onClick={() => setHandoffRejectOpen((v) => !v)}
+                                  >
+                                    驳回
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: 11.5, color: 'var(--text-s)' }}>
+                                <span className="wb-tb-tag">Request: {currentTask.activeHandoff.task.requestId}</span>
+                                {currentTask.activeHandoff.task.requiredCapabilities.map((cap) => (
+                                  <span key={cap} className="wb-tb-tag">能力: {cap}</span>
+                                ))}
+                                {currentTask.activeHandoff.task.sourceCommit ? (
+                                  <span className="wb-tb-tag">Commit: {currentTask.activeHandoff.task.sourceCommit.slice(0, 8)}</span>
+                                ) : null}
+                              </div>
+
+                              <details className="wb-trace-inline">
+                                <summary>查看交接任务包正文 (task.md)</summary>
+                                <div className="wb-md-doc-surface" style={{ maxHeight: 240 }}>
+                                  <MarkdownContent
+                                    content={currentTask.activeHandoff.copyablePrompt}
+                                    compact
+                                  />
+                                </div>
+                              </details>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                <div className="wb-f-grid2">
+                                  <input
+                                    className="wb-input"
+                                    placeholder="执行端标识（如 chatgpt-desktop）"
+                                    value={handoffExecutor}
+                                    onChange={(e) => setHandoffExecutor(e.target.value)}
+                                    aria-label="外部执行端标识"
+                                  />
+                                  <label className="wb-btn wb-btn-xs" style={{ justifyContent: 'center', cursor: 'pointer' }}>
+                                    + 上传截图/日志证据 ({handoffEvidenceFiles.length})
+                                    <input
+                                      type="file"
+                                      multiple
+                                      style={{ display: 'none' }}
+                                      onChange={(e) => void handleHandoffEvidenceSelect(e)}
+                                    />
+                                  </label>
+                                </div>
+                                <input
+                                  className="wb-input"
+                                  placeholder="填写外部执行结论摘要（必填）…"
+                                  value={handoffSummary}
+                                  onChange={(e) => setHandoffSummary(e.target.value)}
+                                  aria-label="外部执行结论摘要"
+                                />
+                                <textarea
+                                  className="wb-input"
+                                  rows={3}
+                                  placeholder="可选：粘贴完整 Markdown 报告作为固化文档…"
+                                  value={handoffDocBody}
+                                  onChange={(e) => setHandoffDocBody(e.target.value)}
+                                  aria-label="外部执行完整报告"
+                                />
+                                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    className="wb-btn wb-btn-xs wb-btn-primary"
+                                    disabled={!handoffSummary.trim() || busyControl}
+                                    onClick={() => void handleSubmitHandoff()}
+                                  >
+                                    {WbIcons.check} 校验并回传继续
+                                  </button>
+                                </div>
+                              </div>
+
+                              {handoffRejectOpen ? (
+                                <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                                  <input
+                                    className="wb-input"
+                                    placeholder="填写驳回原因…"
+                                    value={handoffRejectReason}
+                                    onChange={(e) => setHandoffRejectReason(e.target.value)}
+                                    aria-label="交接驳回原因"
+                                  />
+                                  <button
+                                    type="button"
+                                    className="wb-btn wb-btn-xs"
+                                    disabled={!handoffRejectReason.trim() || busyControl}
+                                    onClick={() => void handleRejectHandoff()}
+                                  >
+                                    确认驳回
+                                  </button>
+                                </div>
                               ) : null}
                             </div>
                           ) : null}
@@ -2187,6 +2474,8 @@ export function WorkbenchPage() {
           readOnly={currentTask.executor !== 'workbench'}
           nodes={currentTask.nodes}
           documents={currentTask.documents}
+          activeHandoff={currentTask.activeHandoff ?? null}
+          evidenceItems={currentTask.evidenceItems ?? []}
           selectedDocId={selectedDocId}
           selectedNodeId={selectedCtxNodeId}
           onTabChange={(t) => setDrawerTab(t)}

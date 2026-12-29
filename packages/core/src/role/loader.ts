@@ -4,7 +4,11 @@ import { join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 
-import { roleSchema, type Role } from '../types/domain.js';
+import {
+  nodeExecutionTargetSchema,
+  roleSchema,
+  type Role,
+} from '../types/domain.js';
 import { loadSkillsFromRoleDir, type RoleSkill } from './skill-loader.js';
 import type { RoleToolsConfig } from './tool-policy.js';
 
@@ -32,6 +36,8 @@ const roleAgentConfigSchema = z.object({
   model: z.string().min(1).max(128).optional(),
   effort: z.string().min(1).max(32).optional(),
   isolated: z.boolean().default(false),
+  executionTarget: nodeExecutionTargetSchema.optional(),
+  capabilities: z.array(z.string().min(1).max(64)).optional(),
   category: z.enum(['general', 'delivery']).optional(),
   injectMode: z.enum(['prepend', 'append', 'replace']).default('append'),
   priority: z.number().int().default(0),

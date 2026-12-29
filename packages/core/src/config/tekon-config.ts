@@ -8,6 +8,7 @@ export const TEKON_DEFAULT_AGENTS = [
   'mock',
   'claude-code',
   'codex',
+  'agy',
   'dsh-headless',
 ] as const;
 export type TekonDefaultAgent = (typeof TEKON_DEFAULT_AGENTS)[number];
@@ -97,6 +98,10 @@ const tekonRepoConfigSchema = z
           })
           .strict()
           .nullish(),
+        agy: z
+          .object({ passthroughEnv: passthroughEnvSchema.optional() })
+          .strict()
+          .nullish(),
       })
       .strict()
       .nullish(),
@@ -162,6 +167,7 @@ export function readTekonConfig(repoPath: string): TekonRepoConfig {
   const providerConfig: NonNullable<TekonRepoConfig['providers']> = {};
   if (providers?.['claude-code']) providerConfig['claude-code'] = providers['claude-code'];
   if (providers?.codex) providerConfig.codex = providers.codex;
+  if (providers?.agy) providerConfig.agy = providers.agy;
   return {
     ...(defaultAgent ? { defaultAgent } : {}),
     ...(providers ? { providers: providerConfig } : {}),

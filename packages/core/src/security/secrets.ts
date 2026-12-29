@@ -521,6 +521,13 @@ const BLOCKING_RULES: SecretRule[] = [
     message: 'Private key material is present.',
   },
   {
+    id: 'tekon-handoff-token',
+    severity: 'critical',
+    pattern: /\btkn_ho_[0-9a-f]{32,}\b/u,
+    redactPattern: /\btkn_ho_[0-9a-f]{32,}\b/gu,
+    message: 'Tekon external handoff token is present.',
+  },
+  {
     id: 'openai-api-key',
     severity: 'critical',
     pattern: /\bsk-[A-Za-z0-9_-]{20,}\b/u,

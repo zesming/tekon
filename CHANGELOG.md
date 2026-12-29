@@ -1,5 +1,28 @@
 # 变更日志
 
+## 0.43.0 — 2026-12-29
+
+- **原生 Antigravity Desktop (`agy` CLI) 驱动与探测**：
+  - 新增 `agy` 原生适配器（`packages/core/src/runtime/agy-adapter.ts`）并注册至 `ProviderRegistry` 与 `defaultCommandPolicy`，支持 `--output-format json`、模型与 6 档 Effort（`none/low/medium/high/xhigh/max`）透传、只读沙箱（`--sandbox --mode plan`）与可写模式（`--mode accept-edits --add-dir`）、精确环境变量隔离、`session_not_found` 回退重放完整 `fallbackPrompt` 及缓存/Token 归一化解析。
+  - 本机 Agent 探测（`agent-discovery.ts` / `provider-probe.ts` / `tekon doctor`）新增原生 `agy` 探测，自动解析 `agy models` 可用模型列表并在 Web 工作台显示 Antigravity 图标。
+- **Web 管理端安全 Markdown 富文本渲染与外部节点交互修复**：
+  - 新增零依赖、纯 React 虚拟 DOM 的 XSS 安全 Markdown 渲染组件（`MarkdownContent.tsx`），支持标题、表格、代码块、列表/任务列表、引用、行内代码、加粗/斜体/删除线与安全链接（拒绝 `javascript:` / `data:` 协议），应用于节点结论正文、固化文档阅读器、外部交接 `task.md` 预览及归档/上下文条目，完整适配浅色与深色模式。
+  - 修复外部交接节点在 `awaiting_external` 时卡片副标题误显示「等待上游节点完成」及模型标签/执行回溯误回退显示默认本地模型的问题。
+- **Claude CLI 只读节点输出契约修复与 CLI 源码运行改进**：
+  - 修复 `workspace: none` 只读节点在 `Claude Code` 禁用 `Write/Edit/NotebookEdit` 的同时仍要求写入 `$TEKON_OUTPUT_DIR/*.md` 导致的权限冲突与冗余重试：只读节点改为明确的 stdout-only Markdown + 末尾 `json` 交接块契约，运行时自动解析 `summary`/`docTitle`/`docSummary` 并剥离尾部元数据块后再固化文档。
+  - `resolveTekonRoot()` 在未设置 `TEKON_HOME` 且无 `~/.tekon` 时自动回退识别当前 CLI 所在的 monorepo 源码根目录，源码目录可直接运行 `tekon ui`。
+
+## 0.42.0 — 2026-12-29
+
+- **P0 上下文效率、审计追溯与执行安全加固**：
+  - **上下文与复用纪律（T1–T15）**：同角色复用默认无状态（`auto` 走稳定前缀重建，`reuse` 需显式声明且同时满足匹配键一致、`workspace !== 'worktree'`、5 分钟 TTL 与无中途压缩/返工四条件，命中时仅发增量 Delta Prompt）；收窄 `claude-code`/`codex` 的 `--resume` 回退仅限 `session_not_found` 类错误，杜绝普通任务失败双倍重跑；Codex 默认 `outputFormat` 切为 `json` 并修复单行非协议 JSON（如动态蓝图）误判为空；统一 Claude（`input + cache_read + cache_creation`）与 Codex 的缓存命中率口径（≤100%），记录 `cacheWriteTokens` 与 `costUsd`；未 Pin 附件按 `index` 交付且索引项附相对路径与 `sha256`；`isolated` 节点同时隔离同辈 `handoff` 与挂载归档；结构化压缩保留多行要点、按剩余内容重算真实 `windowTokens` 并在节点边界自动触发 `compactThreshold`；返工自动 `superseded` 旧交接并重置受影响角色会话，重试同步清理旧 `artifact-manifest.json`；超长交接摘要附加显式 `[已截断]` 标记；追问（`followUp`）校验驱动一致、走增量 Prompt、回写新 `providerThreadId` 并计入尝试与用量；动态规划注入 `task_attachments` 并在 `blueprint_versions` 完整留存 `summary`/`reason`；空 `providerOverrides` 归一化为 `undefined`。
+  - **Schema v9、双表回溯与审计链**：SQLite 幂等升级至 Schema v9，新增 `execution_attempts`、`provider_invocations`、`blueprint_versions`、`external_tasks`、`evidence_items` 五张表与向后兼容增量列（零改动历史 `role_runs` 约束）。每次节点、动态规划、追问与外部交接执行均落盘脱敏 Prompt（`prompt.redacted.md`）与 `context-manifest.json`；工作台关键状态变迁全部写入 `audit_events` 哈希链，`audit.verifyDetailed(runId)` 区分空覆盖（`empty`）与有效覆盖（`present`）；`approveCheckpoint` 增加 `decision_version` / `expectedNodeId` / `expectedAttemptGeneration` CAS 守卫（过期返回 `CHECKPOINT_STALE` / HTTP 409）。
+  - **只读沙箱与源码快照隔离**：`workspace: none` 节点强制启用只读沙箱（Codex `--sandbox read-only`，Claude 将 `Edit/Write/NotebookEdit` 并入 `--disallowedTools`）；上游 `worktree` 节点提升提交后记录 `workflow_instances.source_commit`，下游 `workspace: none` 节点（如 `quick-dev` 评审）自动挂载该提交的独立 detached 只读快照，不再误读主仓未提交脏文件。
+- **P1-A 跨 Agent 能力交接（External Task + 二进制 EvidenceStore + CLI + Web）**：
+  - **能力声明与路由**：角色、发现代理与工作流节点支持声明 `capabilities`、`requires` 与 `executionTarget`（`local | external | human`），遵循「确定性本地模拟器 CLI（`xcrun`/`idb`/`adb`/`hdc`） > 本机 Agent 能力 > 外部任务交接」优先级。
+  - **External Task 状态机与 Handoff Bundle**：新增暂停原因 `awaiting_external` 与 `offered → submitted → verified → completed`（及 `rejected`/`expired`/`cancelled`）状态机；自动生成 `.tekon/runs/<runId>/handoffs/<requestId>/` 交接包（`task.md`、`handoff-request.json`、`context-manifest.json`），回传强制校验加密 `handoffToken`（SHA-256 恒时比对）、有效期、输入指纹/提交绑定、幂等键与凭据扫描；内置二进制 `EvidenceStore`（`.tekon/runs/<runId>/evidence/<sha256>.<ext>`，单文件 ≤20MB / 单次 ≤50MB、拒绝软链与越界）承载截图/录屏/日志。
+  - **CLI 与 Web 工作台**：新增 `tekon handoff show|export|submit|reject` 命令行工具及真实进程 E2E 测试；Web 新增 `handoff.get|export|submit|reject` 与 `task.attempts|attemptDetail|auditSummary` 会话鉴权 RPC，工作台时间线支持跨 Agent 交接卡片（一键复制任务包、上传截图/日志证据、回传续跑或驳回），上下文抽屉展示执行回溯、脱敏 Prompt 与审计链覆盖状态。
+
 ## 0.41.0 — 2026-11-20
 
 - **多 Agent 工作台与编排引擎精简重构**：

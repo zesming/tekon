@@ -1,5 +1,10 @@
 import { Fragment } from 'react';
-import { AgentIcon, WbIcons } from './AgentIcon.js';
+import {
+  AgentIcon,
+  WbIcons,
+  resolveNodeExecutionDisplay,
+  type ExecutionDisplayTarget,
+} from './AgentIcon.js';
 
 export interface RailStepItem {
   id: string;
@@ -8,6 +13,8 @@ export interface RailStepItem {
   driver: string;
   model: string;
   effort: string;
+  executionTarget?: ExecutionDisplayTarget;
+  resolvedExecutionTarget?: ExecutionDisplayTarget;
   state: 'passed' | 'running' | 'paused' | 'confirm' | 'failed' | 'cancelled' | 'pending';
   durationSec?: string;
   reuseAnchorOrder?: number | null;
@@ -41,16 +48,24 @@ export function TopDotLineRail({
               s.state === 'confirm' ||
               s.state === 'failed';
             const next = steps[idx + 1];
+            const display = resolveNodeExecutionDisplay({
+              role: s.role,
+              driver: s.driver,
+              model: s.model,
+              effort: s.effort,
+              resolvedExecutionTarget: s.resolvedExecutionTarget,
+              executionTarget: s.executionTarget,
+            });
             return (
               <Fragment key={s.id}>
                 <button
                   type="button"
                   className={`wb-dl-step ${isCurrent ? 'current' : s.state === 'pending' ? 'pending' : ''}`}
                   onClick={() => onSelectNode(s.id)}
-                  title={`${s.name} · ${s.role} · ${s.driver}/${s.model}/${s.effort}`}
+                  title={`${s.name} · ${display.roleAndTargetLabel}`}
                 >
                   <span className={`wb-node-dot wb-nd-${s.state}`} aria-hidden="true" />
-                  <AgentIcon agentId={s.driver} size="sm" />
+                  <AgentIcon agentId={display.iconAgentId} size="sm" />
                   <span>{s.name.slice(0, 6)}</span>
                 </button>
                 {next ? (
@@ -97,28 +112,38 @@ export function TopDotLineRail({
       </div>
       {expanded ? (
         <div className="wb-rail-expanded">
-          {steps.map((s, i) => (
-            <button
-              key={s.id}
-              type="button"
-              className={`wb-rx-card st-${s.state}`}
-              onClick={() => onSelectNode(s.id)}
-            >
-              <div className="wb-rx-top">
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                  <AgentIcon agentId={s.driver} size="sm" />
-                  {i + 1}. {s.name}
-                </span>
-                <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
-                  {s.durationSec ?? ''}
-                </span>
-              </div>
-              <div className="wb-rx-sub">
-                {s.role} · {s.driver}/{s.model}/{s.effort}
-                {s.reuseAnchorOrder ? ` · ↻#${s.reuseAnchorOrder}` : ''}
-              </div>
-            </button>
-          ))}
+          {steps.map((s, i) => {
+            const display = resolveNodeExecutionDisplay({
+              role: s.role,
+              driver: s.driver,
+              model: s.model,
+              effort: s.effort,
+              resolvedExecutionTarget: s.resolvedExecutionTarget,
+              executionTarget: s.executionTarget,
+            });
+            return (
+              <button
+                key={s.id}
+                type="button"
+                className={`wb-rx-card st-${s.state}`}
+                onClick={() => onSelectNode(s.id)}
+              >
+                <div className="wb-rx-top">
+                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                    <AgentIcon agentId={display.iconAgentId} size="sm" />
+                    {i + 1}. {s.name}
+                  </span>
+                  <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
+                    {s.durationSec ?? ''}
+                  </span>
+                </div>
+                <div className="wb-rx-sub">
+                  {display.roleAndTargetLabel}
+                  {s.reuseAnchorOrder ? ` · ↻#${s.reuseAnchorOrder}` : ''}
+                </div>
+              </button>
+            );
+          })}
         </div>
       ) : null}
     </section>
@@ -178,14 +203,22 @@ export function RightVerticalRail({
             s.state === 'confirm' ||
             s.state === 'failed';
           const next = steps[idx + 1];
+          const display = resolveNodeExecutionDisplay({
+            role: s.role,
+            driver: s.driver,
+            model: s.model,
+            effort: s.effort,
+            resolvedExecutionTarget: s.resolvedExecutionTarget,
+            executionTarget: s.executionTarget,
+          });
           return (
             <Fragment key={s.id}>
               <button
                 type="button"
                 className={`wb-vr-step ${isCurrent ? 'current' : s.state === 'pending' ? 'pending' : ''}`}
                 onClick={() => onSelectNode(s.id)}
-                title={`${s.name} · ${s.role} · ${s.driver}/${s.model}/${s.effort}`}
-                aria-label={`${s.name}（${s.role} · ${s.model}）`}
+                title={`${s.name} · ${display.roleAndTargetLabel}`}
+                aria-label={`${s.name}（${display.roleAndShortLabel}）`}
               >
                 <span
                   className={`wb-node-dot wb-nd-${s.state}`}
@@ -195,9 +228,9 @@ export function RightVerticalRail({
                 <div className="wb-vr-info">
                   <div className="wb-vr-name">{s.name}</div>
                   <div className="wb-vr-meta">
-                    <AgentIcon agentId={s.driver} size="sm" />
+                    <AgentIcon agentId={display.iconAgentId} size="sm" />
                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {s.role} · {s.model}/{s.effort}
+                      {display.roleAndShortLabel}
                     </span>
                   </div>
                 </div>

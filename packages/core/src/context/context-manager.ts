@@ -8,9 +8,10 @@ import {
 import type { TekonDatabase } from '../db/connection.js';
 import type { WriteQueue } from '../db/write-queue.js';
 import { scanTextForSecrets } from '../security/secrets.js';
-import type { NodeContextMode } from '../types/domain.js';
+import type { NodeContextMode, NodeWorkspace } from '../types/domain.js';
 import {
   buildNodeContextPackage,
+  hashSystemPrompt,
   type ContextArchiveEntry,
   type ContextGeneralEntry,
   type NodeContextPackage,
@@ -83,9 +84,14 @@ export interface ContextManager {
     kind: ContextGeneralEntry['kind'];
     content: string;
     status?: ContextGeneralEntry['status'];
+    attemptGeneration?: number;
   }): Promise<ContextGeneralEntry>;
   activateQueuedConstraints(runId: string): Promise<number>;
-  listGeneralEntries(runId: string): ContextGeneralEntry[];
+  supersedeEntriesForNodes(runId: string, nodeIds: string[]): Promise<number>;
+  listGeneralEntries(
+    runId: string,
+    options?: { includeSuperseded?: boolean },
+  ): ContextGeneralEntry[];
   upsertRoleSession(input: {
     runId: string;
     roleId: string;
@@ -93,9 +99,14 @@ export interface ContextManager {
     providerThreadId?: string | null;
     anchorNodeId?: string | null;
     reuseMode?: 'reuse' | 'reset';
+    matchKey?: string | null;
+    lastUsedAt?: string | null;
+    lastDeliveredAt?: string | null;
+    invalidated?: boolean;
     windowTokens?: number;
     windowLimit?: number;
   }): Promise<void>;
+  resetRoleSessions(runId: string, roleIds?: string[]): Promise<void>;
   setRoleSessionReuseMode(
     runId: string,
     roleId: string,
@@ -109,6 +120,10 @@ export interface ContextManager {
     providerThreadId?: string;
     anchorNodeId?: string;
     reuseMode: 'reuse' | 'reset';
+    matchKey?: string;
+    lastUsedAt?: string;
+    lastDeliveredAt?: string;
+    invalidated: boolean;
     windowTokens: number;
     windowLimit: number;
   } | null;
@@ -132,6 +147,11 @@ export interface ContextManager {
   compactContext(runId: string): Promise<{
     compactedCount: number;
     archive: ContextArchiveEntry;
+    windowPercent: number;
+  }>;
+  maybeAutoCompact(runId: string): Promise<{
+    triggered: boolean;
+    compactedCount: number;
     windowPercent: number;
   }>;
   listRunDocuments(runId: string): SolidifiedDocumentItem[];
@@ -251,20 +271,26 @@ export function createContextManager(
     return readFileSync(abs, 'utf8');
   }
 
-  function listGeneralEntries(runId: string): ContextGeneralEntry[] {
-    const rows = db
-      .prepare(
-        `select id, node_id, kind, content, status, created_at
+  function listGeneralEntries(
+    runId: string,
+    options?: { includeSuperseded?: boolean },
+  ): ContextGeneralEntry[] {
+    const sql = options?.includeSuperseded
+      ? `select id, node_id, kind, content, status, attempt_generation, created_at
          from task_context_entries
          where run_id = ?
-         order by created_at asc, id asc`,
-      )
-      .all(runId) as Array<{
+         order by created_at asc, rowid asc`
+      : `select id, node_id, kind, content, status, attempt_generation, created_at
+         from task_context_entries
+         where run_id = ? and status != 'superseded'
+         order by created_at asc, rowid asc`;
+    const rows = db.prepare(sql).all(runId) as Array<{
       id: string;
       node_id: string | null;
       kind: ContextGeneralEntry['kind'];
       content: string;
       status: ContextGeneralEntry['status'];
+      attempt_generation: number | null;
       created_at: string;
     }>;
     return rows.map((r) => ({
@@ -273,6 +299,7 @@ export function createContextManager(
       kind: r.kind,
       content: r.content,
       status: r.status,
+      attemptGeneration: r.attempt_generation ?? 1,
       createdAt: r.created_at,
     }));
   }
@@ -318,6 +345,7 @@ export function createContextManager(
     title: string;
     version: number;
     path: string;
+    sha256: string;
     summary: string;
     pinned: boolean;
     archived: boolean;
@@ -326,7 +354,7 @@ export function createContextManager(
   }> {
     const artRows = db
       .prepare(
-        `select id, run_id, node_id, type, version, path, size_bytes, summary,
+        `select id, run_id, node_id, type, version, path, sha256, size_bytes, summary,
                 doc_key, title, pinned, archived, created_at
          from artifacts
          where run_id = ?
@@ -339,6 +367,7 @@ export function createContextManager(
       type: string;
       version: number;
       path: string;
+      sha256: string;
       size_bytes: number;
       summary: string | null;
       doc_key: string | null;
@@ -350,7 +379,7 @@ export function createContextManager(
 
     const attRows = db
       .prepare(
-        `select id, run_id, doc_key, title, file_path, size_bytes, pinned, created_at
+        `select id, run_id, doc_key, title, file_path, sha256, size_bytes, pinned, created_at
          from task_attachments
          where run_id = ?
          order by created_at asc`,
@@ -361,6 +390,7 @@ export function createContextManager(
       doc_key: string;
       title: string;
       file_path: string;
+      sha256: string;
       size_bytes: number;
       pinned: number;
       created_at: string;
@@ -376,6 +406,7 @@ export function createContextManager(
         title: r.title,
         version: 1,
         path: r.file_path,
+        sha256: r.sha256,
         summary: `参考附件 · ${r.title}`,
         pinned: Boolean(r.pinned),
         archived: false,
@@ -391,6 +422,7 @@ export function createContextManager(
         title: r.title ?? r.doc_key ?? r.type,
         version: r.version,
         path: r.path,
+        sha256: r.sha256,
         summary: r.summary ?? '',
         pinned: Boolean(r.pinned),
         archived: Boolean(r.archived),
@@ -445,7 +477,9 @@ export function createContextManager(
   function getRoleSession(runId: string, roleId: string) {
     const row = db
       .prepare(
-        `select driver, provider_thread_id, anchor_node_id, reuse_mode, window_tokens, window_limit
+        `select driver, provider_thread_id, anchor_node_id, reuse_mode,
+                match_key, last_used_at, last_delivered_at, invalidated,
+                window_tokens, window_limit
          from role_sessions
          where run_id = ? and role_id = ?`,
       )
@@ -455,6 +489,10 @@ export function createContextManager(
           provider_thread_id: string | null;
           anchor_node_id: string | null;
           reuse_mode: 'reuse' | 'reset';
+          match_key: string | null;
+          last_used_at: string | null;
+          last_delivered_at: string | null;
+          invalidated: number | null;
           window_tokens: number;
           window_limit: number;
         }
@@ -465,6 +503,10 @@ export function createContextManager(
       providerThreadId: row.provider_thread_id ?? undefined,
       anchorNodeId: row.anchor_node_id ?? undefined,
       reuseMode: row.reuse_mode,
+      matchKey: row.match_key ?? undefined,
+      lastUsedAt: row.last_used_at ?? undefined,
+      lastDeliveredAt: row.last_delivered_at ?? undefined,
+      invalidated: Boolean(row.invalidated),
       windowTokens: row.window_tokens,
       windowLimit: row.window_limit,
     };
@@ -579,12 +621,13 @@ export function createContextManager(
         kind: input.kind,
         content: input.content.trim(),
         status: input.status ?? 'active',
+        attemptGeneration: input.attemptGeneration ?? 1,
         createdAt: new Date().toISOString(),
       };
       await writeQueue.enqueue(() => {
         db.prepare(
-          `insert into task_context_entries (id, run_id, node_id, kind, content, status, created_at)
-           values (?, ?, ?, ?, ?, ?, ?)`,
+          `insert into task_context_entries (id, run_id, node_id, kind, content, status, attempt_generation, created_at)
+           values (?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           entry.id,
           input.runId,
@@ -592,6 +635,7 @@ export function createContextManager(
           entry.kind,
           entry.content,
           entry.status,
+          entry.attemptGeneration ?? 1,
           entry.createdAt,
         );
       });
@@ -611,6 +655,22 @@ export function createContextManager(
       });
     },
 
+    async supersedeEntriesForNodes(runId, nodeIds) {
+      if (nodeIds.length === 0) return 0;
+      return writeQueue.enqueue(() => {
+        let total = 0;
+        const stmt = db.prepare(
+          `update task_context_entries
+           set status = 'superseded'
+           where run_id = ? and node_id = ? and kind = 'handoff' and status = 'active'`,
+        );
+        for (const nodeId of nodeIds) {
+          total += stmt.run(runId, nodeId).changes;
+        }
+        return total;
+      });
+    },
+
     listGeneralEntries,
 
     async upsertRoleSession(input) {
@@ -618,7 +678,9 @@ export function createContextManager(
       await writeQueue.enqueue(() => {
         const existing = db
           .prepare(
-            `select id, provider_thread_id, anchor_node_id, reuse_mode, window_tokens, window_limit
+            `select id, provider_thread_id, anchor_node_id, reuse_mode,
+                    match_key, last_used_at, last_delivered_at, invalidated,
+                    window_tokens, window_limit
              from role_sessions where run_id = ? and role_id = ?`,
           )
           .get(input.runId, input.roleId) as
@@ -627,6 +689,10 @@ export function createContextManager(
               provider_thread_id: string | null;
               anchor_node_id: string | null;
               reuse_mode: 'reuse' | 'reset';
+              match_key: string | null;
+              last_used_at: string | null;
+              last_delivered_at: string | null;
+              invalidated: number | null;
               window_tokens: number;
               window_limit: number;
             }
@@ -639,6 +705,10 @@ export function createContextManager(
                  provider_thread_id = ?,
                  anchor_node_id = ?,
                  reuse_mode = ?,
+                 match_key = ?,
+                 last_used_at = ?,
+                 last_delivered_at = ?,
+                 invalidated = ?,
                  window_tokens = ?,
                  window_limit = ?,
                  updated_at = ?
@@ -652,6 +722,16 @@ export function createContextManager(
               ? input.anchorNodeId
               : existing.anchor_node_id,
             input.reuseMode ?? existing.reuse_mode,
+            input.matchKey !== undefined ? input.matchKey : existing.match_key,
+            input.lastUsedAt !== undefined ? input.lastUsedAt : now,
+            input.lastDeliveredAt !== undefined
+              ? input.lastDeliveredAt
+              : existing.last_delivered_at,
+            input.invalidated !== undefined
+              ? input.invalidated
+                ? 1
+                : 0
+              : (existing.invalidated ?? 0),
             input.windowTokens ?? existing.window_tokens,
             input.windowLimit ?? existing.window_limit,
             now,
@@ -661,8 +741,9 @@ export function createContextManager(
           db.prepare(
             `insert into role_sessions (
                id, run_id, role_id, driver, provider_thread_id, anchor_node_id,
-               reuse_mode, window_tokens, window_limit, updated_at
-             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               reuse_mode, match_key, last_used_at, last_delivered_at, invalidated,
+               window_tokens, window_limit, updated_at
+             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           ).run(
             `rs_${randomUUID()}`,
             input.runId,
@@ -671,10 +752,42 @@ export function createContextManager(
             input.providerThreadId ?? null,
             input.anchorNodeId ?? null,
             input.reuseMode ?? 'reuse',
+            input.matchKey ?? null,
+            input.lastUsedAt ?? now,
+            input.lastDeliveredAt ?? null,
+            input.invalidated ? 1 : 0,
             input.windowTokens ?? 0,
             input.windowLimit ?? 200_000,
             now,
           );
+        }
+      });
+    },
+
+    async resetRoleSessions(runId, roleIds) {
+      const now = new Date().toISOString();
+      await writeQueue.enqueue(() => {
+        if (!roleIds || roleIds.length === 0) {
+          db.prepare(
+            `update role_sessions
+             set provider_thread_id = null,
+                 invalidated = 1,
+                 window_tokens = 0,
+                 updated_at = ?
+             where run_id = ?`,
+          ).run(now, runId);
+        } else {
+          const stmt = db.prepare(
+            `update role_sessions
+             set provider_thread_id = null,
+                 invalidated = 1,
+                 window_tokens = 0,
+                 updated_at = ?
+             where run_id = ? and role_id = ?`,
+          );
+          for (const roleId of roleIds) {
+            stmt.run(now, runId, roleId);
+          }
         }
       });
     },
@@ -806,7 +919,7 @@ export function createContextManager(
       const snapshotText =
         toCompact.length > 0
           ? toCompact
-              .map((e) => `## [${e.kind}] ${e.createdAt}\n${e.content}`)
+              .map((e) => `## [${e.kind}]${e.nodeId ? ` (${e.nodeId})` : ''} ${e.createdAt}\n${e.content}`)
               .join('\n\n---\n\n')
           : '当前无早期轮次可压缩，已记录活跃上下文检查点。';
 
@@ -818,14 +931,30 @@ export function createContextManager(
         content: snapshotText,
       });
 
+      // T9: Structured anchored summary preserving multi-line takeaways & archive path
+      const kindLabels: Record<ContextGeneralEntry['kind'], string> = {
+        goal: '目标',
+        handoff: '节点交接结论',
+        constraint: '用户约束',
+        rework_feedback: '打回修改意见',
+        compaction_summary: '历史摘要',
+        followup: '追问记录',
+      };
       const anchoredSummary =
         toCompact.length > 0
-          ? `已压缩 ${toCompact.length} 条早期交互（原文留档于「${archive.title}」）：\n` +
-            toCompact
-              .map((e) => `- ${e.content.split(/\r?\n/u)[0]?.slice(0, 140) ?? ''}`)
-              .join('\n')
+          ? [
+              `已压缩 ${toCompact.length} 条早期上下文（完整快照归档于 \`${archive.filePath}\`）：`,
+              ...toCompact.map((e) => {
+                const body = e.content.trim();
+                const excerpt =
+                  body.length > 400 ? `${body.slice(0, 400).trimEnd()}…` : body;
+                const indented = excerpt.replace(/\r?\n/gu, '\n  ');
+                return `- **[${kindLabels[e.kind]}${e.nodeId ? ` · ${e.nodeId}` : ''}]** ${indented}`;
+              }),
+            ].join('\n')
           : '已执行锚定压缩（保留任务目标、固定文档与最近轮次）。';
 
+      const now = new Date().toISOString();
       await writeQueue.enqueue(() => {
         for (const item of toCompact) {
           db.prepare(
@@ -833,21 +962,33 @@ export function createContextManager(
           ).run(item.id);
         }
         db.prepare(
-          `insert into task_context_entries (id, run_id, node_id, kind, content, status, created_at)
-           values (?, ?, null, 'compaction_summary', ?, 'active', ?)`,
-        ).run(
-          `ctx_${randomUUID()}`,
-          runId,
-          anchoredSummary,
-          new Date().toISOString(),
-        );
-        // Reduce tracked active window usage after compaction
+          `insert into task_context_entries (id, run_id, node_id, kind, content, status, attempt_generation, created_at)
+           values (?, ?, null, 'compaction_summary', ?, 'active', 1, ?)`,
+        ).run(`ctx_${randomUUID()}`, runId, anchoredSummary, now);
+      });
+
+      // T9: Recalculate active windowTokens from real remaining active entries + pinned docs
+      // instead of fabricated `window_tokens * 0.4`, and invalidate cached threads so next
+      // visit rebuilds cleanly from compacted state.
+      const remainingEntries = listGeneralEntries(runId).filter(
+        (e) => e.status === 'active',
+      );
+      const pinnedDocsBytes = listRunDocuments(runId)
+        .filter((d) => d.pinned)
+        .reduce((sum, d) => sum + d.sizeBytes, 0);
+      const remainingChars =
+        remainingEntries.reduce((sum, e) => sum + e.content.length, 0) +
+        pinnedDocsBytes;
+      const recalculatedTokens = Math.max(1, Math.ceil(remainingChars / 4));
+
+      await writeQueue.enqueue(() => {
         db.prepare(
           `update role_sessions
-           set window_tokens = cast(window_tokens * 0.4 as integer),
+           set window_tokens = ?,
+               invalidated = 1,
                updated_at = ?
            where run_id = ?`,
-        ).run(new Date().toISOString(), runId);
+        ).run(recalculatedTokens, now, runId);
       });
 
       const sessionRows = db
@@ -867,6 +1008,39 @@ export function createContextManager(
         compactedCount: toCompact.length,
         archive,
         windowPercent: maxWindowPercent,
+      };
+    },
+
+    async maybeAutoCompact(runId) {
+      const prefs = this.getPreferences();
+      if (prefs.compactThreshold === 'manual') {
+        return { triggered: false, compactedCount: 0, windowPercent: 0 };
+      }
+      const threshold = prefs.compactThreshold === '85' ? 85 : 75;
+      const sessionRows = db
+        .prepare(
+          `select window_tokens, window_limit from role_sessions where run_id = ?`,
+        )
+        .all(runId) as Array<{ window_tokens: number; window_limit: number }>;
+      const maxWindowPercent = sessionRows.reduce((maxPct, r) => {
+        const pct = Math.min(
+          100,
+          Math.round((r.window_tokens / Math.max(1, r.window_limit)) * 100),
+        );
+        return Math.max(maxPct, pct);
+      }, 0);
+      if (maxWindowPercent < threshold) {
+        return {
+          triggered: false,
+          compactedCount: 0,
+          windowPercent: maxWindowPercent,
+        };
+      }
+      const compacted = await this.compactContext(runId);
+      return {
+        triggered: true,
+        compactedCount: compacted.compactedCount,
+        windowPercent: compacted.windowPercent,
       };
     },
 
@@ -1013,8 +1187,9 @@ export function createContextManager(
     inspectNodeContext(input) {
       const nodes = db
         .prepare(
-          `select id, name, role, status, resolved_driver, resolved_model, resolved_effort,
-                  frozen_role_json, context_mode, node_order, token_input, token_cached
+          `select id, name, role, status, workspace, resolved_driver, resolved_model, resolved_effort,
+                  frozen_role_json, context_mode, node_order, token_input, token_cached,
+                  token_cache_write, cache_reuse_percent
            from nodes
            where run_id = ?
            order by node_order asc, id asc`,
@@ -1024,6 +1199,7 @@ export function createContextManager(
         name: string | null;
         role: string;
         status: string;
+        workspace: NodeWorkspace | null;
         resolved_driver: string | null;
         resolved_model: string | null;
         resolved_effort: string | null;
@@ -1032,6 +1208,8 @@ export function createContextManager(
         node_order: number;
         token_input: number | null;
         token_cached: number | null;
+        token_cache_write: number | null;
+        cache_reuse_percent: number | null;
       }>;
 
       const nodeIndex = nodes.findIndex((n) => n.id === input.nodeId);
@@ -1042,13 +1220,18 @@ export function createContextManager(
       const previousNode = nodeIndex > 0 ? nodes[nodeIndex - 1]! : null;
 
       let roleIsolated = node.role === 'reviewer';
+      let systemPromptHash: string | undefined;
       if (node.frozen_role_json) {
         try {
           const frozen = JSON.parse(node.frozen_role_json) as {
             isolated?: boolean;
+            systemPrompt?: string;
           };
           if (typeof frozen.isolated === 'boolean') {
             roleIsolated = frozen.isolated;
+          }
+          if (typeof frozen.systemPrompt === 'string' && frozen.systemPrompt.trim()) {
+            systemPromptHash = hashSystemPrompt(frozen.systemPrompt);
           }
         } catch {
           // ignore malformed frozen role json
@@ -1062,6 +1245,10 @@ export function createContextManager(
             nodeOrder: number;
             providerThreadId?: string;
             reuseMode: 'reuse' | 'reset';
+            matchKey?: string;
+            lastUsedAt?: string;
+            lastDeliveredAt?: string;
+            invalidated?: boolean;
             cacheReusePercent?: number;
             windowTokens: number;
             windowLimit: number;
@@ -1071,18 +1258,30 @@ export function createContextManager(
       for (let i = nodeIndex - 1; i >= 0; i -= 1) {
         if (nodes[i]!.role === node.role) {
           const rs = getRoleSession(input.runId, node.role);
-          const sameDriver = !rs?.driver || !node.resolved_driver || rs.driver === node.resolved_driver;
+          const sameDriver =
+            !rs?.driver || !node.resolved_driver || rs.driver === node.resolved_driver;
+          const totalInput =
+            node.token_cache_write != null
+              ? (node.token_input ?? 0) +
+                (node.token_cached ?? 0) +
+                node.token_cache_write
+              : node.token_input ?? 0;
           const cacheReusePercent =
-            node.token_input && node.token_input > 0 && node.token_cached != null
-              ? Math.round((node.token_cached / node.token_input) * 100)
-              : undefined;
+            node.cache_reuse_percent ??
+            (totalInput > 0 && node.token_cached != null
+              ? Math.min(100, Math.round((node.token_cached / totalInput) * 100))
+              : undefined);
           sameRoleAnchor = {
             nodeId: nodes[i]!.id,
             nodeOrder: i + 1,
             providerThreadId: sameDriver ? rs?.providerThreadId : undefined,
             reuseMode: sameDriver ? (rs?.reuseMode ?? 'reuse') : 'reset',
+            matchKey: sameDriver ? rs?.matchKey : undefined,
+            lastUsedAt: sameDriver ? rs?.lastUsedAt : undefined,
+            lastDeliveredAt: sameDriver ? rs?.lastDeliveredAt : undefined,
+            invalidated: rs?.invalidated ?? false,
             cacheReusePercent,
-            windowTokens: rs?.windowTokens ?? node.token_input ?? 0,
+            windowTokens: rs?.windowTokens ?? totalInput,
             windowLimit: rs?.windowLimit ?? 200_000,
           };
           break;
@@ -1108,6 +1307,9 @@ export function createContextManager(
         sourceNodeId: d.nodeId,
         pinned: d.pinned,
         summary: d.summary,
+        filePath: d.path,
+        sha256: d.sha256,
+        createdAt: d.createdAt,
         content: existsSync(resolveSafeTekonPath(repoPath, d.path))
           ? readManagedText(d.path)
           : d.summary,
@@ -1135,6 +1337,8 @@ export function createContextManager(
         driver: node.resolved_driver ?? 'claude-code',
         model: node.resolved_model ?? 'default',
         effort: node.resolved_effort ?? 'default',
+        workspaceMode: node.workspace ?? 'none',
+        systemPromptHash,
         contextMode: node.context_mode ?? 'auto',
         roleIsolated,
         previousNodeId: previousNode?.id ?? null,

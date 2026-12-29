@@ -1,6 +1,6 @@
 import type { TekonDatabase } from './connection.js';
 
-const WORK_USABLE_SCHEMA_VERSION = 8;
+const WORK_USABLE_SCHEMA_VERSION = 9;
 
 function assertIntegrityOk(db: TekonDatabase): void {
   const rows = db.pragma('integrity_check') as unknown;
@@ -341,6 +341,126 @@ export function migrateDatabase(db: TekonDatabase): void {
         created_at text not null
       );
       create index if not exists idx_follow_up_turns_run_id on follow_up_turns(run_id, created_at);
+
+      -- v9: 统一执行追溯（attempts/invocations/blueprints）与跨 Agent 交接（external_tasks/evidence_items）
+      create table if not exists execution_attempts (
+        id text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        node_id text,
+        kind text not null,
+        role_id text not null,
+        attempt_generation integer not null default 1,
+        status text not null,
+        driver text,
+        model text,
+        effort text,
+        prompt_path text,
+        prompt_sha256 text,
+        context_manifest_path text,
+        context_manifest_sha256 text,
+        source_commit text,
+        input_tokens integer,
+        cached_input_tokens integer,
+        cache_write_tokens integer,
+        output_tokens integer,
+        total_input_tokens integer,
+        cache_reuse_percent integer,
+        cost_usd real,
+        duration_ms integer,
+        error_message text,
+        started_at text not null,
+        completed_at text
+      );
+      create index if not exists idx_execution_attempts_run_id on execution_attempts(run_id, started_at);
+      create index if not exists idx_execution_attempts_node_id on execution_attempts(run_id, node_id, attempt_generation);
+
+      create table if not exists provider_invocations (
+        id text primary key,
+        attempt_id text not null references execution_attempts(id) on delete cascade,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        node_id text,
+        driver text not null,
+        model text,
+        effort text,
+        resume_thread_id text,
+        returned_thread_id text,
+        resume_fallback integer not null default 0,
+        exit_code integer,
+        timed_out integer not null default 0,
+        cancelled integer not null default 0,
+        stdout_path text,
+        stderr_path text,
+        input_tokens integer,
+        cached_input_tokens integer,
+        cache_write_tokens integer,
+        output_tokens integer,
+        total_input_tokens integer,
+        cache_reuse_percent integer,
+        cost_usd real,
+        duration_ms integer,
+        created_at text not null
+      );
+      create index if not exists idx_provider_invocations_attempt on provider_invocations(attempt_id);
+      create index if not exists idx_provider_invocations_run on provider_invocations(run_id, created_at);
+
+      create table if not exists blueprint_versions (
+        id text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        version integer not null,
+        source text not null,
+        blueprint_json text not null,
+        summary text,
+        note text,
+        attempt_id text,
+        created_at text not null,
+        unique(run_id, version)
+      );
+      create index if not exists idx_blueprint_versions_run on blueprint_versions(run_id, version);
+
+      create table if not exists external_tasks (
+        id text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        node_id text not null,
+        attempt_id text not null,
+        request_id text not null unique,
+        status text not null,
+        target_agent text,
+        required_capabilities text not null default '[]',
+        bundle_dir text not null,
+        input_digest text not null,
+        source_commit text,
+        handoff_token_sha256 text not null,
+        idempotency_key text,
+        executor_identity text,
+        summary text,
+        result_json text,
+        rejection_reason text,
+        expires_at text not null,
+        created_at text not null,
+        submitted_at text,
+        verified_at text,
+        completed_at text,
+        updated_at text not null
+      );
+      create index if not exists idx_external_tasks_run_node on external_tasks(run_id, node_id, created_at);
+      create index if not exists idx_external_tasks_status on external_tasks(status, expires_at);
+
+      create table if not exists evidence_items (
+        id text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        node_id text,
+        external_task_id text,
+        kind text not null,
+        title text not null,
+        mime_type text not null,
+        file_path text not null,
+        sha256 text not null,
+        size_bytes integer not null,
+        metadata_json text not null default '{}',
+        created_at text not null
+      );
+      create index if not exists idx_evidence_items_run on evidence_items(run_id, created_at);
+      create index if not exists idx_evidence_items_external on evidence_items(external_task_id);
     `);
 
     addColumnIfMissing(db, 'nodes', 'inputs', "text not null default '[]'");
@@ -434,6 +554,23 @@ export function migrateDatabase(db: TekonDatabase): void {
     db.exec(
       'create index if not exists idx_artifacts_run_dockey on artifacts(run_id, doc_key, version);',
     );
+
+    // v9：CAS 决策版本、只读源码快照绑定、精细 token/cost、增量复用匹配键与外部交接字段
+    addColumnIfMissing(db, 'workflow_instances', 'decision_version', 'integer not null default 0');
+    addColumnIfMissing(db, 'workflow_instances', 'source_commit', 'text');
+
+    addColumnIfMissing(db, 'nodes', 'token_cache_write', 'integer');
+    addColumnIfMissing(db, 'nodes', 'cache_reuse_percent', 'integer');
+    addColumnIfMissing(db, 'nodes', 'cost_usd', 'real');
+    addColumnIfMissing(db, 'nodes', 'execution_target', "text not null default 'local'");
+    addColumnIfMissing(db, 'nodes', 'requires_capabilities', "text not null default '[]'");
+
+    addColumnIfMissing(db, 'role_sessions', 'match_key', 'text');
+    addColumnIfMissing(db, 'role_sessions', 'last_used_at', 'text');
+    addColumnIfMissing(db, 'role_sessions', 'last_delivered_at', 'text');
+    addColumnIfMissing(db, 'role_sessions', 'invalidated', 'integer not null default 0');
+
+    addColumnIfMissing(db, 'task_context_entries', 'attempt_generation', 'integer not null default 1');
 
     db.prepare(
       'insert or ignore into schema_migrations (version, applied_at) values (?, ?)',

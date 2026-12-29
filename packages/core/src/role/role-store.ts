@@ -17,6 +17,7 @@ import type { DiscoveredAgent } from '../runtime/agent-discovery.js';
 import {
   GENERAL_ROLE_IDS,
   roleSchema,
+  type NodeExecutionTarget,
   type Role,
 } from '../types/domain.js';
 import {
@@ -40,6 +41,8 @@ export interface RoleRecord {
   model: string;
   effort: string;
   isolated: boolean;
+  executionTarget?: NodeExecutionTarget;
+  capabilities?: string[];
   systemPrompt: string;
 }
 
@@ -58,6 +61,8 @@ export interface SaveRoleInput {
   model?: string;
   effort?: string;
   isolated?: boolean;
+  executionTarget?: NodeExecutionTarget;
+  capabilities?: string[];
   systemPrompt: string;
 }
 
@@ -83,6 +88,12 @@ function toRoleRecord(
     model: loaded.agent.model ?? '',
     effort: loaded.agent.effort ?? '',
     isolated: Boolean(loaded.agent.isolated),
+    ...(loaded.agent.executionTarget
+      ? { executionTarget: loaded.agent.executionTarget }
+      : {}),
+    ...(loaded.agent.capabilities?.length
+      ? { capabilities: [...loaded.agent.capabilities] }
+      : {}),
     systemPrompt: loaded.systemPrompt,
   };
 }
@@ -169,6 +180,19 @@ export function saveRoleConfig(
     ...(input.model?.trim() ? { model: input.model.trim() } : {}),
     ...(input.effort?.trim() ? { effort: input.effort.trim() } : {}),
     isolated: input.isolated ?? existing.agent.isolated ?? false,
+    ...(input.executionTarget ?? existing.agent.executionTarget
+      ? {
+          executionTarget:
+            input.executionTarget ?? existing.agent.executionTarget,
+        }
+      : {}),
+    ...(input.capabilities !== undefined
+      ? input.capabilities.length > 0
+        ? { capabilities: input.capabilities }
+        : {}
+      : existing.agent.capabilities?.length
+        ? { capabilities: existing.agent.capabilities }
+        : {}),
     category: existing.agent.category ?? 'general',
     injectMode: existing.agent.injectMode,
     priority: existing.agent.priority,

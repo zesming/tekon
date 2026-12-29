@@ -1,4 +1,8 @@
-import type { NodeContextMode } from '../types/domain.js';
+import { createHash } from 'node:crypto';
+
+import type { NodeContextMode, NodeWorkspace } from '../types/domain.js';
+
+export const DEFAULT_RESUME_TTL_MS = 5 * 60 * 1000;
 
 export interface ContextDocEntry {
   id: string;
@@ -9,6 +13,9 @@ export interface ContextDocEntry {
   pinned: boolean;
   summary: string;
   delivery: 'full' | 'index';
+  filePath?: string;
+  sha256?: string;
+  createdAt?: string;
   content?: string;
 }
 
@@ -23,7 +30,8 @@ export interface ContextGeneralEntry {
     | 'followup';
   nodeId: string | null;
   content: string;
-  status: 'active' | 'queued_next' | 'compacted';
+  status: 'active' | 'queued_next' | 'compacted' | 'superseded';
+  attemptGeneration?: number;
   createdAt: string;
 }
 
@@ -40,11 +48,22 @@ export interface ContextArchiveEntry {
   content?: string;
 }
 
+export type ResumeDisabledReason =
+  | 'default_stateless'
+  | 'user_reset'
+  | 'worktree_isolated'
+  | 'match_key_mismatch'
+  | 'ttl_expired'
+  | 'session_invalidated'
+  | 'no_thread_id';
+
 export interface SessionReuseProjection {
   mode: 'new' | 'isolated' | 'reuse' | 'reset';
   anchorNodeId?: string;
   anchorNodeOrder?: number;
   providerThreadId?: string;
+  lastDeliveredAt?: string;
+  resumeDisabledReason?: ResumeDisabledReason;
   cacheReusePercent?: number;
   windowPercent: number;
   windowTokens: number;
@@ -82,14 +101,22 @@ export interface BuildNodeContextInput {
   driver: string;
   model: string;
   effort: string;
+  workspaceMode?: NodeWorkspace;
+  systemPromptHash?: string;
   contextMode: NodeContextMode;
   roleIsolated: boolean;
   previousNodeId: string | null;
+  resumeTtlMs?: number;
+  nowMs?: number;
   sameRoleAnchor?: {
     nodeId: string;
     nodeOrder: number;
     providerThreadId?: string;
     reuseMode: 'reuse' | 'reset';
+    matchKey?: string;
+    lastUsedAt?: string;
+    lastDeliveredAt?: string;
+    invalidated?: boolean;
     cacheReusePercent?: number;
     windowTokens: number;
     windowLimit: number;
@@ -103,6 +130,9 @@ export interface BuildNodeContextInput {
     sourceNodeId: string | null;
     pinned: boolean;
     summary: string;
+    filePath?: string;
+    sha256?: string;
+    createdAt?: string;
     content: string;
   }>;
   archives: ContextArchiveEntry[];
@@ -110,31 +140,53 @@ export interface BuildNodeContextInput {
   windowLimit?: number;
 }
 
+export function hashSystemPrompt(systemPrompt: string): string {
+  return createHash('sha256').update(systemPrompt.trim()).digest('hex').slice(0, 16);
+}
+
+export function computeSessionMatchKey(input: {
+  driver: string;
+  model: string;
+  effort: string;
+  systemPromptHash?: string;
+  workspaceMode?: NodeWorkspace;
+}): string {
+  return [
+    input.driver,
+    input.model,
+    input.effort,
+    input.systemPromptHash ?? 'default',
+    input.workspaceMode ?? 'none',
+  ].join('|');
+}
+
 /**
- * Pure deterministic context package builder shared identically by execution
- * and UI inspection (Single-Source-of-Truth invariant).
- */
-/**
- * Single decision function for same-role session reuse.
- * An explicit user override (`anchorReuseMode === 'reset'`) always wins over a
- * template default (`contextMode === 'reuse'`), so users can always break out
- * of session reuse before or during execution.
+ * Single decision function for same-role session reuse (P0-A / T1):
+ * - Default (`auto` / `full`) is stateless (`reset`) to rely on provider KV prefix cache
+ *   without stale thread accumulation or double-input overhead.
+ * - Explicit `contextMode === 'reuse'` opts in, unless overridden by `anchorReuseMode === 'reset'`.
  */
 export function resolveSameRoleReuseMode(
   contextMode: NodeContextMode,
   anchorReuseMode: 'reuse' | 'reset',
 ): 'reuse' | 'reset' {
   if (anchorReuseMode === 'reset') return 'reset';
-  if (contextMode === 'full') return 'reset';
-  return 'reuse';
+  if (contextMode === 'reuse') return 'reuse';
+  return 'reset';
 }
 
+/**
+ * Pure deterministic context package builder shared identically by execution
+ * and UI inspection (Single-Source-of-Truth invariant).
+ */
 export function buildNodeContextPackage(
   input: BuildNodeContextInput,
 ): NodeContextPackage {
   const isIsolated = input.contextMode === 'isolated' || input.roleIsolated;
+  const nowMs = input.nowMs ?? Date.now();
+  const resumeTtlMs = input.resumeTtlMs ?? DEFAULT_RESUME_TTL_MS;
 
-  // Determine session strategy
+  // Determine session strategy with strict 4-condition eligibility (T1/T2)
   let session: SessionReuseProjection;
   const windowLimit = input.sameRoleAnchor?.windowLimit ?? input.windowLimit ?? 200_000;
   const windowTokens = input.sameRoleAnchor?.windowTokens ?? input.windowTokens ?? 0;
@@ -151,17 +203,57 @@ export function buildNodeContextPackage(
       windowLimit,
     };
   } else if (input.sameRoleAnchor) {
-    const mode = resolveSameRoleReuseMode(
-      input.contextMode,
-      input.sameRoleAnchor.reuseMode,
-    );
+    const anchor = input.sameRoleAnchor;
+    let mode = resolveSameRoleReuseMode(input.contextMode, anchor.reuseMode);
+    let resumeDisabledReason: ResumeDisabledReason | undefined;
+
+    if (mode !== 'reuse') {
+      resumeDisabledReason =
+        anchor.reuseMode === 'reset' ? 'user_reset' : 'default_stateless';
+    } else if (input.workspaceMode === 'worktree') {
+      // T2: worktree nodes allocate fresh directories per node; resume is conservatively disabled
+      mode = 'reset';
+      resumeDisabledReason = 'worktree_isolated';
+    } else if (anchor.invalidated) {
+      mode = 'reset';
+      resumeDisabledReason = 'session_invalidated';
+    } else if (!anchor.providerThreadId) {
+      mode = 'reset';
+      resumeDisabledReason = 'no_thread_id';
+    } else {
+      // Check match key whenever anchor recorded one (SF-2)
+      if (anchor.matchKey) {
+        const expectedKey = computeSessionMatchKey({
+          driver: input.driver,
+          model: input.model,
+          effort: input.effort,
+          systemPromptHash: input.systemPromptHash,
+          workspaceMode: input.workspaceMode,
+        });
+        if (anchor.matchKey !== expectedKey) {
+          mode = 'reset';
+          resumeDisabledReason = 'match_key_mismatch';
+        }
+      }
+      // Check TTL when lastUsedAt is available
+      if (mode === 'reuse' && anchor.lastUsedAt) {
+        const lastUsedMs = Date.parse(anchor.lastUsedAt);
+        if (Number.isFinite(lastUsedMs) && nowMs - lastUsedMs > resumeTtlMs) {
+          mode = 'reset';
+          resumeDisabledReason = 'ttl_expired';
+        }
+      }
+    }
+
     const reuse = mode === 'reuse';
     session = {
       mode,
-      anchorNodeId: input.sameRoleAnchor.nodeId,
-      anchorNodeOrder: input.sameRoleAnchor.nodeOrder,
-      providerThreadId: reuse ? input.sameRoleAnchor.providerThreadId : undefined,
-      cacheReusePercent: reuse ? input.sameRoleAnchor.cacheReusePercent : undefined,
+      anchorNodeId: anchor.nodeId,
+      anchorNodeOrder: anchor.nodeOrder,
+      providerThreadId: reuse ? anchor.providerThreadId : undefined,
+      lastDeliveredAt: reuse ? anchor.lastDeliveredAt : undefined,
+      ...(resumeDisabledReason ? { resumeDisabledReason } : {}),
+      cacheReusePercent: reuse ? anchor.cacheReusePercent : undefined,
       windowPercent,
       windowTokens,
       windowLimit,
@@ -175,23 +267,24 @@ export function buildNodeContextPackage(
     };
   }
 
-  // Active general context vs queued constraints
-  const activeGeneral = input.generalEntries.filter((e) => e.status === 'active');
+  // Active general context vs queued constraints (exclude compacted & superseded)
+  // T13: Isolated nodes (e.g. reviewer) never inherit peer handoffs or mounted traces!
+  const activeGeneral = input.generalEntries.filter((e) => {
+    if (e.status !== 'active') return false;
+    if (isIsolated && e.kind === 'handoff') return false;
+    return true;
+  });
   const queuedConstraints = input.generalEntries.filter(
     (e) => e.status === 'queued_next',
   );
 
-  // Solidified documents: pinned, user attachments (sourceNodeId === null), or
-  // direct upstream docs are delivered in full; older docs are index-only.
+  // Solidified documents: pinned or direct upstream docs (or contextMode='full') are
+  // delivered in full; unpinned attachments & older docs downgrade to index-only (T10).
   const documents: ContextDocEntry[] = input.allLatestDocs.map((doc) => {
     const isDirectUpstream =
       input.previousNodeId !== null && doc.sourceNodeId === input.previousNodeId;
-    const isAttachment = doc.sourceNodeId === null;
     const delivery: 'full' | 'index' =
-      doc.pinned ||
-      isAttachment ||
-      isDirectUpstream ||
-      input.contextMode === 'full'
+      doc.pinned || isDirectUpstream || input.contextMode === 'full'
         ? 'full'
         : 'index';
     return {
@@ -203,16 +296,28 @@ export function buildNodeContextPackage(
       pinned: doc.pinned,
       summary: doc.summary,
       delivery,
+      ...(doc.filePath ? { filePath: doc.filePath } : {}),
+      ...(doc.sha256 ? { sha256: doc.sha256 } : {}),
+      ...(doc.createdAt ? { createdAt: doc.createdAt } : {}),
       ...(delivery === 'full' ? { content: doc.content } : {}),
     };
   });
 
-  // Sort pinned docs first for deterministic stable prompt prefix (KV cache friendly)
-  documents.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+  // Deterministic stable prefix sort: pinned first, then docKey lexicographical (KV cache friendly)
+  documents.sort((a, b) => {
+    const pinDiff = Number(b.pinned) - Number(a.pinned);
+    if (pinDiff !== 0) return pinDiff;
+    return a.docKey.localeCompare(b.docKey);
+  });
 
   // Private traces and historical archives are strictly isolated unless mounted=true
-  const mountedArchives = input.archives.filter((a) => a.mounted);
-  const isolatedArchives = input.archives.filter((a) => !a.mounted);
+  // T13: Isolated nodes never inject mounted archives from peer nodes either
+  const mountedArchives = isIsolated
+    ? []
+    : input.archives.filter((a) => a.mounted);
+  const isolatedArchives = isIsolated
+    ? [...input.archives]
+    : input.archives.filter((a) => !a.mounted);
 
   return {
     runId: input.runId,
@@ -232,9 +337,65 @@ export function buildNodeContextPackage(
   };
 }
 
+function renderIndexLine(d: ContextDocEntry): string {
+  const meta: string[] = [`${d.docKey} v${d.version}`];
+  if (d.filePath) meta.push(`path: \`${d.filePath}\``);
+  if (d.sha256) meta.push(`sha256: \`${d.sha256.slice(0, 12)}\``);
+  return `- **${d.title}** (${meta.join(', ')})：${d.summary}`;
+}
+
+function renderOutputContract(input: {
+  pkg: NodeContextPackage;
+  overridePrompt?: string;
+  docKey?: string;
+  expectedDoc?: string;
+  readOnlyWorkspace?: boolean;
+}): string {
+  const { pkg, overridePrompt, docKey, expectedDoc, readOnlyWorkspace } = input;
+  const nodeDirectives: string[] = [
+    `# 当前节点任务：${pkg.nodeName} (${pkg.nodeId})`,
+  ];
+  if (overridePrompt?.trim()) {
+    nodeDirectives.push(`## 节点补充指令\n${overridePrompt.trim()}`);
+  }
+  if (docKey) {
+    const lines = readOnlyWorkspace
+      ? [
+          '## 输出契约（Tekon 只读模式）',
+          '- 当前节点处于只读沙箱模式：Write / Edit / NotebookEdit 工具已由 Tekon 禁用以保护仓库源码，请勿尝试写文件或通过 Bash 重定向写文件。',
+          `- 请直接输出本节点的完整固化文档正文（${expectedDoc ?? docKey}，纯 Markdown），Tekon 运行时会自动将其落盘固化为 \`${docKey}.md\`。`,
+          '- 请在回复末尾单独附带一个 `tekon-handoff` 专用围栏代码块作为下游交接摘要，格式为：',
+          '```tekon-handoff',
+          '{"summary":"≤500字核心结论与风险","docTitle":"文档标题","docSummary":"一句话摘要"}',
+          '```',
+          '- 运行时仅会解析并剥离末尾的 `tekon-handoff` 代码块，不会修改正文中的普通 `json` 代码块；请务必提供实际文档正文，不要只输出交接块。',
+          '- 切勿在文档或输出中写入任何真实密钥、Token 或凭据。',
+        ]
+      : [
+          '## 输出契约（Tekon Artifact Protocol）',
+          `- 请将本节点的完整固化文档（${expectedDoc ?? docKey}）写入 \`$TEKON_OUTPUT_DIR/${docKey}.md\`（纯 Markdown）。`,
+          '- 请将面向下游节点的精炼交接摘要写入 `$TEKON_OUTPUT_DIR/handoff.json`，格式为：`{"summary":"≤500字核心结论与风险","docTitle":"文档标题","docSummary":"一句话摘要"}`。',
+          '- 切勿在文档或输出中写入任何真实密钥、Token 或凭据。',
+        ];
+    nodeDirectives.push(lines.join('\n'));
+  } else {
+    nodeDirectives.push(
+      readOnlyWorkspace
+        ? '## 输出契约（Tekon 只读模式）\n- 当前节点处于只读沙箱模式（Write/Edit 已禁用），请勿写文件，直接输出结构化清晰结论即可；如需指定下游交接摘要，可在末尾附带 `tekon-handoff` 代码块。'
+        : '## 输出契约\n- 请直接输出结构化清晰结论，并可将精炼交接摘要写入 `$TEKON_OUTPUT_DIR/handoff.json`。',
+    );
+  }
+  return nodeDirectives.join('\n\n');
+}
+
 /**
  * Renders the exact prompt text sent to the AgentAdapter from `NodeContextPackage`.
- * Private isolated archives (`pkg.isolatedArchives`) are NEVER included.
+ * - When `pkg.session.mode === 'reuse'` with an active `providerThreadId`, emits a
+ *   **Delta Prompt** (only new/updated docs and entries since `lastDeliveredAt` +
+ *   current node directive) to avoid duplicating the entire prefix (T1).
+ * - Otherwise renders a deterministic, stable-prefix stateless prompt optimized
+ *   for provider prompt KV cache.
+ * - Private isolated archives (`pkg.isolatedArchives`) are NEVER included.
  */
 export function renderNodeContextPrompt(input: {
   pkg: NodeContextPackage;
@@ -242,8 +403,96 @@ export function renderNodeContextPrompt(input: {
   overridePrompt?: string;
   docKey?: string;
   expectedDoc?: string;
+  readOnlyWorkspace?: boolean;
 }): string {
-  const { pkg, systemPrompt, overridePrompt, docKey, expectedDoc } = input;
+  const { pkg, systemPrompt, overridePrompt, docKey, expectedDoc, readOnlyWorkspace } =
+    input;
+
+  const isDeltaReuse =
+    pkg.session.mode === 'reuse' && Boolean(pkg.session.providerThreadId);
+
+  if (isDeltaReuse) {
+    const sections: string[] = [];
+    const anchorTs = pkg.session.lastDeliveredAt
+      ? Date.parse(pkg.session.lastDeliveredAt)
+      : Number.NaN;
+    const isAfterAnchor = (ts?: string): boolean => {
+      if (!Number.isFinite(anchorTs)) return true;
+      if (!ts) return true;
+      const parsed = Date.parse(ts);
+      return !Number.isFinite(parsed) || parsed > anchorTs;
+    };
+
+    const deltaFullDocs = pkg.documents.filter(
+      (d) => d.delivery === 'full' && isAfterAnchor(d.createdAt),
+    );
+    const deltaIndexDocs = pkg.documents.filter(
+      (d) => d.delivery === 'index' && isAfterAnchor(d.createdAt),
+    );
+
+    if (deltaFullDocs.length > 0) {
+      sections.push(
+        `# 增量固化文档（自上次会话以来新增/更新）\n\n${deltaFullDocs
+          .map(
+            (d) =>
+              `## ${d.title} (${d.docKey} v${d.version}${d.pinned ? ' · Pin' : ''})\n\n${d.content ?? d.summary}`,
+          )
+          .join('\n\n---\n\n')}`,
+      );
+    }
+
+    if (deltaIndexDocs.length > 0) {
+      sections.push(
+        `# 增量文档索引（按需参考）\n\n${deltaIndexDocs.map(renderIndexLine).join('\n')}`,
+      );
+    }
+
+    const deltaGeneral = pkg.generalEntries.filter(
+      (e) => e.kind !== 'goal' && isAfterAnchor(e.createdAt),
+    );
+    if (deltaGeneral.length > 0) {
+      const labelMap: Record<ContextGeneralEntry['kind'], string> = {
+        goal: '目标',
+        handoff: '上游交接摘要',
+        constraint: '用户补充约束',
+        rework_feedback: '打回修改意见',
+        compaction_summary: '历史里程碑压缩摘要',
+        followup: '后续追问',
+      };
+      sections.push(
+        `# 增量通用上下文\n\n${deltaGeneral
+          .map(
+            (e) =>
+              `### ${labelMap[e.kind]}${e.nodeId ? ` (${e.nodeId})` : ''}\n${e.content}`,
+          )
+          .join('\n\n')}`,
+      );
+    }
+
+    const deltaArchives = pkg.mountedArchives.filter((a) =>
+      isAfterAnchor(a.createdAt),
+    );
+    if (deltaArchives.length > 0) {
+      sections.push(
+        `# 新增挂载的历史归档\n\n${deltaArchives
+          .map((a) => `### ${a.title}\n${a.content ?? a.summary}`)
+          .join('\n\n')}`,
+      );
+    }
+
+    sections.push(
+      renderOutputContract({
+        pkg,
+        overridePrompt,
+        docKey,
+        expectedDoc,
+        readOnlyWorkspace,
+      }),
+    );
+
+    return sections.join('\n\n---\n\n');
+  }
+
   const sections: string[] = [];
 
   // 1. Stable prefix: Role system prompt
@@ -273,9 +522,7 @@ export function renderNodeContextPrompt(input: {
 
   if (indexDocs.length > 0) {
     sections.push(
-      `# 历史固化文档索引（按需参考）\n\n${indexDocs
-        .map((d) => `- **${d.title}** (${d.docKey} v${d.version})：${d.summary}`)
-        .join('\n')}`,
+      `# 历史固化文档索引（按需参考）\n\n${indexDocs.map(renderIndexLine).join('\n')}`,
     );
   }
 
@@ -292,7 +539,10 @@ export function renderNodeContextPrompt(input: {
     };
     sections.push(
       `# 通用上下文（沟通流）\n\n${nonGoalGeneral
-        .map((e) => `### ${labelMap[e.kind]}${e.nodeId ? ` (${e.nodeId})` : ''}\n${e.content}`)
+        .map(
+          (e) =>
+            `### ${labelMap[e.kind]}${e.nodeId ? ` (${e.nodeId})` : ''}\n${e.content}`,
+        )
         .join('\n\n')}`,
     );
   }
@@ -307,27 +557,15 @@ export function renderNodeContextPrompt(input: {
   }
 
   // 5. Current node task & slim Artifact Protocol
-  const nodeDirectives: string[] = [
-    `# 当前节点任务：${pkg.nodeName} (${pkg.nodeId})`,
-  ];
-  if (overridePrompt?.trim()) {
-    nodeDirectives.push(`## 节点补充指令\n${overridePrompt.trim()}`);
-  }
-  if (docKey) {
-    nodeDirectives.push(
-      [
-        '## 输出契约（Tekon Artifact Protocol）',
-        `- 请将本节点的完整固化文档（${expectedDoc ?? docKey}）写入 \`$TEKON_OUTPUT_DIR/${docKey}.md\`（纯 Markdown）。`,
-        '- 请将面向下游节点的精炼交接摘要写入 `$TEKON_OUTPUT_DIR/handoff.json`，格式为：`{"summary":"≤500字核心结论与风险","docTitle":"文档标题","docSummary":"一句话摘要"}`。',
-        '- 切勿在文档或输出中写入任何真实密钥、Token 或凭据。',
-      ].join('\n'),
-    );
-  } else {
-    nodeDirectives.push(
-      '## 输出契约\n- 请直接输出结构化清晰结论，并可将精炼交接摘要写入 `$TEKON_OUTPUT_DIR/handoff.json`。',
-    );
-  }
-  sections.push(nodeDirectives.join('\n\n'));
+  sections.push(
+    renderOutputContract({
+      pkg,
+      overridePrompt,
+      docKey,
+      expectedDoc,
+      readOnlyWorkspace,
+    }),
+  );
 
   return sections.join('\n\n---\n\n');
 }

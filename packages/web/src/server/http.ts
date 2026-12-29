@@ -251,7 +251,19 @@ async function handleRpc(input: {
   }
 
   try {
-    const body = (await readJson(input.request)) as {
+    // MF-3: Unauthenticated requests stay strictly capped at 1 MB; authenticated local
+    // session requests allow up to 20 MB so Web handoff.submit can upload screenshots/logs.
+    const tokenHeader = input.request.headers['x-session-token'];
+    let bodyLimit = MAX_BODY_SIZE;
+    if (typeof tokenHeader === 'string' && tokenHeader.length > 0) {
+      try {
+        assertSessionTokenFromFile(input.sessionPath, tokenHeader);
+        bodyLimit = MAX_AUTHENTICATED_BODY_SIZE;
+      } catch {
+        // Keep strict 1 MB cap for invalid tokens
+      }
+    }
+    const body = (await readJson(input.request, bodyLimit)) as {
       path?: unknown;
       input?: unknown;
     };
@@ -292,7 +304,8 @@ async function handleRpc(input: {
   }
 }
 
-const MAX_BODY_SIZE = 1024 * 1024; // 1MB
+const MAX_BODY_SIZE = 1024 * 1024; // 1MB (unauthenticated / default)
+const MAX_AUTHENTICATED_BODY_SIZE = 20 * 1024 * 1024; // 20MB (authenticated session binary evidence uploads)
 
 /**
  * Match `GET /api/sessions/:sessionId/events` and return the decoded
@@ -458,13 +471,16 @@ async function handleWorkspaceSummarySseRoute(input: {
   }
 }
 
-async function readJson(request: IncomingMessage): Promise<unknown> {
+async function readJson(
+  request: IncomingMessage,
+  maxBytes = MAX_BODY_SIZE,
+): Promise<unknown> {
   const chunks: Buffer[] = [];
   let totalSize = 0;
   for await (const chunk of request) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     totalSize += buf.length;
-    if (totalSize > MAX_BODY_SIZE) {
+    if (totalSize > maxBytes) {
       throw new ApiError('BAD_REQUEST', 'Request body too large');
     }
     chunks.push(buf);

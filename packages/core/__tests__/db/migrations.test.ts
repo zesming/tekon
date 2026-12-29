@@ -78,9 +78,13 @@ describe('database migrations', () => {
     expect(tables).toEqual([
       'artifacts',
       'audit_events',
+      'blueprint_versions',
       'context_archives',
       'delivery_pull_requests',
       'demands',
+      'evidence_items',
+      'execution_attempts',
+      'external_tasks',
       'follow_up_turns',
       'gate_results',
       'human_decisions',
@@ -89,6 +93,7 @@ describe('database migrations', () => {
       'phases',
       'projection_checkpoints',
       'projects',
+      'provider_invocations',
       'role_runs',
       'role_sessions',
       'run_admissions',
@@ -150,7 +155,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(8);
+    expect(versions[0].version).toBe(9);
 
     db.close();
   });
@@ -182,7 +187,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(8);
+    expect(versions[0].version).toBe(9);
 
     db.close();
   });
@@ -320,7 +325,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(8);
+    expect(versions[0].version).toBe(9);
 
     db.close();
   });

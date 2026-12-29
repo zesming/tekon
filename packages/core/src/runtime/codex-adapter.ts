@@ -12,13 +12,17 @@ import { CODEX_PROFILE_NAME } from '../config/tekon-config.js';
 import type { AgentAdapterConfig } from '../types/config.js';
 import type { Artifact, CommandInvocation } from '../types/domain.js';
 import type { CommandGateway } from './command-gateway.js';
-import { classifyProviderFailure } from './provider-diagnostics.js';
+import {
+  classifyProviderFailure,
+  readTail,
+} from './provider-diagnostics.js';
 import type { AgentAdapter } from './agent-adapter.js';
 import type { RoleProviderOverrides } from './agent-adapter.js';
 import { assertSafeProviderOverrideValue } from '../role/override-safety.js';
 import { assertAgentProviderCapabilities } from './agent-adapter.js';
 import {
   ingestGeneralNodeOutput,
+  isSessionNotFoundFailure,
   parseProviderStdout,
 } from './general-output.js';
 import {
@@ -87,6 +91,7 @@ export function buildCodexCommand(
     prompt: string;
     runContext?: { nodeId: string; runId: string };
     resumeThreadId?: string;
+    readOnlyWorkspace?: boolean;
   },
   providerOverrides?: RoleProviderOverrides,
 ): BuiltCodexCommand {
@@ -106,11 +111,15 @@ export function buildCodexCommand(
     assertSafeProviderOverrideValue('model', input.resumeThreadId);
     resumeArgs.push('resume', input.resumeThreadId);
   }
+  const nonRealSandboxArgs = input.readOnlyWorkspace
+    ? (['--sandbox', 'read-only', '--ask-for-approval', 'on-request'] as const)
+    : CONTROLLED_CODEX_GLOBAL_ARGS;
   const args = isRealCodexCommand
     ? [
         ...controlledCodexGlobalArgs(config, {
           artifactOutputDir: input.artifactOutputDir,
           runContext: input.runContext,
+          readOnlyWorkspace: input.readOnlyWorkspace,
         }),
         CODEX_EXEC_SUBCOMMAND,
         ...resumeArgs,
@@ -123,7 +132,7 @@ export function buildCodexCommand(
         CODEX_EXEC_SUBCOMMAND,
         ...resumeArgs,
         ...jsonArgs,
-        ...CONTROLLED_CODEX_GLOBAL_ARGS,
+        ...nonRealSandboxArgs,
         ...overrideArgs,
       ];
 
@@ -150,17 +159,21 @@ export function createCodexAdapter(
     async runAgent(input) {
       const startedAt = Date.now();
       const manifestPath = join(input.outputDir, 'artifact-manifest.json');
-      const executeOnce = async (resumeThreadId?: string) => {
+      const executeOnce = async (
+        resumeThreadId?: string,
+        promptOverride?: string,
+      ) => {
         const command = buildCodexCommand(
           config,
           {
             artifactOutputDir: input.outputDir,
-            prompt: input.prompt,
+            prompt: promptOverride ?? input.prompt,
             runContext: {
               nodeId: input.runContext.nodeId,
               runId: input.runContext.runId,
             },
             resumeThreadId,
+            readOnlyWorkspace: input.readOnlyWorkspace,
           },
           input.providerOverrides,
         );
@@ -192,14 +205,34 @@ export function createCodexAdapter(
       let sessionResumeFallback = false;
       let { command, result } = await executeOnce(input.resumeThreadId);
 
+      let parsedStdout =
+        result.status === 'executed'
+          ? parseProviderStdout('codex', result.stdoutPath)
+          : undefined;
+
+      // T3 + MF-05: Only fall back to stateless invocation when the failure
+      // explicitly indicates a missing/expired session/thread from stderr or
+      // structured protocolError (covering exit-0 protocol errors too).
       if (
         input.resumeThreadId &&
         !input.signal?.aborted &&
-        (result.status !== 'executed' ||
-          (result.exitCode !== 0 && !result.timedOut))
+        result.status === 'executed' &&
+        !result.timedOut &&
+        (result.exitCode !== 0 || Boolean(parsedStdout?.protocolError)) &&
+        isSessionNotFoundFailure(
+          readTail(result.stderrPath) ?? '',
+          parsedStdout?.protocolError,
+        )
       ) {
         sessionResumeFallback = true;
-        ({ command, result } = await executeOnce(undefined));
+        ({ command, result } = await executeOnce(
+          undefined,
+          input.fallbackPrompt ?? input.prompt,
+        ));
+        parsedStdout =
+          result.status === 'executed'
+            ? parseProviderStdout('codex', result.stdoutPath)
+            : undefined;
       }
 
       if (result.status !== 'executed') {
@@ -231,7 +264,47 @@ export function createCodexAdapter(
             })
           : undefined;
 
-      const parsedStdout = parseProviderStdout('codex', result.stdoutPath);
+      const resolvedStdout = parsedStdout ?? {};
+
+      // MF-04: Always fail on structured Codex protocolError (`type: "error"` /
+      // `type: "turn.failed"`) even when exitCode === 0 (including after retry).
+      if (
+        result.exitCode === 0 &&
+        !result.timedOut &&
+        resolvedStdout.protocolError
+      ) {
+        return {
+          provider: 'codex',
+          exitCode: 1,
+          durationMs: result.durationMs,
+          outputFiles: [result.stdoutPath, result.stderrPath],
+          timedOut: result.timedOut,
+          ...(sessionResumeFallback ? { sessionResumeFallback: true } : {}),
+          diagnostic: classifyProviderFailure({
+            provider: 'codex',
+            command: command.tool,
+            result,
+            protocolError: resolvedStdout.protocolError,
+          }),
+        };
+      }
+
+      // MF-09: Read-only nodes MUST NEVER enter manifest ingestion or flip
+      // non-zero exit / timeout into success.
+      if (input.readOnlyWorkspace && (result.exitCode !== 0 || result.timedOut)) {
+        return {
+          provider: 'codex',
+          exitCode: result.exitCode === 0 ? 1 : result.exitCode,
+          durationMs: result.durationMs,
+          outputFiles: [result.stdoutPath, result.stderrPath],
+          artifacts: [],
+          ...(sessionResumeFallback ? { sessionResumeFallback: true } : {}),
+          cancelled: Boolean(input.signal?.aborted),
+          timedOut: result.timedOut,
+          ...(processFailure ? { diagnostic: processFailure } : {}),
+        };
+      }
+
       let artifacts: Artifact[] = [];
       let artifactOutputFiles: string[] = [];
       let handoffBrief: string | undefined;
@@ -240,20 +313,38 @@ export function createCodexAdapter(
       const hasNonZeroExitCode =
         typeof result.exitCode === 'number' && result.exitCode !== 0;
       const shouldTryArtifactIngestion =
-        result.exitCode === 0 || result.timedOut || hasNonZeroExitCode;
+        !input.readOnlyWorkspace &&
+        (result.exitCode === 0 || result.timedOut || hasNonZeroExitCode);
 
       if (
         result.exitCode === 0 &&
-        input.allowGeneralFallback &&
-        !existsSync(manifestPath)
+        (input.readOnlyWorkspace ||
+          (input.allowGeneralFallback && !existsSync(manifestPath)))
       ) {
         const ingested = await ingestGeneralNodeOutput({
           runInput: input,
-          assistantText: parsedStdout.assistantText,
+          assistantText: resolvedStdout.assistantText,
         });
         artifacts = ingested.artifacts;
         artifactOutputFiles = artifacts.map((a) => a.path);
         handoffBrief = ingested.handoffBrief;
+        if (ingested.missingDocumentBody) {
+          const diagnostic = createMissingRequiredArtifactsDiagnostic({
+            required: input.requiredArtifactTypes,
+            artifacts,
+          });
+          if (diagnostic) {
+            return {
+              provider: 'codex',
+              exitCode: 1,
+              durationMs: result.durationMs,
+              outputFiles: [result.stdoutPath, result.stderrPath],
+              artifacts,
+              timedOut: result.timedOut,
+              diagnostic,
+            };
+          }
+        }
       } else if (shouldTryArtifactIngestion && input.artifactStore) {
         try {
           artifacts = await ingestAgentManifestArtifacts({
@@ -296,10 +387,13 @@ export function createCodexAdapter(
             artifacts,
           });
       const hasCompleteRequiredArtifacts =
-        requiredArtifactTypes.length > 0 && missingRequiredTypes.length === 0;
+        !input.readOnlyWorkspace &&
+        requiredArtifactTypes.length > 0 &&
+        missingRequiredArtifactTypes(requiredArtifactTypes, artifacts).length === 0;
       if (
         (result.timedOut || hasNonZeroExitCode) &&
         !artifactIngestionFailed &&
+        !resolvedStdout.protocolError &&
         hasCompleteRequiredArtifacts
       ) {
         return {
@@ -312,14 +406,14 @@ export function createCodexAdapter(
             ...artifactOutputFiles,
           ],
           artifacts,
-          ...(parsedStdout.assistantText
-            ? { assistantText: parsedStdout.assistantText }
+          ...(resolvedStdout.assistantText
+            ? { assistantText: resolvedStdout.assistantText }
             : {}),
-          ...(parsedStdout.providerThreadId
-            ? { providerThreadId: parsedStdout.providerThreadId }
+          ...(resolvedStdout.providerThreadId
+            ? { providerThreadId: resolvedStdout.providerThreadId }
             : {}),
-          ...(parsedStdout.tokenUsage
-            ? { tokenUsage: parsedStdout.tokenUsage }
+          ...(resolvedStdout.tokenUsage
+            ? { tokenUsage: resolvedStdout.tokenUsage }
             : {}),
           ...(handoffBrief ? { handoffBrief } : {}),
           ...(sessionResumeFallback ? { sessionResumeFallback: true } : {}),
@@ -355,14 +449,14 @@ export function createCodexAdapter(
           ...artifactOutputFiles,
         ],
         artifacts,
-        ...(parsedStdout.assistantText
-          ? { assistantText: parsedStdout.assistantText }
+        ...(resolvedStdout.assistantText
+          ? { assistantText: resolvedStdout.assistantText }
           : {}),
-        ...(parsedStdout.providerThreadId
-          ? { providerThreadId: parsedStdout.providerThreadId }
+        ...(resolvedStdout.providerThreadId
+          ? { providerThreadId: resolvedStdout.providerThreadId }
           : {}),
-        ...(parsedStdout.tokenUsage
-          ? { tokenUsage: parsedStdout.tokenUsage }
+        ...(resolvedStdout.tokenUsage
+          ? { tokenUsage: resolvedStdout.tokenUsage }
           : {}),
         ...(handoffBrief ? { handoffBrief } : {}),
         ...(sessionResumeFallback ? { sessionResumeFallback: true } : {}),
@@ -403,6 +497,7 @@ function controlledCodexGlobalArgs(
   input: {
     artifactOutputDir?: string;
     runContext?: { nodeId: string; runId: string };
+    readOnlyWorkspace?: boolean;
   },
 ): string[] {
   const profileArgs = config.profile
@@ -413,9 +508,12 @@ function controlledCodexGlobalArgs(
     input.artifactOutputDir,
     input.runContext,
   );
+  const sandboxArgs = input.readOnlyWorkspace
+    ? (['--sandbox', 'read-only', '--ask-for-approval', 'on-request'] as const)
+    : CONTROLLED_CODEX_GLOBAL_ARGS;
   return [
     ...profileArgs,
-    ...CONTROLLED_CODEX_GLOBAL_ARGS,
+    ...sandboxArgs,
     '--add-dir',
     outputDir,
   ];

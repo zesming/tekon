@@ -1,6 +1,7 @@
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -208,6 +209,273 @@ describe('context-manager and artifact-store security invariants', () => {
           { name: 'creds.env', content: 'GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef1234' },
         ]),
       ).rejects.toThrow(/ATTACHMENT_SECRET_DETECTED/u);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('P0-A context hygiene: stateless auto default, delta prompt on eligible reuse, worktree disables resume, unpinned attachment downgrades to index with path+sha256, isolated filters peer handoffs & mounted archives, supersede hides reworked entries, and auto compaction recalculates real windowTokens', async () => {
+    const { repoPath, db, writeQueue } = makeRepo();
+    try {
+      const repos = createRepositories(db, writeQueue);
+      const store = createArtifactStore({ repoPath, repositories: repos });
+      const ctx = createContextManager({ db, writeQueue, repoPath });
+      const now = new Date().toISOString();
+
+      db.prepare(`insert into demands (id, title, body, created_at) values ('d1', 'T', 'Goal', ?)`).run(now);
+      db.prepare(`insert into projects (id, name, repo_path, created_at) values ('p1', 'repo', ?, ?)`).run(repoPath, now);
+      db.prepare(`insert into workflow_instances (id, project_id, demand_id, status, created_at, updated_at) values ('r1', 'p1', 'd1', 'running', ?, ?)`).run(now, now);
+      db.prepare(`insert into phases (id, run_id, name, status, phase_order, created_at, updated_at) values ('ph1', 'r1', 'main', 'running', 0, ?, ?)`).run(now, now);
+      const insertNode = db.prepare(
+        `insert into nodes (id, run_id, phase_id, role, status, workspace, inputs, outputs, gates, dependencies, node_order, name, resolved_driver, resolved_model, resolved_effort, context_mode, created_at, updated_at)
+         values (?, 'r1', 'ph1', ?, 'passed', ?, '[]', '[]', '[]', '[]', ?, ?, 'claude-code', 'claude-sonnet-4-6', 'default', ?, ?, ?)`,
+      );
+      insertNode.run('n1', 'explorer', 'none', 0, '调研', 'auto', now, now);
+      insertNode.run('n2', 'designer', 'none', 1, '初稿', 'auto', now, now);
+      insertNode.run('n3', 'reviewer', 'none', 2, '评审', 'isolated', now, now);
+      insertNode.run('n4', 'designer', 'none', 3, '终稿', 'reuse', now, now);
+      insertNode.run('n5', 'designer', 'worktree', 4, '编码', 'reuse', now, now);
+
+      await ctx.appendGeneralEntry({ runId: 'r1', kind: 'goal', content: '核心任务目标' });
+      const h1 = await ctx.appendGeneralEntry({ runId: 'r1', nodeId: 'n1', kind: 'handoff', content: '来自 explorer 的交接摘要' });
+      const h2 = await ctx.appendGeneralEntry({ runId: 'r1', nodeId: 'n2', kind: 'handoff', content: '来自 designer 的交接摘要' });
+      const [att] = await ctx.addTaskAttachments('r1', [{ name: 'spec.md', content: '附件规范正文' }]);
+      const doc1 = await store.writeArtifact({
+        runId: 'r1',
+        nodeId: 'n1',
+        type: 'research',
+        docKey: 'research',
+        title: '调研文档',
+        content: '详细调研内容',
+      });
+
+      // T10: Unpinning an attachment downgrades delivery from 'full' to 'index'
+      const unpinned = await ctx.toggleDocumentPin('r1', att!.id);
+      expect(unpinned.pinned).toBe(false);
+      const pkgN2 = ctx.inspectNodeContext({ runId: 'r1', nodeId: 'n2' });
+      const attDoc = pkgN2.documents.find((d) => d.docKey === att!.docKey);
+      expect(attDoc?.delivery).toBe('index');
+      expect(attDoc?.filePath).toContain('.tekon/runs/r1/attachments/');
+      expect(attDoc?.sha256).toBeTruthy();
+
+      // T11: Index docs render relative file path & sha256 prefix
+      const promptN2 = renderNodeContextPrompt({ pkg: pkgN2, systemPrompt: '设计系统' });
+      expect(promptN2).toContain(attDoc!.filePath!);
+      expect(promptN2).toContain(attDoc!.sha256!.slice(0, 12));
+
+      // T13: Isolated reviewer does NOT see peer handoffs or mounted archives
+      const arc = await ctx.recordArchive({
+        runId: 'r1',
+        nodeId: 'n1',
+        kind: 'private_trace',
+        title: '私有过程',
+        summary: '过程摘要',
+        content: 'SECRET_EXPLORER_TRACE',
+      });
+      await ctx.toggleArchiveMount('r1', arc.id);
+      const pkgReviewer = ctx.inspectNodeContext({ runId: 'r1', nodeId: 'n3' });
+      expect(pkgReviewer.session.mode).toBe('isolated');
+      expect(pkgReviewer.generalEntries.some((e) => e.kind === 'handoff')).toBe(false);
+      expect(pkgReviewer.mountedArchives).toHaveLength(0);
+      const promptReviewer = renderNodeContextPrompt({ pkg: pkgReviewer, systemPrompt: '独立评审' });
+      expect(promptReviewer).not.toContain('来自 explorer 的交接摘要');
+      expect(promptReviewer).not.toContain('SECRET_EXPLORER_TRACE');
+
+      // T1: auto defaults to stateless ('reset'), while explicit reuse with fresh matchKey uses delta prompt
+      const autoPkg = buildNodeContextPackage({
+        runId: 'r1',
+        nodeId: 'n_auto',
+        nodeName: '自动节点',
+        nodeIndex: 2,
+        previousNodeId: 'n2',
+        roleId: 'designer',
+        driver: 'claude-code',
+        model: 'claude-sonnet-4-6',
+        effort: 'default',
+        contextMode: 'auto',
+        roleIsolated: false,
+        sameRoleAnchor: {
+          nodeId: 'n2',
+          nodeOrder: 2,
+          providerThreadId: 'th_live',
+          reuseMode: 'reuse',
+          lastUsedAt: now,
+          windowTokens: 1000,
+          windowLimit: 200_000,
+        },
+        generalEntries: [],
+        allLatestDocs: [],
+        archives: [],
+      });
+      expect(autoPkg.session.mode).toBe('reset');
+      expect(autoPkg.session.providerThreadId).toBeUndefined();
+
+      // T1 Delta prompt: when reuse is eligible, do NOT re-send full systemPrompt / goal / old entries before lastDeliveredAt
+      const oldTime = new Date(Date.now() - 30_000).toISOString();
+      const newTime = new Date(Date.now() - 5_000).toISOString();
+      const reusePkg = buildNodeContextPackage({
+        runId: 'r1',
+        nodeId: 'n4',
+        nodeName: '终稿',
+        nodeIndex: 3,
+        previousNodeId: 'n3',
+        roleId: 'designer',
+        driver: 'claude-code',
+        model: 'claude-sonnet-4-6',
+        effort: 'default',
+        workspaceMode: 'none',
+        systemPromptHash: 'hash_v1',
+        contextMode: 'reuse',
+        roleIsolated: false,
+        sameRoleAnchor: {
+          nodeId: 'n2',
+          nodeOrder: 2,
+          providerThreadId: 'th_live',
+          reuseMode: 'reuse',
+          matchKey: 'claude-code|claude-sonnet-4-6|default|hash_v1|none',
+          lastUsedAt: oldTime,
+          lastDeliveredAt: oldTime,
+          windowTokens: 1000,
+          windowLimit: 200_000,
+        },
+        generalEntries: [
+          { id: 'g1', nodeId: null, kind: 'goal', content: 'OLD_GOAL_ALREADY_SENT', status: 'active', createdAt: new Date(Date.now() - 60_000).toISOString() },
+          { id: 'c_new', nodeId: null, kind: 'constraint', content: 'NEW_DELTA_CONSTRAINT', status: 'active', createdAt: newTime },
+        ],
+        allLatestDocs: [
+          { id: 'd_old', docKey: 'research', title: '旧文档', version: 1, sourceNodeId: 'n1', pinned: true, summary: 's', content: 'OLD_DOC_BODY', createdAt: new Date(Date.now() - 60_000).toISOString() },
+          { id: 'd_new', docKey: 'review-notes', title: '新评审', version: 1, sourceNodeId: 'n3', pinned: false, summary: 'review', content: 'NEW_REVIEW_BODY', createdAt: newTime },
+        ],
+        archives: [],
+      });
+      expect(reusePkg.session.mode).toBe('reuse');
+      expect(reusePkg.session.providerThreadId).toBe('th_live');
+      const deltaPrompt = renderNodeContextPrompt({ pkg: reusePkg, systemPrompt: 'SYSTEM_PROMPT_ONCE' });
+      expect(deltaPrompt).not.toContain('SYSTEM_PROMPT_ONCE');
+      expect(deltaPrompt).not.toContain('OLD_GOAL_ALREADY_SENT');
+      expect(deltaPrompt).not.toContain('OLD_DOC_BODY');
+      expect(deltaPrompt).toContain('NEW_DELTA_CONSTRAINT');
+      expect(deltaPrompt).toContain('NEW_REVIEW_BODY');
+
+      // T1 TTL expired (> 5m) or T2 worktree disables resume
+      const expiredPkg = buildNodeContextPackage({
+        runId: 'r1',
+        nodeId: 'n4',
+        nodeName: '终稿',
+        nodeIndex: 3,
+        previousNodeId: 'n3',
+        roleId: 'designer',
+        driver: 'claude-code',
+        model: 'claude-sonnet-4-6',
+        effort: 'default',
+        workspaceMode: 'none',
+        systemPromptHash: 'hash_v1',
+        contextMode: 'reuse',
+        roleIsolated: false,
+        sameRoleAnchor: {
+          nodeId: 'n2',
+          nodeOrder: 2,
+          providerThreadId: 'th_expired',
+          reuseMode: 'reuse',
+          matchKey: 'claude-code|claude-sonnet-4-6|default|hash_v1|none',
+          lastUsedAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+          windowTokens: 1000,
+          windowLimit: 200_000,
+        },
+        generalEntries: [],
+        allLatestDocs: [],
+        archives: [],
+      });
+      expect(expiredPkg.session.mode).toBe('reset');
+      expect(expiredPkg.session.providerThreadId).toBeUndefined();
+
+      const worktreePkg = buildNodeContextPackage({
+        runId: 'r1',
+        nodeId: 'n5',
+        nodeName: '编码',
+        nodeIndex: 4,
+        previousNodeId: 'n4',
+        roleId: 'designer',
+        driver: 'claude-code',
+        model: 'claude-sonnet-4-6',
+        effort: 'default',
+        workspaceMode: 'worktree',
+        systemPromptHash: 'hash_v1',
+        contextMode: 'reuse',
+        roleIsolated: false,
+        sameRoleAnchor: {
+          nodeId: 'n2',
+          nodeOrder: 2,
+          providerThreadId: 'th_wt',
+          reuseMode: 'reuse',
+          matchKey: 'claude-code|claude-sonnet-4-6|default|hash_v1|worktree',
+          lastUsedAt: now,
+          windowTokens: 1000,
+          windowLimit: 200_000,
+        },
+        generalEntries: [],
+        allLatestDocs: [],
+        archives: [],
+      });
+      expect(worktreePkg.session.mode).toBe('reset');
+      expect(worktreePkg.session.providerThreadId).toBeUndefined();
+
+      // T12: supersedeEntriesForNodes hides superseded handoffs from listGeneralEntries
+      expect(h1.id).toBeTruthy();
+      expect(h2.id).toBeTruthy();
+      expect(doc1.id).toBeTruthy();
+      const superseded = await ctx.supersedeEntriesForNodes('r1', ['n2']);
+      expect(superseded).toBe(1);
+      expect(ctx.listGeneralEntries('r1').some((e) => e.id === h2.id)).toBe(false);
+      expect(ctx.listGeneralEntries('r1', { includeSuperseded: true }).some((e) => e.id === h2.id && e.status === 'superseded')).toBe(true);
+
+      // T9: structured compaction preserves multi-line details + auto-compacts when threshold exceeded
+      await ctx.appendGeneralEntry({ runId: 'r1', kind: 'constraint', content: '约束一\n第二行关键细节\n第三行风险' });
+      await ctx.appendGeneralEntry({ runId: 'r1', kind: 'constraint', content: '约束二' });
+      await ctx.appendGeneralEntry({ runId: 'r1', kind: 'constraint', content: '约束三' });
+      await ctx.upsertRoleSession({
+        runId: 'r1',
+        roleId: 'designer',
+        driver: 'claude-code',
+        windowTokens: 170_000,
+        windowLimit: 200_000,
+      });
+      const autoCompact = await ctx.maybeAutoCompact('r1');
+      expect(autoCompact.triggered).toBe(true);
+      expect(autoCompact.compactedCount).toBeGreaterThan(0);
+      const summaryEntry = ctx.listGeneralEntries('r1').find((e) => e.kind === 'compaction_summary');
+      expect(summaryEntry?.content).toContain('第二行关键细节');
+      // windowTokens recalculated from actual remaining active content, NOT 170000 * 0.4 = 68000!
+      const rsAfter = ctx.getRoleSession('r1', 'designer');
+      expect(rsAfter!.windowTokens).toBeLessThan(10_000);
+
+      // Read-only workspace prompt contract must NOT ask the agent to write files to $TEKON_OUTPUT_DIR,
+      // uses dedicated ```tekon-handoff fence, and built-in role prompts do not contradict it (MF-06/MF-08)
+      const builtInRolesRoot = resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        '..',
+        '..',
+        '..',
+        '..',
+        'roles',
+      );
+      for (const roleName of ['explorer', 'designer', 'coder']) {
+        const roleSystemPrompt = readFileSync(
+          join(builtInRolesRoot, roleName, 'system.md'),
+          'utf8',
+        );
+        const roPrompt = renderNodeContextPrompt({
+          pkg: worktreePkg,
+          systemPrompt: roleSystemPrompt,
+          docKey: 'analysis',
+          expectedDoc: '分析报告',
+          readOnlyWorkspace: true,
+        });
+        expect(roPrompt).toContain('只读沙箱模式');
+        expect(roPrompt).toContain('```tekon-handoff');
+        expect(roPrompt).not.toContain('TEKON_OUTPUT_DIR');
+        expect(roPrompt).not.toContain('handoff.json');
+      }
     } finally {
       db.close();
     }

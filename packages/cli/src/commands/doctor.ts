@@ -3,8 +3,6 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import {
-  buildClaudeProviderEnv,
-  buildCodexProviderEnv,
   loadRepoProfile,
   probeProvider,
   readTekonConfig,
@@ -21,16 +19,18 @@ import { formatAuthKind } from '../lib/run-outcome.js';
 import { loadWorkflowByName, nodeRoleCommandPolicy } from '../lib/utils.js';
 import { gateCommandStatus } from './workflow.js';
 
-const PROVIDERS: ProbedProvider[] = ['claude-code', 'codex'];
+const PROVIDERS: ProbedProvider[] = ['claude-code', 'codex', 'agy'];
 
 const INSTALL_HINT: Record<ProbedProvider, string> = {
   'claude-code': '安装 Claude Code（claude 命令），并确认启动 Tekon 的终端里能执行它',
   codex: '安装 Codex CLI（codex 命令），并确认启动 Tekon 的终端里能执行它',
+  agy: '安装 Antigravity Desktop（agy 命令），并确认启动 Tekon 的终端里能执行它',
 };
 
 const LOGIN_HINT: Record<ProbedProvider, string> = {
   'claude-code': '执行 claude auth login（或在 claude 里输入 /login），或在启动 Tekon 的环境里配置 ANTHROPIC_API_KEY',
   codex: '执行 codex login，或在启动 Tekon 的环境里配置 OPENAI_API_KEY',
+  agy: '执行 agy login 完成 Antigravity 登录',
 };
 
 /**
@@ -70,12 +70,18 @@ export async function commandDoctor(argv: string[], io: CliIO): Promise<number> 
   const defaultAgent = resolveDefaultAgent(config);
 
   lines.push('', 'Provider:');
-  for (const provider of PROVIDERS) {
-    const passthroughEnv = config.providers?.[provider]?.passthroughEnv ?? [];
-    const env = provider === 'claude-code'
-      ? buildClaudeProviderEnv(process.env, passthroughEnv)
-      : buildCodexProviderEnv(process.env, passthroughEnv);
-    const probe = await probeProvider(provider, { env, includeVersion: true });
+  const probeResults = await Promise.all(
+    PROVIDERS.map(async (provider) => {
+      const passthroughEnv = config.providers?.[provider]?.passthroughEnv ?? [];
+      const probe = await probeProvider(provider, {
+        env: process.env,
+        passthroughEnv,
+        includeVersion: true,
+      });
+      return { provider, passthroughEnv, probe };
+    }),
+  );
+  for (const { provider, passthroughEnv, probe } of probeResults) {
     const isDefault = provider === defaultAgent;
     lines.push(`  ${describeProbe(probe)}${isDefault ? '（默认）' : ''}`);
     if (passthroughEnv.length > 0) {

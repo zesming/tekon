@@ -4,12 +4,13 @@ import { redactSecrets } from '../security/secrets.js';
 import { isJobCancellationAbort } from '../session/job-runner.js';
 import type { AgentRunDiagnostic } from './agent-adapter.js';
 import type { CommandGatewayResult } from './command-gateway.js';
+import { parseProviderStdout, parseProviderStdoutText } from './general-output.js';
 
 /** Bytes read from the end of each provider log, for classification only. */
 const TAIL_BYTES = 16 * 1024;
 const MAX_DETAIL_CHARS = 300;
 
-type ProviderName = 'claude-code' | 'codex' | 'dsh-headless' | 'custom';
+type ProviderName = 'claude-code' | 'codex' | 'agy' | 'dsh-headless' | 'custom';
 
 // Each provider's own login errors. Bare words such as "authentication" or
 // "401" also appear in unrelated failures, so they are not enough alone.
@@ -18,12 +19,15 @@ const AUTH_FAILURE: Record<string, RegExp> = {
     /not logged in|please run \/login|invalid api key|oauth token has expired|authentication_error|invalid x-api-key/iu,
   codex:
     /not logged in|run `?codex login|401 unauthorized|invalid api key|incorrect api key|missing (an )?api key/iu,
+  agy:
+    /not logged in|run `?agy login|unauthenticated|invalid credentials|login required|401 unauthorized/iu,
 };
 
 const LOGIN_HINT: Record<string, string> = {
   'claude-code':
     '执行 claude auth login（或在 claude 里输入 /login），或在启动 Tekon 的环境里配置 ANTHROPIC_API_KEY，然后执行 tekon resume',
   codex: '执行 codex login，或在启动 Tekon 的环境里配置 OPENAI_API_KEY，然后执行 tekon resume',
+  agy: '执行 agy login 完成 Antigravity 登录，然后执行 tekon resume',
 };
 
 /**
@@ -39,6 +43,8 @@ export function classifyProviderFailure(input: {
   signal?: AbortSignal;
   /** Working directory the provider was started in. */
   cwd?: string;
+  /** Optional structured protocol error already extracted by parseProviderStdout. */
+  protocolError?: string;
 }): AgentRunDiagnostic {
   const { provider, command, result } = input;
   if (input.signal?.aborted) {
@@ -96,8 +102,12 @@ export function classifyProviderFailure(input: {
   }
   const stdoutTail = readTail(result.stdoutPath);
   const stderrTail = readTail(result.stderrPath);
-  const claudeError = provider === 'claude-code' ? lastClaudeError(stdoutTail) : undefined;
-  const reason = claudeError ?? lastLine(stderrTail) ?? lastLine(stdoutTail);
+  const reportedError =
+    input.protocolError ??
+    (provider === 'claude-code' || provider === 'agy' || provider === 'codex'
+      ? parseProviderStdout(provider, result.stdoutPath).protocolError
+      : undefined);
+  const reason = reportedError ?? lastLine(stderrTail) ?? lastLine(stdoutTail);
   if (reason && AUTH_FAILURE[provider]?.test(reason)) {
     // Login errors can carry account details; keep a fixed message.
     return diagnostic(
@@ -106,7 +116,7 @@ export function classifyProviderFailure(input: {
       LOGIN_HINT[provider] ?? '完成 provider 登录或配置凭据，然后执行 tekon resume',
     );
   }
-  const how = claudeError && result.exitCode === 0
+  const how = reportedError && result.exitCode === 0
     ? '报告错误'
     : result.exitCode === null
       ? `被信号 ${result.signal ?? '未知'} 终止`
@@ -119,21 +129,13 @@ export function classifyProviderFailure(input: {
 }
 
 /** Claude's `--output-format json` result line, when it reports an error. */
-export function lastClaudeError(stdoutTail: string): string | undefined {
-  const lines = stdoutTail.split(/\r?\n/u).filter((line) => line.trim());
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    try {
-      const parsed = JSON.parse(lines[index]) as { is_error?: unknown; result?: unknown };
-      if (parsed && typeof parsed === 'object' && 'is_error' in parsed) {
-        return parsed.is_error === true
-          ? String(parsed.result ?? 'Claude reported an error')
-          : undefined;
-      }
-    } catch {
-      // Not a complete JSON line; keep looking further up.
-    }
-  }
-  return undefined;
+export function lastClaudeError(stdoutText: string): string | undefined {
+  return parseProviderStdoutText('claude-code', stdoutText).protocolError;
+}
+
+/** AGY's `--output-format json` / `stream-json` result, when it reports a non-SUCCESS status. */
+export function lastAgyError(stdoutText: string): string | undefined {
+  return parseProviderStdoutText('agy', stdoutText).protocolError;
 }
 
 /** Reads the redacted end of a provider log; missing files read as empty. */

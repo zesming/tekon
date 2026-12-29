@@ -1297,6 +1297,339 @@ describe('codex adapter', () => {
     ).toHaveLength(0);
     db.close();
   });
+
+  it('T3: only falls back from codex resume on session/thread not found errors, NOT on ordinary non-zero failures', async () => {
+    const repoPath = mkdtempSync(join(tmpdir(), 'tekon-codex-resume-'));
+    tempDirs.push(repoPath);
+    const outDir = join(repoPath, '.tekon', 'runs', 'run_1', 'node_1');
+    mkdirSync(outDir, { recursive: true });
+    const invocations: string[][] = [];
+
+    const makeAdapterWithError = (stderrText: string) =>
+      createCodexAdapter(
+        {
+          provider: 'codex',
+          command: 'codex',
+          args: [],
+          promptMode: 'stdin',
+          outputFormat: 'json',
+          timeoutMs: 1000,
+          permissionProfile: safePermissionProfile(repoPath),
+        },
+        {
+          async run(input) {
+            invocations.push([...input.command.args]);
+            const stdoutPath = join(repoPath, `stdout-${invocations.length}.log`);
+            const stderrPath = join(repoPath, `stderr-${invocations.length}.log`);
+            writeFileSync(stdoutPath, '', 'utf8');
+            writeFileSync(stderrPath, invocations.length === 1 ? stderrText : '', 'utf8');
+            const isFirst = invocations.length === 1;
+            return {
+              status: 'executed',
+              exitCode: isFirst ? 1 : 0,
+              signal: null,
+              timedOut: false,
+              stdoutPath,
+              stderrPath,
+              durationMs: 5,
+            };
+          },
+        },
+      );
+
+    invocations.length = 0;
+    const normalErrAdapter = makeAdapterWithError('API error 500 internal server error');
+    const normalRes = await normalErrAdapter.runAgent({
+      ...baseRunInput(repoPath),
+      outputDir: outDir,
+      resumeThreadId: 'thr_abc123',
+    });
+    expect(invocations).toHaveLength(1);
+    expect(normalRes.exitCode).toBe(1);
+    expect(normalRes.sessionResumeFallback).toBeUndefined();
+
+    invocations.length = 0;
+    const notFoundAdapter = makeAdapterWithError('Error: thread_not_found for thr_expired');
+    const fallbackRes = await notFoundAdapter.runAgent({
+      ...baseRunInput(repoPath),
+      outputDir: outDir,
+      resumeThreadId: 'thr_expired',
+    });
+    expect(invocations).toHaveLength(2);
+    expect(invocations[0]).toContain('resume');
+    expect(invocations[1]).not.toContain('resume');
+    expect(fallbackRes.exitCode).toBe(0);
+    expect(fallbackRes.sessionResumeFallback).toBe(true);
+  });
+
+  it('MF-04/MF-05: fails with exitCode 1 when Codex exits 0 with turn.failed or bare type=error protocol error', async () => {
+    const repoPath = mkdtempSync(join(tmpdir(), 'tekon-codex-proto-err-'));
+    tempDirs.push(repoPath);
+    const outDir = join(repoPath, '.tekon', 'runs', 'run_1', 'node_1');
+    mkdirSync(outDir, { recursive: true });
+
+    for (const payload of [
+      JSON.stringify({ type: 'turn.failed', error: { message: 'permission denied on repo' } }),
+      JSON.stringify({ type: 'error', message: 'unexpected backend failure' }),
+      JSON.stringify({ type: 'error', error: { code: 429 } }),
+      JSON.stringify({ type: 'error' }),
+    ]) {
+      const adapter = createCodexAdapter(
+        {
+          provider: 'codex',
+          command: 'codex',
+          args: [],
+          promptMode: 'stdin',
+          outputFormat: 'json',
+          timeoutMs: 1000,
+          permissionProfile: safePermissionProfile(repoPath),
+        },
+        {
+          async run() {
+            const stdoutPath = join(repoPath, 'stdout-err.log');
+            const stderrPath = join(repoPath, 'stderr-err.log');
+            writeFileSync(stdoutPath, `${payload}\n`, 'utf8');
+            writeFileSync(stderrPath, '', 'utf8');
+            return {
+              status: 'executed',
+              exitCode: 0,
+              signal: null,
+              timedOut: false,
+              stdoutPath,
+              stderrPath,
+              durationMs: 5,
+            };
+          },
+        },
+      );
+
+      const res = await adapter.runAgent({
+        ...baseRunInput(repoPath),
+        outputDir: outDir,
+        allowGeneralFallback: true,
+        readOnlyWorkspace: true,
+      });
+      expect(res.exitCode).toBe(1);
+      expect(res.diagnostic?.message).toContain('报告错误');
+    }
+
+    // MF-09: Read-only node with stale artifact-manifest.json MUST NEVER flip exitCode=1 or timedOut=true into success,
+    // and empty stdout with requiredArtifactTypes (even without artifactStore / allowGeneralFallback=false) MUST fail!
+    writeFileSync(join(outDir, 'artifact-manifest.json'), JSON.stringify({ artifacts: [] }), 'utf8');
+    for (const outcome of [
+      { exitCode: 1 as number | null, timedOut: false },
+      { exitCode: 143 as number | null, timedOut: true },
+    ]) {
+      const roFailAdapter = createCodexAdapter(
+        {
+          provider: 'codex',
+          command: 'codex',
+          args: [],
+          promptMode: 'stdin',
+          outputFormat: 'json',
+          timeoutMs: 1000,
+          permissionProfile: safePermissionProfile(repoPath),
+        },
+        {
+          async run() {
+            const stdoutPath = join(repoPath, 'ro-fail-out.log');
+            const stderrPath = join(repoPath, 'ro-fail-err.log');
+            writeFileSync(stdoutPath, '', 'utf8');
+            writeFileSync(stderrPath, 'Error: codex failed\n', 'utf8');
+            return {
+              status: 'executed',
+              exitCode: outcome.exitCode,
+              signal: null,
+              timedOut: outcome.timedOut,
+              stdoutPath,
+              stderrPath,
+              durationMs: 5,
+            };
+          },
+        },
+      );
+      const roFailRes = await roFailAdapter.runAgent({
+        ...baseRunInput(repoPath),
+        outputDir: outDir,
+        allowGeneralFallback: true,
+        readOnlyWorkspace: true,
+        requiredArtifactTypes: ['analysis'],
+      });
+      expect(roFailRes.exitCode).not.toBe(0);
+      expect(roFailRes.timedOut).toBe(outcome.timedOut);
+    }
+
+    const roEmptyAdapter = createCodexAdapter(
+      {
+        provider: 'codex',
+        command: 'codex',
+        args: [],
+        promptMode: 'stdin',
+        outputFormat: 'json',
+        timeoutMs: 1000,
+        permissionProfile: safePermissionProfile(repoPath),
+      },
+      {
+        async run() {
+          const stdoutPath = join(repoPath, 'ro-empty-out.log');
+          const stderrPath = join(repoPath, 'ro-empty-err.log');
+          writeFileSync(stdoutPath, '```tekon-handoff\n{"summary":"only meta"}\n```', 'utf8');
+          writeFileSync(stderrPath, '', 'utf8');
+          return {
+            status: 'executed',
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            stdoutPath,
+            stderrPath,
+            durationMs: 5,
+          };
+        },
+      },
+    );
+    const roEmptyRes = await roEmptyAdapter.runAgent({
+      ...baseRunInput(repoPath),
+      outputDir: outDir,
+      allowGeneralFallback: false,
+      readOnlyWorkspace: true,
+      requiredArtifactTypes: ['analysis'],
+    });
+    expect(roEmptyRes.exitCode).toBe(1);
+    expect(roEmptyRes.diagnostic?.code).toBe('required-artifacts-missing');
+
+    // Empty agent_message protocol event in read-only mode MUST also trigger required-artifacts-missing (never raw JSON fallback)
+    const roEmptyItemAdapter = createCodexAdapter(
+      {
+        provider: 'codex',
+        command: 'codex',
+        args: [],
+        promptMode: 'stdin',
+        outputFormat: 'json',
+        timeoutMs: 1000,
+        permissionProfile: safePermissionProfile(repoPath),
+      },
+      {
+        async run() {
+          const stdoutPath = join(repoPath, 'ro-empty-item-out.log');
+          const stderrPath = join(repoPath, 'ro-empty-item-err.log');
+          writeFileSync(
+            stdoutPath,
+            `${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: '' } })}\n`,
+            'utf8',
+          );
+          writeFileSync(stderrPath, '', 'utf8');
+          return {
+            status: 'executed',
+            exitCode: 0,
+            signal: null,
+            timedOut: false,
+            stdoutPath,
+            stderrPath,
+            durationMs: 5,
+          };
+        },
+      },
+    );
+    const roEmptyItemRes = await roEmptyItemAdapter.runAgent({
+      ...baseRunInput(repoPath),
+      outputDir: outDir,
+      allowGeneralFallback: true,
+      readOnlyWorkspace: true,
+      requiredArtifactTypes: ['analysis'],
+    });
+    expect(roEmptyItemRes.exitCode).toBe(1);
+    expect(roEmptyItemRes.diagnostic?.code).toBe('required-artifacts-missing');
+
+    // Non-zero exit with structured protocolError MUST NOT be flipped to exitCode=0 even when complete required artifacts exist
+    writeFileSync(
+      join(outDir, 'code-changes.json'),
+      JSON.stringify({ title: 'T', body: 'B' }),
+      'utf8',
+    );
+    writeFileSync(
+      join(outDir, 'artifact-manifest.json'),
+      JSON.stringify({
+        artifacts: [{ type: 'code-changes', path: 'code-changes.json', summary: 'ok' }],
+      }),
+      'utf8',
+    );
+    const fakeStore = {
+      async writeArtifact(req: { type: string; content: string }) {
+        return {
+          id: 'art_1',
+          runId: 'run_1',
+          nodeId: 'node_1',
+          type: req.type,
+          version: 1,
+          path: join(outDir, 'code-changes.json'),
+          sha256: 'abc',
+          createdAt: new Date().toISOString(),
+        };
+      },
+    } as unknown as NonNullable<Parameters<ReturnType<typeof createCodexAdapter>['runAgent']>[0]['artifactStore']>;
+    const rwProtoErrAdapter = createCodexAdapter(
+      {
+        provider: 'codex',
+        command: 'codex',
+        args: [],
+        promptMode: 'stdin',
+        outputFormat: 'json',
+        timeoutMs: 1000,
+        permissionProfile: safePermissionProfile(repoPath),
+      },
+      {
+        async run() {
+          const stdoutPath = join(repoPath, 'rw-proto-err-out.log');
+          const stderrPath = join(repoPath, 'rw-proto-err-err.log');
+          writeFileSync(stdoutPath, `${JSON.stringify({ type: 'error', message: 'fatal protocol error' })}\n`, 'utf8');
+          writeFileSync(stderrPath, '', 'utf8');
+          return {
+            status: 'executed',
+            exitCode: 1,
+            signal: null,
+            timedOut: false,
+            stdoutPath,
+            stderrPath,
+            durationMs: 5,
+          };
+        },
+      },
+    );
+    const rwProtoErrRes = await rwProtoErrAdapter.runAgent({
+      ...baseRunInput(repoPath),
+      outputDir: outDir,
+      artifactStore: fakeStore,
+      allowGeneralFallback: false,
+      readOnlyWorkspace: false,
+      requiredArtifactTypes: ['code-changes'],
+    });
+    expect(rwProtoErrRes.exitCode).toBe(1);
+  });
+
+  it('uses --sandbox read-only when readOnlyWorkspace is true', () => {
+    const artifactOutputDir = '/tmp/repo/.tekon/runs/run_1/node_1';
+    const cmd = buildCodexCommand(
+      {
+        provider: 'codex',
+        command: 'codex',
+        args: [],
+        promptMode: 'stdin',
+        outputFormat: 'json',
+        timeoutMs: 1000,
+        permissionProfile: safePermissionProfile('/tmp/repo'),
+      },
+      {
+        artifactOutputDir,
+        prompt: 'review code',
+        runContext: { runId: 'run_1', nodeId: 'node_1' },
+        readOnlyWorkspace: true,
+      },
+    );
+    const sandboxIdx = cmd.args.indexOf('--sandbox');
+    expect(sandboxIdx).toBeGreaterThanOrEqual(0);
+    expect(cmd.args[sandboxIdx + 1]).toBe('read-only');
+    expect(cmd.args).toContain('--json');
+  });
 });
 
 function safePermissionProfile(repoPath: string) {

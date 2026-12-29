@@ -8,6 +8,7 @@ import { z } from 'zod';
 import {
   findExecutable,
   probeProvider,
+  type ProbedProvider,
   type ProviderAuthKind,
   type ProviderProbeDeps,
 } from './provider-probe.js';
@@ -32,6 +33,7 @@ export interface DiscoveredAgent {
   models: string[];
   efforts: string[];
   modelEfforts?: Record<string, string[]>;
+  capabilities?: string[];
   source: 'built-in' | 'user-config';
 }
 
@@ -53,6 +55,7 @@ const userAgentEntrySchema = z
       .optional(),
     loginHint: z.string().max(240).optional(),
     installHint: z.string().max(240).optional(),
+    capabilities: z.array(z.string().min(1).max(64)).optional(),
   })
   .strict();
 
@@ -65,13 +68,14 @@ const userAgentsFileSchema = z
 export type UserAgentEntry = z.infer<typeof userAgentEntrySchema>;
 
 const BUILT_IN_AGENT_CATALOG: Record<
-  'claude-code' | 'codex' | 'dsh-headless',
+  'claude-code' | 'codex' | 'agy' | 'dsh-headless',
   {
     name: string;
     iconKey: string;
     models: string[];
     efforts: string[];
     modelEfforts?: Record<string, string[]>;
+    capabilities: string[];
     loginHint: string;
     installHint: string;
   }
@@ -81,6 +85,7 @@ const BUILT_IN_AGENT_CATALOG: Record<
     iconKey: 'claude-code',
     models: ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-haiku-4-5'],
     efforts: ['default'],
+    capabilities: ['code_edit', 'shell', 'read_repo'],
     loginHint: '在终端运行 `claude auth login` 或配置 ANTHROPIC_API_KEY',
     installHint: '安装 Claude Code CLI 后重启或刷新探测',
   },
@@ -95,24 +100,59 @@ const BUILT_IN_AGENT_CATALOG: Record<
       'gpt-5-codex': ['low', 'medium', 'high'],
       o3: ['low', 'medium', 'high'],
     },
+    capabilities: ['code_edit', 'shell', 'read_repo'],
     loginHint: '在终端运行 `codex login` 或配置 OPENAI_API_KEY',
     installHint: '安装 Codex CLI (`npm i -g @openai/codex`) 后刷新探测',
+  },
+  agy: {
+    name: 'Antigravity (AGY)',
+    iconKey: 'antigravity',
+    models: [
+      'gemini-4-neon-high',
+      'gemini-4-neon-medium',
+      'gemini-4-carbon-low',
+      'claude-opus-5-5-high',
+      'claude-sonnet-5-5-medium',
+    ],
+    efforts: ['default', 'none', 'low', 'medium', 'high', 'xhigh', 'max'],
+    capabilities: ['code_edit', 'shell', 'read_repo', 'antigravity_desktop'],
+    loginHint: '在终端运行 `agy login` 完成 Antigravity 登录',
+    installHint: '安装 Antigravity Desktop / `agy` CLI 后刷新探测',
   },
   'dsh-headless': {
     name: 'DSH Headless',
     iconKey: 'antigravity',
     models: ['default'],
     efforts: ['default'],
+    capabilities: ['code_edit', 'shell', 'read_repo'],
     loginHint: '检查本机 dsh headless 配置与登录状态',
     installHint: '安装并配置 dsh CLI 后刷新探测',
   },
 };
+
+/**
+ * Detects deterministic local simulator/device CLI capabilities on PATH.
+ * Capability routing prefers deterministic CLI/MCP tools over GUI Computer Use
+ * and external manual handoff whenever available.
+ */
+export function detectLocalSimulatorCapabilities(
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const caps: string[] = [];
+  if (findExecutable('xcrun', env)) caps.push('ios_sim_cli');
+  if (findExecutable('idb', env)) caps.push('ios_idb_cli');
+  if (findExecutable('adb', env)) caps.push('android_adb_cli');
+  if (findExecutable('hdc', env)) caps.push('harmony_hdc_cli');
+  return caps;
+}
 
 export interface CreateAgentDiscoveryOptions {
   userHome?: string;
   env?: NodeJS.ProcessEnv;
   ttlMs?: number;
   probeDeps?: ProviderProbeDeps;
+  /** Optional per-provider passthrough env lists; never shared across providers. */
+  providerPassthroughEnv?: Partial<Record<ProbedProvider, readonly string[]>>;
   includeMock?: boolean;
   now?: () => Date;
 }
@@ -208,16 +248,29 @@ export function createAgentDiscoveryRegistry(
   async function probeAll(): Promise<AgentDiscoverySnapshot> {
     const env = options.env ?? process.env;
     const userHome = options.userHome ?? env.HOME ?? homedir();
+    const { passthroughEnv: _ignoredSharedPassthrough, ...baseProbeDeps } =
+      options.probeDeps ?? {};
     const probeDeps: ProviderProbeDeps = {
       env,
       includeVersion: true,
-      ...options.probeDeps,
+      ...baseProbeDeps,
       timeoutMs: Math.min(options.probeDeps?.timeoutMs ?? 5_000, 5_000),
     };
 
-    const [claudeProbe, codexProbe] = await Promise.all([
-      probeProvider('claude-code', probeDeps),
-      probeProvider('codex', probeDeps),
+    const [claudeProbe, codexProbe, agyProbe] = await Promise.all([
+      probeProvider('claude-code', {
+        ...probeDeps,
+        passthroughEnv: options.providerPassthroughEnv?.['claude-code'],
+      }),
+      probeProvider('codex', {
+        ...probeDeps,
+        passthroughEnv: options.providerPassthroughEnv?.codex,
+      }),
+      probeProvider('agy', {
+        ...probeDeps,
+        passthroughEnv: options.providerPassthroughEnv?.agy,
+        includeModels: true,
+      }),
     ]);
 
     const agents: DiscoveredAgent[] = [];
@@ -237,6 +290,7 @@ export function createAgentDiscoveryRegistry(
         installHint: cat.installHint,
         models: uniqueNonEmpty([...localModels, ...cat.models]),
         efforts: [...cat.efforts],
+        capabilities: [...cat.capabilities],
         source: 'built-in',
       });
     }
@@ -257,11 +311,32 @@ export function createAgentDiscoveryRegistry(
         models: uniqueNonEmpty([...localModels, ...cat.models]),
         efforts: [...cat.efforts],
         modelEfforts: cat.modelEfforts ? { ...cat.modelEfforts } : undefined,
+        capabilities: [...cat.capabilities],
         source: 'built-in',
       });
     }
 
-    // 3. dsh-headless (only probe executable presence to keep fast and side-effect-free)
+    // 3. agy (Antigravity Desktop CLI)
+    {
+      const cat = BUILT_IN_AGENT_CATALOG.agy;
+      const discoveredModels = agyProbe.models ?? [];
+      agents.push({
+        id: 'agy',
+        name: cat.name,
+        iconKey: cat.iconKey,
+        status: authToStatus(agyProbe.installed, agyProbe.auth),
+        authKind: agyProbe.auth,
+        version: agyProbe.version,
+        loginHint: cat.loginHint,
+        installHint: cat.installHint,
+        models: uniqueNonEmpty([...discoveredModels, ...cat.models]),
+        efforts: [...cat.efforts],
+        capabilities: [...cat.capabilities],
+        source: 'built-in',
+      });
+    }
+
+    // 4. dsh-headless (only probe executable presence to keep fast and side-effect-free)
     {
       const cat = BUILT_IN_AGENT_CATALOG['dsh-headless'];
       const dshExe = findExecutable('dsh', env);
@@ -276,6 +351,7 @@ export function createAgentDiscoveryRegistry(
           installHint: cat.installHint,
           models: [...cat.models],
           efforts: [...cat.efforts],
+          capabilities: [...cat.capabilities],
           source: 'built-in',
         });
       }
@@ -291,6 +367,7 @@ export function createAgentDiscoveryRegistry(
         authKind: 'unknown',
         models: ['mock-default', 'mock-fast'],
         efforts: ['low', 'medium', 'high'],
+        capabilities: ['code_edit', 'shell', 'read_repo'],
         source: 'built-in',
       });
     }
@@ -308,6 +385,7 @@ export function createAgentDiscoveryRegistry(
         installHint: entry.installHint,
         models: uniqueNonEmpty(entry.models),
         efforts: uniqueNonEmpty(entry.efforts.length ? entry.efforts : ['default']),
+        ...(entry.capabilities?.length ? { capabilities: [...entry.capabilities] } : {}),
         ...(entry.modelEfforts ? { modelEfforts: entry.modelEfforts } : {}),
         source: 'user-config',
       };

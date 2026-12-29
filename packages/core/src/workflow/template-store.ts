@@ -25,6 +25,7 @@ import { resolveSupportedEfforts } from '../runtime/agent-discovery.js';
 import {
   identifierSchema,
   type NodeContextMode,
+  type NodeExecutionTarget,
   type NodeWorkspace,
   type Role,
 } from '../types/domain.js';
@@ -47,6 +48,8 @@ export interface LinearWorkflowNodeInput {
   overridePrompt?: string;
   contextMode?: NodeContextMode;
   confirmAfter?: boolean;
+  executionTarget?: NodeExecutionTarget;
+  requires?: string[];
 }
 
 export interface LinearWorkflowRecord {
@@ -112,6 +115,8 @@ function toLinearRecord(
       contextMode: n.contextMode ?? 'auto',
       confirmAfter:
         n.confirmAfter ?? n.gates.some((g) => g.type === 'human'),
+      ...(n.executionTarget ? { executionTarget: n.executionTarget } : {}),
+      ...(n.requires?.length ? { requires: [...n.requires] } : {}),
     })),
   };
 }
@@ -155,6 +160,8 @@ function serializeLinearWorkflowYaml(input: {
           ? { overridePrompt: n.overridePrompt.trim() }
           : {}),
         ...(n.confirmAfter ? { confirmAfter: true } : {}),
+        ...(n.executionTarget ? { executionTarget: n.executionTarget } : {}),
+        ...(n.requires?.length ? { requires: [...n.requires] } : {}),
       };
     }),
   };
