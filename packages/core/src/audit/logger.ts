@@ -5,6 +5,20 @@ import type { WriteQueue } from '../db/write-queue.js';
 import type { AuditEvent } from '../types/domain.js';
 import type { TekonRepositories } from '../db/repositories.js';
 
+export type AuditVerifyDetailedResult =
+  | {
+      valid: true;
+      eventCount: number;
+      coverageStatus: 'empty' | 'present';
+      headHash: string | null;
+    }
+  | {
+      valid: false;
+      brokenEventId: string;
+      eventCount: number;
+      coverageStatus: 'present';
+    };
+
 export interface AuditLogger {
   append(input: {
     runId: string;
@@ -15,6 +29,7 @@ export interface AuditLogger {
   verify(
     runId: string,
   ): Promise<{ valid: true } | { valid: false; brokenEventId: string }>;
+  verifyDetailed(runId: string): Promise<AuditVerifyDetailedResult>;
 }
 
 export function appendAuditEventTxn(
@@ -87,13 +102,18 @@ export function createAuditLogger(options: {
       ).immediate());
     },
 
-    async verify(runId) {
+    async verifyDetailed(runId) {
       const events = await options.repositories.listAuditEvents(runId);
       let prevHash: string | null = null;
 
       for (const event of events) {
         if (event.prevHash !== prevHash) {
-          return { valid: false, brokenEventId: event.id };
+          return {
+            valid: false,
+            brokenEventId: event.id,
+            eventCount: events.length,
+            coverageStatus: 'present',
+          };
         }
 
         const expectedHash = hashEvent({
@@ -106,13 +126,30 @@ export function createAuditLogger(options: {
         });
 
         if (event.hash !== expectedHash) {
-          return { valid: false, brokenEventId: event.id };
+          return {
+            valid: false,
+            brokenEventId: event.id,
+            eventCount: events.length,
+            coverageStatus: 'present',
+          };
         }
 
         prevHash = event.hash;
       }
 
-      return { valid: true };
+      return {
+        valid: true,
+        eventCount: events.length,
+        coverageStatus: events.length === 0 ? 'empty' : 'present',
+        headHash: prevHash,
+      };
+    },
+
+    async verify(runId) {
+      const detailed = await this.verifyDetailed(runId);
+      return detailed.valid
+        ? { valid: true }
+        : { valid: false, brokenEventId: detailed.brokenEventId };
     },
   };
 }

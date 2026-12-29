@@ -67,10 +67,14 @@ export interface AgentRunInput {
   providerOverrides?: RoleProviderOverrides;
   /** 同角色回访时由受控上下文管理器传入的原生会话 ID。 */
   resumeThreadId?: string;
+  /** 当 resumeThreadId 失效回退为无状态会话时使用的完整前缀 Prompt（MF-1）。 */
+  fallbackPrompt?: string;
   /** 节流流式输出行回调，用于驱动实时进度与私有日志归档。 */
   onOutputLine?: (event: OutputStreamLine) => void;
   /** 通用线性节点允许在无 artifact-manifest.json 时降级从助手输出提取结论。 */
   allowGeneralFallback?: boolean;
+  /** 当节点 workspace='none' 时强制启用只读沙箱（Codex --sandbox read-only / Claude 禁用写工具）。 */
+  readOnlyWorkspace?: boolean;
 }
 
 /**
@@ -202,7 +206,10 @@ export interface AgentRunResult {
   tokenUsage?: {
     inputTokens?: number;
     cachedInputTokens?: number;
+    cacheWriteTokens?: number;
     outputTokens?: number;
+    totalInputTokens?: number;
+    cacheReusePercent?: number;
     costUsd?: number;
   };
 }

@@ -164,7 +164,7 @@ describe('defaultProviderConfig', () => {
     expect(config.command).toBe('codex');
     // No default profile: repo config `providers.codex.profile` sets one.
     expect(config.profile).toBeUndefined();
-    expect(config.outputFormat).toBe('text');
+    expect(config.outputFormat).toBe('json');
     expect(config.permissionProfile.approval).toBe('on-failure');
   });
 

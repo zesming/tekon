@@ -12,13 +12,17 @@ import { CODEX_PROFILE_NAME } from '../config/tekon-config.js';
 import type { AgentAdapterConfig } from '../types/config.js';
 import type { Artifact, CommandInvocation } from '../types/domain.js';
 import type { CommandGateway } from './command-gateway.js';
-import { classifyProviderFailure } from './provider-diagnostics.js';
+import {
+  classifyProviderFailure,
+  readTail,
+} from './provider-diagnostics.js';
 import type { AgentAdapter } from './agent-adapter.js';
 import type { RoleProviderOverrides } from './agent-adapter.js';
 import { assertSafeProviderOverrideValue } from '../role/override-safety.js';
 import { assertAgentProviderCapabilities } from './agent-adapter.js';
 import {
   ingestGeneralNodeOutput,
+  isSessionNotFoundFailure,
   parseProviderStdout,
 } from './general-output.js';
 import {
@@ -87,6 +91,7 @@ export function buildCodexCommand(
     prompt: string;
     runContext?: { nodeId: string; runId: string };
     resumeThreadId?: string;
+    readOnlyWorkspace?: boolean;
   },
   providerOverrides?: RoleProviderOverrides,
 ): BuiltCodexCommand {
@@ -106,11 +111,15 @@ export function buildCodexCommand(
     assertSafeProviderOverrideValue('model', input.resumeThreadId);
     resumeArgs.push('resume', input.resumeThreadId);
   }
+  const nonRealSandboxArgs = input.readOnlyWorkspace
+    ? (['--sandbox', 'read-only', '--ask-for-approval', 'on-request'] as const)
+    : CONTROLLED_CODEX_GLOBAL_ARGS;
   const args = isRealCodexCommand
     ? [
         ...controlledCodexGlobalArgs(config, {
           artifactOutputDir: input.artifactOutputDir,
           runContext: input.runContext,
+          readOnlyWorkspace: input.readOnlyWorkspace,
         }),
         CODEX_EXEC_SUBCOMMAND,
         ...resumeArgs,
@@ -123,7 +132,7 @@ export function buildCodexCommand(
         CODEX_EXEC_SUBCOMMAND,
         ...resumeArgs,
         ...jsonArgs,
-        ...CONTROLLED_CODEX_GLOBAL_ARGS,
+        ...nonRealSandboxArgs,
         ...overrideArgs,
       ];
 
@@ -150,17 +159,21 @@ export function createCodexAdapter(
     async runAgent(input) {
       const startedAt = Date.now();
       const manifestPath = join(input.outputDir, 'artifact-manifest.json');
-      const executeOnce = async (resumeThreadId?: string) => {
+      const executeOnce = async (
+        resumeThreadId?: string,
+        promptOverride?: string,
+      ) => {
         const command = buildCodexCommand(
           config,
           {
             artifactOutputDir: input.outputDir,
-            prompt: input.prompt,
+            prompt: promptOverride ?? input.prompt,
             runContext: {
               nodeId: input.runContext.nodeId,
               runId: input.runContext.runId,
             },
             resumeThreadId,
+            readOnlyWorkspace: input.readOnlyWorkspace,
           },
           input.providerOverrides,
         );
@@ -192,14 +205,24 @@ export function createCodexAdapter(
       let sessionResumeFallback = false;
       let { command, result } = await executeOnce(input.resumeThreadId);
 
+      // T3: Only fall back to stateless invocation when the failure explicitly
+      // indicates a missing/expired session/thread. Ordinary errors must NOT double-run.
       if (
         input.resumeThreadId &&
         !input.signal?.aborted &&
-        (result.status !== 'executed' ||
-          (result.exitCode !== 0 && !result.timedOut))
+        result.status === 'executed' &&
+        result.exitCode !== 0 &&
+        !result.timedOut &&
+        isSessionNotFoundFailure(
+          readTail(result.stderrPath) ?? '',
+          readTail(result.stdoutPath) ?? '',
+        )
       ) {
         sessionResumeFallback = true;
-        ({ command, result } = await executeOnce(undefined));
+        ({ command, result } = await executeOnce(
+          undefined,
+          input.fallbackPrompt ?? input.prompt,
+        ));
       }
 
       if (result.status !== 'executed') {
@@ -403,6 +426,7 @@ function controlledCodexGlobalArgs(
   input: {
     artifactOutputDir?: string;
     runContext?: { nodeId: string; runId: string };
+    readOnlyWorkspace?: boolean;
   },
 ): string[] {
   const profileArgs = config.profile
@@ -413,9 +437,12 @@ function controlledCodexGlobalArgs(
     input.artifactOutputDir,
     input.runContext,
   );
+  const sandboxArgs = input.readOnlyWorkspace
+    ? (['--sandbox', 'read-only', '--ask-for-approval', 'on-request'] as const)
+    : CONTROLLED_CODEX_GLOBAL_ARGS;
   return [
     ...profileArgs,
-    ...CONTROLLED_CODEX_GLOBAL_ARGS,
+    ...sandboxArgs,
     '--add-dir',
     outputDir,
   ];

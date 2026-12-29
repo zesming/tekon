@@ -50,6 +50,7 @@ export * from './context/context-package.js';
 export * from './context/context-manager.js';
 export * from './role/role-store.js';
 export * from './workflow/template-store.js';
+export * from './workflow/external-handoff.js';
 export * from './workflow/workbench-runtime.js';
 export { buildClaudeProviderEnv } from './runtime/claude-code-support.js';
 export * from './workflow/run-failure.js';

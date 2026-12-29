@@ -520,6 +520,7 @@ export interface ApiCaller {
   task: Record<string, (input?: any) => Promise<unknown>>;
   doc: Record<string, (input?: any) => Promise<unknown>>;
   context: Record<string, (input?: any) => Promise<unknown>>;
+  handoff: Record<string, (input?: any) => Promise<unknown>>;
   progress: {
     list(input: { runId: string }): Promise<{
       runId: string;

@@ -21,6 +21,7 @@ export const discoveredAgentSchema = z.object({
   models: z.array(z.string()),
   efforts: z.array(z.string()),
   modelEfforts: z.record(z.string(), z.array(z.string())).optional(),
+  capabilities: z.array(z.string()).optional(),
   source: z.enum(['built-in', 'user-config']),
 });
 
@@ -56,6 +57,8 @@ export const roleRecordSchema = z.object({
   model: z.string(),
   effort: z.string(),
   isolated: z.boolean(),
+  executionTarget: z.enum(['local', 'external', 'human']).optional(),
+  capabilities: z.array(z.string()).optional(),
   systemPrompt: z.string(),
 });
 
@@ -71,6 +74,8 @@ export const linearWorkflowNodeSchema = z.object({
   overridePrompt: z.string().optional(),
   contextMode: z.enum(['auto', 'full', 'isolated', 'reuse']).optional(),
   confirmAfter: z.boolean().optional(),
+  executionTarget: z.enum(['local', 'external', 'human']).optional(),
+  requires: z.array(z.string()).optional(),
 });
 
 export const linearWorkflowRecordSchema = z.object({
@@ -130,7 +135,8 @@ export const contextGeneralEntrySchema = z.object({
   ]),
   nodeId: z.string().nullable(),
   content: z.string(),
-  status: z.enum(['active', 'queued_next', 'compacted']),
+  status: z.enum(['active', 'queued_next', 'compacted', 'superseded']),
+  attemptGeneration: z.number().optional(),
   createdAt: z.string(),
 });
 
@@ -169,7 +175,136 @@ export const dynamicBlueprintNodeRpcSchema = z.object({
   overrideModel: z.string().optional(),
   overrideEffort: z.string().optional(),
   contextMode: z.enum(['auto', 'full', 'isolated', 'reuse']).optional(),
+  executionTarget: z.enum(['local', 'external', 'human']).optional(),
+  requires: z.array(z.string()).optional(),
 });
+
+export const evidenceItemSchema = z.object({
+  id: z.string(),
+  runId: z.string(),
+  nodeId: z.string().nullable(),
+  externalTaskId: z.string().nullable(),
+  kind: z.enum(['screenshot', 'recording', 'log', 'json', 'file']),
+  title: z.string(),
+  mimeType: z.string(),
+  filePath: z.string(),
+  sha256: z.string(),
+  sizeBytes: z.number(),
+  metadata: z.record(z.string(), z.unknown()),
+  createdAt: z.string(),
+});
+
+export const externalTaskSchema = z.object({
+  id: z.string(),
+  runId: z.string(),
+  nodeId: z.string(),
+  attemptId: z.string(),
+  requestId: z.string(),
+  status: z.enum([
+    'offered',
+    'submitted',
+    'verified',
+    'completed',
+    'rejected',
+    'expired',
+    'cancelled',
+  ]),
+  targetAgent: z.string().nullable(),
+  requiredCapabilities: z.array(z.string()),
+  bundleDir: z.string(),
+  inputDigest: z.string(),
+  sourceCommit: z.string().nullable(),
+  idempotencyKey: z.string().nullable(),
+  executorIdentity: z.string().nullable(),
+  summary: z.string().nullable(),
+  result: z.record(z.string(), z.unknown()).nullable(),
+  rejectionReason: z.string().nullable(),
+  expiresAt: z.string(),
+  createdAt: z.string(),
+  submittedAt: z.string().nullable(),
+  verifiedAt: z.string().nullable(),
+  completedAt: z.string().nullable(),
+  updatedAt: z.string(),
+});
+
+export const externalHandoffViewSchema = z.object({
+  task: externalTaskSchema,
+  copyablePrompt: z.string(),
+  bundleDir: z.string(),
+  handoffToken: z.string().optional(),
+  evidenceItems: z.array(evidenceItemSchema),
+});
+
+export const executionAttemptSchema = z.object({
+  id: z.string(),
+  runId: z.string(),
+  nodeId: z.string().nullable(),
+  kind: z.enum(['node', 'planning', 'followup', 'repair', 'external']),
+  roleId: z.string(),
+  attemptGeneration: z.number(),
+  status: z.string(),
+  driver: z.string().nullable(),
+  model: z.string().nullable(),
+  effort: z.string().nullable(),
+  promptPath: z.string().nullable(),
+  promptSha256: z.string().nullable(),
+  contextManifestPath: z.string().nullable(),
+  contextManifestSha256: z.string().nullable(),
+  sourceCommit: z.string().nullable(),
+  inputTokens: z.number().nullable(),
+  cachedInputTokens: z.number().nullable(),
+  cacheWriteTokens: z.number().nullable(),
+  outputTokens: z.number().nullable(),
+  totalInputTokens: z.number().nullable(),
+  cacheReusePercent: z.number().nullable(),
+  costUsd: z.number().nullable(),
+  durationMs: z.number().nullable(),
+  errorMessage: z.string().nullable(),
+  startedAt: z.string(),
+  completedAt: z.string().nullable(),
+});
+
+export const providerInvocationSchema = z.object({
+  id: z.string(),
+  attemptId: z.string(),
+  runId: z.string(),
+  nodeId: z.string().nullable(),
+  driver: z.string(),
+  model: z.string().nullable(),
+  effort: z.string().nullable(),
+  resumeThreadId: z.string().nullable(),
+  returnedThreadId: z.string().nullable(),
+  resumeFallback: z.boolean(),
+  exitCode: z.number().nullable(),
+  timedOut: z.boolean(),
+  cancelled: z.boolean(),
+  stdoutPath: z.string().nullable(),
+  stderrPath: z.string().nullable(),
+  inputTokens: z.number().nullable(),
+  cachedInputTokens: z.number().nullable(),
+  cacheWriteTokens: z.number().nullable(),
+  outputTokens: z.number().nullable(),
+  totalInputTokens: z.number().nullable(),
+  cacheReusePercent: z.number().nullable(),
+  costUsd: z.number().nullable(),
+  durationMs: z.number().nullable(),
+  createdAt: z.string(),
+});
+
+export const auditSummarySchema = z.union([
+  z.object({
+    valid: z.literal(true),
+    eventCount: z.number(),
+    coverageStatus: z.enum(['empty', 'present']),
+    headHash: z.string().nullable(),
+  }),
+  z.object({
+    valid: z.literal(false),
+    brokenEventId: z.string(),
+    eventCount: z.number(),
+    coverageStatus: z.literal('present'),
+  }),
+]);
 
 export const taskNodeViewSchema = z.object({
   id: z.string(),
@@ -181,6 +316,8 @@ export const taskNodeViewSchema = z.object({
   model: z.string(),
   effort: z.string(),
   contextMode: z.enum(['auto', 'full', 'isolated', 'reuse']),
+  executionTarget: z.enum(['local', 'external', 'human']).default('local'),
+  requiresCapabilities: z.array(z.string()).default([]),
   docKey: z.string().nullable(),
   expectedDoc: z.string().nullable(),
   confirmAfter: z.boolean(),
@@ -189,8 +326,10 @@ export const taskNodeViewSchema = z.object({
   durationMs: z.number().nullable(),
   tokenInput: z.number().nullable(),
   tokenCached: z.number().nullable(),
+  tokenCacheWrite: z.number().nullable().optional(),
   tokenOutput: z.number().nullable(),
   cacheReusePercent: z.number().nullable(),
+  costUsd: z.number().nullable().optional(),
   handoffBrief: z.string().nullable(),
   traceSummary: z.string().nullable(),
   traceLines: z.array(z.string()),
@@ -211,6 +350,8 @@ export const taskDetailViewSchema = z.object({
   templateName: z.string(),
   status: z.string(),
   pauseReason: z.string().nullable(),
+  decisionVersion: z.number().default(0),
+  sourceCommit: z.string().nullable().optional(),
   blueprintStatus: z.string().nullable(),
   blueprint: z
     .object({
@@ -225,6 +366,8 @@ export const taskDetailViewSchema = z.object({
   documents: z.array(solidifiedDocSchema),
   queuedConstraints: z.array(contextGeneralEntrySchema),
   followUps: z.array(followUpTurnSchema),
+  activeHandoff: externalHandoffViewSchema.nullable().optional(),
+  evidenceItems: z.array(evidenceItemSchema).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -243,6 +386,8 @@ export const nodeContextPackageSchema = z.object({
     anchorNodeId: z.string().optional(),
     anchorNodeOrder: z.number().optional(),
     providerThreadId: z.string().optional(),
+    lastDeliveredAt: z.string().optional(),
+    resumeDisabledReason: z.string().optional(),
     cacheReusePercent: z.number().optional(),
     windowPercent: z.number(),
     windowTokens: z.number(),
@@ -260,6 +405,9 @@ export const nodeContextPackageSchema = z.object({
       pinned: z.boolean(),
       summary: z.string(),
       delivery: z.enum(['full', 'index']),
+      filePath: z.string().optional(),
+      sha256: z.string().optional(),
+      createdAt: z.string().optional(),
       content: z.string().optional(),
     }),
   ),
@@ -308,6 +456,8 @@ export const workbenchProcedureSpecs = {
       model: z.string().optional(),
       effort: z.string().optional(),
       isolated: z.boolean().optional(),
+      executionTarget: z.enum(['local', 'external', 'human']).optional(),
+      capabilities: z.array(z.string()).optional(),
       systemPrompt: z.string().min(1),
     }),
     output: z.object({
@@ -436,8 +586,33 @@ export const workbenchProcedureSpecs = {
   },
   'task.approveCheckpoint': {
     auth: 'session' as const,
-    input: z.object({ runId: z.string().min(1) }),
+    input: z.object({
+      runId: z.string().min(1),
+      expectedNodeId: z.string().optional(),
+      expectedAttemptGeneration: z.number().int().positive().optional(),
+      expectedDecisionVersion: z.number().int().nonnegative().optional(),
+    }),
     output: z.object({ task: taskDetailViewSchema }),
+  },
+  'task.attempts': {
+    auth: 'session' as const,
+    input: z.object({ runId: z.string().min(1) }),
+    output: z.object({ attempts: z.array(executionAttemptSchema) }),
+  },
+  'task.attemptDetail': {
+    auth: 'session' as const,
+    input: z.object({ runId: z.string().min(1), attemptId: z.string().min(1) }),
+    output: z.object({
+      attempt: executionAttemptSchema,
+      invocations: z.array(providerInvocationSchema),
+      promptRedacted: z.string().nullable(),
+      contextManifest: z.record(z.string(), z.unknown()).nullable(),
+    }),
+  },
+  'task.auditSummary': {
+    auth: 'session' as const,
+    input: z.object({ runId: z.string().min(1) }),
+    output: auditSummarySchema,
   },
   'task.reworkFromNode': {
     auth: 'session' as const,
@@ -604,5 +779,63 @@ export const workbenchProcedureSpecs = {
     auth: 'session' as const,
     input: z.object({ runId: z.string().min(1), archiveId: z.string().min(1) }),
     output: z.object({ archive: contextArchiveEntrySchema }),
+  },
+
+  // ── P1-A: Cross-Agent External Task Handoff ──
+  'handoff.get': {
+    auth: 'session' as const,
+    input: z.object({ runId: z.string().min(1) }),
+    output: z.object({
+      activeHandoff: externalHandoffViewSchema.nullable(),
+      tasks: z.array(externalTaskSchema),
+      evidenceItems: z.array(evidenceItemSchema),
+    }),
+  },
+  'handoff.export': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      requestId: z.string().optional(),
+    }),
+    output: z.object({
+      task: externalTaskSchema,
+      bundleDir: z.string(),
+      copyablePrompt: z.string(),
+      requestJson: z.record(z.string(), z.unknown()),
+      manifestJson: z.record(z.string(), z.unknown()),
+    }),
+  },
+  'handoff.submit': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      requestId: z.string().min(1),
+      handoffToken: z.string().min(1),
+      summary: z.string().min(1),
+      documentContent: z.string().optional(),
+      executorIdentity: z.string().optional(),
+      idempotencyKey: z.string().optional(),
+      evidenceFiles: z
+        .array(
+          z.object({
+            title: z.string().min(1),
+            filename: z.string().optional(),
+            mimeType: z.string().optional(),
+            kind: z.enum(['screenshot', 'recording', 'log', 'json', 'file']).optional(),
+            base64: z.string().min(1),
+          }),
+        )
+        .optional(),
+    }),
+    output: z.object({ task: taskDetailViewSchema }),
+  },
+  'handoff.reject': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      requestId: z.string().optional(),
+      reason: z.string().min(1),
+    }),
+    output: z.object({ task: taskDetailViewSchema }),
   },
 } as const;

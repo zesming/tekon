@@ -10,6 +10,7 @@ import { buildClaudeProviderEnv } from './claude-code-support.js';
 import { compileClaudePermissions } from './claude-code-permissions.js';
 import {
   ingestGeneralNodeOutput,
+  isSessionNotFoundFailure,
   parseProviderStdout,
 } from './general-output.js';
 import {
@@ -35,6 +36,7 @@ export function buildClaudeCodeCommand(
     promptFile?: string;
     addDir?: string;
     resumeThreadId?: string;
+    readOnlyWorkspace?: boolean;
   },
   commandPolicy?: CommandPolicy,
   providerOverrides?: RoleProviderOverrides,
@@ -79,8 +81,11 @@ export function buildClaudeCodeCommand(
     config.permissionProfile,
     commandPolicy,
   );
+  const denyTools = input.readOnlyWorkspace
+    ? [...new Set([...permissions.deny, 'Edit', 'Write', 'NotebookEdit'])]
+    : permissions.deny;
   appendToolRules(args, '--allowedTools', permissions.allow);
-  appendToolRules(args, '--disallowedTools', permissions.deny);
+  appendToolRules(args, '--disallowedTools', denyTools);
   if (permissions.ask.length > 0) {
     args.push(
       '--settings',
@@ -120,10 +125,18 @@ export function createClaudeCodeAdapter(
       const startedAt = Date.now();
       const manifestPath = join(input.outputDir, 'artifact-manifest.json');
 
-      const executeOnce = async (resumeThreadId?: string) => {
+      const executeOnce = async (
+        resumeThreadId?: string,
+        promptOverride?: string,
+      ) => {
         const command = buildClaudeCodeCommand(
           config,
-          { prompt: input.prompt, addDir: input.outputDir, resumeThreadId },
+          {
+            prompt: promptOverride ?? input.prompt,
+            addDir: input.outputDir,
+            resumeThreadId,
+            readOnlyWorkspace: input.readOnlyWorkspace,
+          },
           input.commandPolicy,
           input.providerOverrides,
         );
@@ -155,15 +168,25 @@ export function createClaudeCodeAdapter(
       let sessionResumeFallback = false;
       let { command, result } = await executeOnce(input.resumeThreadId);
 
-      // Graceful fallback when native --resume fails (expired/invalid thread ID).
+      // T3: Only fall back to stateless invocation when the failure explicitly
+      // indicates a missing/expired session. Ordinary task/API/permission errors
+      // must NOT trigger a second full run.
       if (
         input.resumeThreadId &&
         !input.signal?.aborted &&
-        (result.status !== 'executed' ||
-          (result.exitCode !== 0 && !result.timedOut))
+        result.status === 'executed' &&
+        result.exitCode !== 0 &&
+        !result.timedOut &&
+        isSessionNotFoundFailure(
+          readTail(result.stderrPath) ?? '',
+          readTail(result.stdoutPath) ?? '',
+        )
       ) {
         sessionResumeFallback = true;
-        ({ command, result } = await executeOnce(undefined));
+        ({ command, result } = await executeOnce(
+          undefined,
+          input.fallbackPrompt ?? input.prompt,
+        ));
       }
 
       if (result.status !== 'executed') {

@@ -8,6 +8,7 @@ import { commandDemand } from './commands/draft.js';
 import { commandEval } from './commands/eval.js';
 import { commandHelp } from './commands/help.js';
 import { commandDoctor } from './commands/doctor.js';
+import { commandHandoff } from './commands/handoff.js';
 import { commandInit } from './commands/init.js';
 import { commandReview } from './commands/review.js';
 import { commandRole } from './commands/role.js';
@@ -49,6 +50,12 @@ const COMMANDS: CommandMeta[] = [
   { name: 'resume', description: '恢复暂停的运行', group: '运行控制' },
   { name: 'retry', description: '重试失败（failed）的运行', group: '运行控制' },
   { name: 'cancel', description: '取消运行', group: '运行控制' },
+  { name: 'handoff', description: '管理跨 Agent 外部任务交接（show/export/submit/reject）', group: '运行控制', subcommands: [
+    { name: 'show', description: '查看当前外部交接包与状态' },
+    { name: 'export', description: '导出外部交接包到目录或标准输出' },
+    { name: 'submit', description: '校验并回传外部执行结果与证据，自动续跑工作流' },
+    { name: 'reject', description: '驳回外部交接任务' },
+  ] },
   // 工作流与角色
   { name: 'workflow', description: '管理工作流模板', group: '工作流与角色', subcommands: [
     { name: 'list', description: '列出所有工作流模板并标记无效项' },
@@ -144,6 +151,8 @@ export async function runCli(
       case 'cancel':
         await commandCancel(rest, io);
         return 0;
+      case 'handoff':
+        return await commandHandoff(rest, io);
       case 'role':
         await commandRole(rest, io);
         return 0;

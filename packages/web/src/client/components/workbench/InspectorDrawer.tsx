@@ -2,7 +2,9 @@ import { useCallback, useEffect, useState } from 'react';
 import type { z } from 'zod';
 import { rpc } from '../../lib/rpc-client.js';
 import type {
+  auditSummarySchema,
   contextArchiveEntrySchema,
+  executionAttemptSchema,
   nodeContextPackageSchema,
   solidifiedDocSchema,
   taskNodeViewSchema,
@@ -13,6 +15,8 @@ type TaskNodeView = z.infer<typeof taskNodeViewSchema>;
 type SolidifiedDoc = z.infer<typeof solidifiedDocSchema>;
 type NodeContextPackage = z.infer<typeof nodeContextPackageSchema>;
 type ContextArchive = z.infer<typeof contextArchiveEntrySchema>;
+type ExecutionAttempt = z.infer<typeof executionAttemptSchema>;
+type AuditSummary = z.infer<typeof auditSummarySchema>;
 
 interface DiffLine {
   type: 'context' | 'added' | 'removed';
@@ -70,6 +74,9 @@ export function InspectorDrawer({
   const [ctxLoading, setCtxLoading] = useState(false);
   const [archives, setArchives] = useState<ContextArchive[]>([]);
   const [expandedArchiveIds, setExpandedArchiveIds] = useState<Record<string, string>>({});
+  const [attempts, setAttempts] = useState<ExecutionAttempt[]>([]);
+  const [auditSummary, setAuditSummary] = useState<AuditSummary | null>(null);
+  const [expandedAttemptPrompts, setExpandedAttemptPrompts] = useState<Record<string, string>>({});
   const [busyAction, setBusyAction] = useState(false);
 
   // Reset version & diff when switching doc
@@ -137,23 +144,47 @@ export function InspectorDrawer({
     };
   }, [tab, diffMode, runId, activeDoc?.docKey, activeDoc?.versions, selectedVer]);
 
-  // Load context inspection + archives
+  // Load context inspection + archives + retrospective attempts & audit summary
   const reloadContext = useCallback(async () => {
     if (!activeNode) return;
     setCtxLoading(true);
     try {
-      const [inspected, arcRes] = await Promise.all([
+      const [inspected, arcRes, attRes, auditRes] = await Promise.all([
         rpc.call('context.inspectNode', { runId, nodeId: activeNode.id }),
         rpc.call('context.listArchives', { runId }),
+        rpc.call('task.attempts', { runId }),
+        rpc.call('task.auditSummary', { runId }),
       ]);
       setCtxPkg(inspected.context);
       setArchives(arcRes.archives);
+      setAttempts(attRes.attempts);
+      setAuditSummary(auditRes);
     } catch (err) {
       onNotify(`加载上下文失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setCtxLoading(false);
     }
   }, [runId, activeNode?.id, onNotify]);
+
+  async function handleToggleAttemptPrompt(attemptId: string) {
+    if (expandedAttemptPrompts[attemptId] !== undefined) {
+      setExpandedAttemptPrompts((prev) => {
+        const next = { ...prev };
+        delete next[attemptId];
+        return next;
+      });
+      return;
+    }
+    try {
+      const detail = await rpc.call('task.attemptDetail', { runId, attemptId });
+      setExpandedAttemptPrompts((prev) => ({
+        ...prev,
+        [attemptId]: detail.promptRedacted ?? '（无已落盘 Prompt）',
+      }));
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : '读取回溯 Prompt 失败');
+    }
+  }
 
   useEffect(() => {
     if (tab === 'ctx' && activeNode) {
@@ -586,6 +617,57 @@ export function InspectorDrawer({
                           </div>
                           {preview !== undefined ? (
                             <pre className="wb-arc-detail">{preview}</pre>
+                          ) : null}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Retrospective Execution Attempts & Audit Chain Coverage (P0-B) */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div className="wb-arc-top">
+                    <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-t)' }}>
+                      执行回溯与审计 ({attempts.length})
+                    </span>
+                    {auditSummary ? (
+                      <span className="wb-tb-tag" data-testid="audit-coverage-badge">
+                        {auditSummary.valid
+                          ? auditSummary.coverageStatus === 'present'
+                            ? `✓ 审计链完整 (${auditSummary.eventCount})`
+                            : '审计链空'
+                          : '✕ 审计链断裂'}
+                      </span>
+                    ) : null}
+                  </div>
+                  {attempts.length === 0 ? (
+                    <div style={{ fontSize: 12, color: 'var(--text-t)' }}>暂无执行记录</div>
+                  ) : (
+                    attempts.map((att) => {
+                      const promptPreview = expandedAttemptPrompts[att.id];
+                      return (
+                        <div key={att.id} className="wb-arc-row">
+                          <div className="wb-arc-top">
+                            <span style={{ fontWeight: 550, color: 'var(--text)' }}>
+                              [{att.kind}] {att.roleId} · gen#{att.attemptGeneration} ({att.status})
+                            </span>
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs wb-btn-ghost"
+                              onClick={() => void handleToggleAttemptPrompt(att.id)}
+                              title="查看脱敏 Prompt"
+                            >
+                              {WbIcons.eye} Prompt
+                            </button>
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-t)' }}>
+                            {att.driver ?? '-'} / {att.model ?? '-'}
+                            {att.cacheReusePercent !== null ? ` · 缓存 ${att.cacheReusePercent}%` : ''}
+                            {att.costUsd !== null ? ` · $${att.costUsd.toFixed(4)}` : ''}
+                            {att.sourceCommit ? ` · ${att.sourceCommit.slice(0, 8)}` : ''}
+                          </div>
+                          {promptPreview !== undefined ? (
+                            <pre className="wb-arc-detail">{promptPreview}</pre>
                           ) : null}
                         </div>
                       );

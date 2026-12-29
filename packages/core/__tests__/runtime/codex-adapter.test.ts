@@ -1297,6 +1297,95 @@ describe('codex adapter', () => {
     ).toHaveLength(0);
     db.close();
   });
+
+  it('T3: only falls back from codex resume on session/thread not found errors, NOT on ordinary non-zero failures', async () => {
+    const repoPath = mkdtempSync(join(tmpdir(), 'tekon-codex-resume-'));
+    tempDirs.push(repoPath);
+    const outDir = join(repoPath, '.tekon', 'runs', 'run_1', 'node_1');
+    mkdirSync(outDir, { recursive: true });
+    const invocations: string[][] = [];
+
+    const makeAdapterWithError = (stderrText: string) =>
+      createCodexAdapter(
+        {
+          provider: 'codex',
+          command: 'codex',
+          args: [],
+          promptMode: 'stdin',
+          outputFormat: 'json',
+          timeoutMs: 1000,
+          permissionProfile: safePermissionProfile(repoPath),
+        },
+        {
+          async run(input) {
+            invocations.push([...input.command.args]);
+            const stdoutPath = join(repoPath, `stdout-${invocations.length}.log`);
+            const stderrPath = join(repoPath, `stderr-${invocations.length}.log`);
+            writeFileSync(stdoutPath, '', 'utf8');
+            writeFileSync(stderrPath, invocations.length === 1 ? stderrText : '', 'utf8');
+            const isFirst = invocations.length === 1;
+            return {
+              status: 'executed',
+              exitCode: isFirst ? 1 : 0,
+              signal: null,
+              timedOut: false,
+              stdoutPath,
+              stderrPath,
+              durationMs: 5,
+            };
+          },
+        },
+      );
+
+    invocations.length = 0;
+    const normalErrAdapter = makeAdapterWithError('API error 500 internal server error');
+    const normalRes = await normalErrAdapter.runAgent({
+      ...baseRunInput(repoPath),
+      outputDir: outDir,
+      resumeThreadId: 'thr_abc123',
+    });
+    expect(invocations).toHaveLength(1);
+    expect(normalRes.exitCode).toBe(1);
+    expect(normalRes.sessionResumeFallback).toBeUndefined();
+
+    invocations.length = 0;
+    const notFoundAdapter = makeAdapterWithError('Error: thread_not_found for thr_expired');
+    const fallbackRes = await notFoundAdapter.runAgent({
+      ...baseRunInput(repoPath),
+      outputDir: outDir,
+      resumeThreadId: 'thr_expired',
+    });
+    expect(invocations).toHaveLength(2);
+    expect(invocations[0]).toContain('resume');
+    expect(invocations[1]).not.toContain('resume');
+    expect(fallbackRes.exitCode).toBe(0);
+    expect(fallbackRes.sessionResumeFallback).toBe(true);
+  });
+
+  it('uses --sandbox read-only when readOnlyWorkspace is true', () => {
+    const artifactOutputDir = '/tmp/repo/.tekon/runs/run_1/node_1';
+    const cmd = buildCodexCommand(
+      {
+        provider: 'codex',
+        command: 'codex',
+        args: [],
+        promptMode: 'stdin',
+        outputFormat: 'json',
+        timeoutMs: 1000,
+        permissionProfile: safePermissionProfile('/tmp/repo'),
+      },
+      {
+        artifactOutputDir,
+        prompt: 'review code',
+        runContext: { runId: 'run_1', nodeId: 'node_1' },
+        readOnlyWorkspace: true,
+      },
+    );
+    const sandboxIdx = cmd.args.indexOf('--sandbox');
+    expect(sandboxIdx).toBeGreaterThanOrEqual(0);
+    expect(cmd.args[sandboxIdx + 1]).toBe('read-only');
+    expect(cmd.args).toContain('--json');
+  });
 });
 
 function safePermissionProfile(repoPath: string) {

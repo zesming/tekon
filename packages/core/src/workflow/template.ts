@@ -18,6 +18,7 @@ import {
   GOVERNANCE_GATE_TYPES,
   gateTypeSchema,
   nodeContextModeSchema,
+  nodeExecutionTargetSchema,
   nodeWorkspaceSchema,
   RESERVED_ARTIFACT_TYPES,
   roleSchema,
@@ -25,6 +26,7 @@ import {
   type CommandInvocation,
   type GateType,
   type NodeContextMode,
+  type NodeExecutionTarget,
   type NodeWorkspace,
   type Role,
 } from '../types/domain.js';
@@ -96,6 +98,8 @@ export interface WorkflowTemplateNode {
   overridePrompt?: string;
   contextMode?: NodeContextMode;
   confirmAfter?: boolean;
+  executionTarget?: NodeExecutionTarget;
+  requires?: string[];
 }
 
 export interface WorkflowTemplatePhase {
@@ -230,6 +234,8 @@ const rawNodeSchema = z
     overridePrompt: z.string().max(4000).optional(),
     contextMode: nodeContextModeSchema.optional(),
     confirmAfter: z.boolean().optional(),
+    executionTarget: nodeExecutionTargetSchema.optional(),
+    requires: z.array(z.string().min(1).max(64)).optional(),
   })
   .strict();
 
@@ -841,6 +847,8 @@ const normalizedTemplateSchema = z.object({
       overridePrompt: z.string().max(4000).optional(),
       contextMode: nodeContextModeSchema.optional(),
       confirmAfter: z.boolean().optional(),
+      executionTarget: nodeExecutionTargetSchema.optional(),
+      requires: z.array(z.string().min(1).max(64)).optional(),
     }).strict()).min(1),
   }).strict()).min(1),
 }).strict();
@@ -997,6 +1005,12 @@ function normalizeWorkflowTemplate(
         ...(rawNode.contextMode ? { contextMode: rawNode.contextMode } : {}),
         ...(rawNode.confirmAfter !== undefined
           ? { confirmAfter: rawNode.confirmAfter }
+          : {}),
+        ...(rawNode.executionTarget
+          ? { executionTarget: rawNode.executionTarget }
+          : {}),
+        ...(rawNode.requires?.length
+          ? { requires: [...rawNode.requires] }
           : {}),
       });
     }

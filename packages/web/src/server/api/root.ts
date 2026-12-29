@@ -440,6 +440,7 @@ export async function createApiCaller(
     task: workbenchRouters.task,
     doc: workbenchRouters.doc,
     context: workbenchRouters.context,
+    handoff: workbenchRouters.handoff,
     progress: createProgressRouter(context),
     session: createSessionRouter(context),
     sessions,

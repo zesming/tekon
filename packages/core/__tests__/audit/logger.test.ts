@@ -57,7 +57,45 @@ describe('audit logger', () => {
       valid: false,
       brokenEventId: second.id,
     });
+    expect(await logger.verifyDetailed('run_1')).toEqual({
+      valid: false,
+      brokenEventId: second.id,
+      eventCount: 2,
+      coverageStatus: 'present',
+    });
     db.close();
+  });
+
+  it('verifyDetailed distinguishes empty audit coverage from present valid chain', async () => {
+    const db = openTekonDatabase({ filename: ':memory:' });
+    try {
+      migrateDatabase(db);
+      const repositories = createRepositories(db);
+      await createRunFixture(repositories);
+      const logger = createAuditLogger({ repositories });
+
+      // Empty chain is integrity-valid but coverageStatus is 'empty'!
+      expect(await logger.verifyDetailed('run_1')).toEqual({
+        valid: true,
+        eventCount: 0,
+        coverageStatus: 'empty',
+        headHash: null,
+      });
+
+      const ev = await logger.append({
+        runId: 'run_1',
+        type: 'workbench.task.created',
+        payload: { mode: 'static' },
+      });
+      expect(await logger.verifyDetailed('run_1')).toEqual({
+        valid: true,
+        eventCount: 1,
+        coverageStatus: 'present',
+        headHash: ev.hash,
+      });
+    } finally {
+      db.close();
+    }
   });
 });
 

@@ -130,7 +130,7 @@ export function defaultProviderConfig(
       command: 'codex',
       args: [],
       promptMode: 'stdin',
-      outputFormat: 'text',
+      outputFormat: 'json',
       timeoutMs: DEFAULT_REAL_PROVIDER_TIMEOUT_MS,
       progressHeartbeatMs: DEFAULT_COMMAND_PROGRESS_HEARTBEAT_MS,
       noProgressTimeoutMs: DEFAULT_COMMAND_NO_PROGRESS_TIMEOUT_MS,

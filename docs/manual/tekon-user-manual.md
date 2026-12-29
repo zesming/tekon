@@ -1,6 +1,6 @@
 # 天工（Tekon）用户使用手册
 
-适用版本：**v0.41.0**（当前版本以根 `package.json` 为准）。固定入口：[文档总索引](../README.md) · [产品范围](../product/tekon-current-product-scope.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [部署指南](#13-多-agent-工作台与部署指南)。在目标项目根目录执行示例命令；跨仓库操作时追加 `--repo /path/to/project`。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。
+适用版本：**v0.42.0**（当前版本以根 `package.json` 为准）。固定入口：[文档总索引](../README.md) · [产品范围](../product/tekon-current-product-scope.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [部署指南](#13-多-agent-工作台与部署指南)。在目标项目根目录执行示例命令；跨仓库操作时追加 `--repo /path/to/project`。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。
 
 ## 1. 天工是什么
 
@@ -1260,3 +1260,23 @@ WantedBy=default.target
    - 侧栏底部一键切换 **浅色 / 深色模式** 并持久化；
    - 流程进度默认以 **顶部点线** 收起展示，可一键展开或切换为 **右侧竖向进度轨**（窄屏 ≤900px 自动回落顶部点线）；
    - `Esc` 按层级关闭弹窗与抽屉（宽度菜单 → 终止确认条 → 右侧文档/上下文抽屉 → 窄屏左侧栏）。
+
+### 13.7 跨 Agent 能力交接、执行回溯与只读沙箱（v0.42.0+）
+
+1. **跨 Agent 能力交接（`tekon handoff` 与 Web 交接卡片）**：
+   - 当模板节点声明 `executionTarget: external` 或 `requires: [computer_use]` 等本机 Agent 未具备的能力时，Tekon 按「本机确定性模拟器 CLI（`xcrun`/`idb`/`adb`/`hdc`） > 本机 Agent 能力 > 外部任务交接」路由；缺少本地能力时自动在 `.tekon/runs/<runId>/handoffs/<requestId>/` 生成交接包（`task.md`、`handoff-request.json`、`context-manifest.json`）并暂停在 `awaiting_external`。
+   - 可在 Web 节点卡片一键复制 `task.md` 粘贴至 ChatGPT Desktop 等外部端执行，或通过 CLI 管理：
+     ```bash
+     tekon handoff show <runId>
+     tekon handoff export <runId> --out ./handoff-bundle
+     tekon handoff submit <runId> --request <reqId> --token <handoffToken> \
+       --executor "chatgpt-desktop" --summary "实测通过" \
+       --doc ./report.md --evidence ./screenshot.png
+     tekon handoff reject <runId> --request <reqId> --reason "环境不可用"
+     ```
+   - 回传结果强制校验 `handoffToken`、有效期、输入指纹/代码提交绑定、幂等键与敏感凭据扫描；二进制证据按 SHA-256 归档在 `.tekon/runs/<runId>/evidence/`（单文件 ≤20MB、单次 ≤50MB、拒绝软链与越界），入库后自动续跑下游节点。
+2. **上下文效率与只读沙箱**：
+   - 同角色复用默认无状态（`auto` 走稳定前缀以利用 Provider Prompt Cache）；仅显式 `contextMode: reuse` 且满足匹配键一致、非 `worktree`、5 分钟 TTL 与无中途压缩/返工四条件时走增量 Delta Prompt。
+   - `workspace: none` 节点强制只读沙箱（Codex `--sandbox read-only`，Claude 禁用 `Edit/Write/NotebookEdit`）；上游 `worktree` 节点提升提交后，下游只读节点（如 `quick-dev` 评审）自动挂载 `sourceCommit` 的独立 detached 只读快照，不受主工作区未提交脏改动干扰。
+3. **执行回溯与审计链**：
+   - 节点、动态规划、追问与外部交接的每次尝试均落盘脱敏 Prompt（`prompt.redacted.md`）与 `context-manifest.json`，并在 SQLite Schema v9 的 `execution_attempts` / `provider_invocations` / `blueprint_versions` 与 `audit_events` 哈希链中留档；Web 右侧上下文抽屉支持直接查看每次尝试的缓存命中率、费用、脱敏 Prompt 与审计链覆盖状态。

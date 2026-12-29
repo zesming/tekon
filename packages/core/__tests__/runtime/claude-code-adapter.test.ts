@@ -792,6 +792,104 @@ describe('claude code adapter', () => {
     expect(result.diagnostic?.message.length).toBeLessThanOrEqual(500);
     db.close();
   });
+
+  it('T3: only falls back from --resume on session_not_found errors, NOT on ordinary non-zero failures', async () => {
+    const repoPath = mkdtempSync(join(tmpdir(), 'tekon-claude-resume-'));
+    tempDirs.push(repoPath);
+    const invocations: string[][] = [];
+
+    const makeAdapterWithError = (stderrText: string) =>
+      createClaudeCodeAdapter(
+        defaultProviderConfig('claude-code', repoPath),
+        {
+          async run(input: CommandGatewayRunInput) {
+            invocations.push([...input.command.args]);
+            const stdoutPath = join(repoPath, `stdout-${invocations.length}.log`);
+            const stderrPath = join(repoPath, `stderr-${invocations.length}.log`);
+            writeFileSync(stdoutPath, '', 'utf8');
+            writeFileSync(stderrPath, invocations.length === 1 ? stderrText : '', 'utf8');
+            const isFirst = invocations.length === 1;
+            return {
+              status: 'executed',
+              exitCode: isFirst ? 1 : 0,
+              signal: null,
+              timedOut: false,
+              stdoutPath,
+              stderrPath,
+              durationMs: 5,
+            };
+          },
+        },
+      );
+
+    // 1. Ordinary non-session failure (exitCode 1, e.g. rate limit / tool error) -> MUST NOT re-run!
+    invocations.length = 0;
+    const normalErrAdapter = makeAdapterWithError('Error: rate limit exceeded');
+    const normalRes = await normalErrAdapter.runAgent({
+      ...baseRunInput(repoPath),
+      resumeThreadId: 'sess_abc123',
+    });
+    expect(invocations).toHaveLength(1);
+    expect(normalRes.exitCode).toBe(1);
+    expect(normalRes.sessionResumeFallback).toBeUndefined();
+
+    // 2. Session not found error -> SHOULD fall back once without --resume and replay fallbackPrompt (MF-1)!
+    invocations.length = 0;
+    const stdins: Array<string | undefined> = [];
+    const notFoundAdapter = createClaudeCodeAdapter(
+      defaultProviderConfig('claude-code', repoPath),
+      {
+        async run(input: CommandGatewayRunInput) {
+          invocations.push([...input.command.args]);
+          stdins.push(input.stdin);
+          const stdoutPath = join(repoPath, `stdout-fb-${invocations.length}.log`);
+          const stderrPath = join(repoPath, `stderr-fb-${invocations.length}.log`);
+          writeFileSync(stdoutPath, '', 'utf8');
+          writeFileSync(
+            stderrPath,
+            invocations.length === 1
+              ? 'Error: No conversation found with session ID sess_expired'
+              : '',
+            'utf8',
+          );
+          return {
+            status: 'executed',
+            exitCode: invocations.length === 1 ? 1 : 0,
+            signal: null,
+            timedOut: false,
+            stdoutPath,
+            stderrPath,
+            durationMs: 5,
+          };
+        },
+      },
+    );
+    const fallbackRes = await notFoundAdapter.runAgent({
+      ...baseRunInput(repoPath),
+      prompt: 'DELTA_ONLY_PROMPT',
+      fallbackPrompt: 'FULL_STATELESS_PREFIX_PROMPT',
+      resumeThreadId: 'sess_expired',
+    });
+    expect(invocations).toHaveLength(2);
+    expect(invocations[0]).toContain('--resume');
+    expect(invocations[1]).not.toContain('--resume');
+    expect(stdins[0]).toBe('DELTA_ONLY_PROMPT');
+    expect(stdins[1]).toBe('FULL_STATELESS_PREFIX_PROMPT');
+    expect(fallbackRes.exitCode).toBe(0);
+    expect(fallbackRes.sessionResumeFallback).toBe(true);
+  });
+
+  it('enforces read-only disallowedTools (Edit, Write, NotebookEdit) when readOnlyWorkspace is true', () => {
+    const config = defaultProviderConfig('claude-code', '/tmp/repo');
+    const cmd = buildClaudeCodeCommand(
+      config,
+      { prompt: 'review code', readOnlyWorkspace: true },
+      defaultCommandPolicy('/tmp/repo'),
+    );
+    const disallowIdx = cmd.args.indexOf('--disallowedTools');
+    expect(disallowIdx).toBeGreaterThanOrEqual(0);
+    expect(cmd.args).toEqual(expect.arrayContaining(['Edit', 'Write', 'NotebookEdit']));
+  });
 });
 
 function safePermissionProfile(repoPath: string) {

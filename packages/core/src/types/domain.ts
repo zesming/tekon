@@ -44,8 +44,16 @@ export const workflowPauseReasonSchema = z.enum([
   'user_pause',
   'confirm_checkpoint',
   'blueprint_review',
+  'awaiting_external',
 ]);
 export type WorkflowPauseReason = z.infer<typeof workflowPauseReasonSchema>;
+
+export const nodeExecutionTargetSchema = z.enum([
+  'local',
+  'external',
+  'human',
+]);
+export type NodeExecutionTarget = z.infer<typeof nodeExecutionTargetSchema>;
 
 export const blueprintStatusSchema = z.enum([
   'planning',

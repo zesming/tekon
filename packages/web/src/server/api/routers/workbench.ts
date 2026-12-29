@@ -24,9 +24,14 @@ function mapWorkbenchError(error: unknown): never {
     msg.startsWith('NODE_NOT_FOUND') ||
     msg.startsWith('DOCUMENT_NOT_FOUND') ||
     msg.startsWith('ARCHIVE_NOT_FOUND') ||
-    msg.startsWith('HANDOFF_NOT_FOUND')
+    msg.startsWith('HANDOFF_NOT_FOUND') ||
+    msg.startsWith('ATTEMPT_NOT_FOUND') ||
+    msg.startsWith('EVIDENCE_NOT_FOUND')
   ) {
     throw new ApiError('NOT_FOUND', msg);
+  }
+  if (msg.startsWith('HANDOFF_TOKEN_INVALID')) {
+    throw new ApiError('UNAUTHORIZED', msg);
   }
   if (
     msg.startsWith('PREFLIGHT_BLOCKED') ||
@@ -39,6 +44,10 @@ function mapWorkbenchError(error: unknown): never {
     msg.startsWith('BLUEPRINT_NOT_EDITABLE') ||
     msg.startsWith('BLUEPRINT_NOT_READY') ||
     msg.startsWith('NO_PENDING_CHECKPOINT') ||
+    msg.startsWith('CHECKPOINT_STALE') ||
+    msg.startsWith('HANDOFF_INVALID_STATE') ||
+    msg.startsWith('HANDOFF_EXPIRED') ||
+    msg.startsWith('HANDOFF_BINDING_MISMATCH') ||
     msg.startsWith('TASK_NOT_COMPLETED') ||
     msg.startsWith('TASK_ALREADY_RUNNING') ||
     msg.startsWith('TASK_NOT_RESUMABLE') ||
@@ -119,6 +128,8 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
         model?: string;
         effort?: string;
         isolated?: boolean;
+        executionTarget?: 'local' | 'external' | 'human';
+        capabilities?: string[];
         systemPrompt: string;
       }) {
         try {
@@ -297,9 +308,41 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
           mapWorkbenchError(err);
         }
       },
-      async approveCheckpoint(input: { runId: string }) {
+      async approveCheckpoint(input: {
+        runId: string;
+        expectedNodeId?: string;
+        expectedAttemptGeneration?: number;
+        expectedDecisionVersion?: number;
+      }) {
         try {
-          return { task: await runtime.approveCheckpoint(input.runId) };
+          return {
+            task: await runtime.approveCheckpoint(input.runId, {
+              expectedNodeId: input.expectedNodeId,
+              expectedAttemptGeneration: input.expectedAttemptGeneration,
+              expectedDecisionVersion: input.expectedDecisionVersion,
+            }),
+          };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async attempts(input: { runId: string }) {
+        try {
+          return { attempts: runtime.listExecutionAttempts(input.runId) };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async attemptDetail(input: { runId: string; attemptId: string }) {
+        try {
+          return runtime.getAttemptDetail(input.runId, input.attemptId);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async auditSummary(input: { runId: string }) {
+        try {
+          return await runtime.getAuditSummary(input.runId);
         } catch (err) {
           mapWorkbenchError(err);
         }
@@ -522,6 +565,80 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
               input.runId,
               input.archiveId,
             ),
+          };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+    },
+
+    handoff: {
+      async get(input: { runId: string }) {
+        try {
+          return {
+            activeHandoff: runtime.getActiveHandoff(input.runId),
+            tasks: runtime.listExternalTasks(input.runId),
+            evidenceItems: runtime.listEvidenceItems(input.runId),
+          };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async export(input: { runId: string; requestId?: string }) {
+        try {
+          return runtime.exportHandoffBundle(input.runId, input.requestId);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async submit(input: {
+        runId: string;
+        requestId: string;
+        handoffToken: string;
+        summary: string;
+        documentContent?: string;
+        executorIdentity?: string;
+        idempotencyKey?: string;
+        evidenceFiles?: Array<{
+          title: string;
+          filename?: string;
+          mimeType?: string;
+          kind?: 'screenshot' | 'recording' | 'log' | 'json' | 'file';
+          base64: string;
+        }>;
+      }) {
+        try {
+          assertWorkbenchTask(input.runId);
+          const evidenceBuffers = (input.evidenceFiles ?? []).map((f) => ({
+            title: f.title,
+            filename: f.filename,
+            mimeType: f.mimeType,
+            kind: f.kind,
+            buffer: Buffer.from(f.base64, 'base64'),
+          }));
+          return {
+            task: await runtime.submitExternalHandoff(input.runId, {
+              requestId: input.requestId,
+              handoffToken: input.handoffToken,
+              summary: input.summary,
+              documentContent: input.documentContent,
+              executorIdentity: input.executorIdentity,
+              idempotencyKey: input.idempotencyKey,
+              evidenceBuffers,
+            }),
+          };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async reject(input: { runId: string; requestId?: string; reason: string }) {
+        try {
+          assertWorkbenchTask(input.runId);
+          return {
+            task: await runtime.rejectExternalHandoff(input.runId, {
+              requestId: input.requestId,
+              reason: input.reason,
+            }),
           };
         } catch (err) {
           mapWorkbenchError(err);

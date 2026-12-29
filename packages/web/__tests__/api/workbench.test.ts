@@ -453,4 +453,228 @@ describe('workbench v2 RPC API', () => {
     expect(confirmRes.status).toBe(409);
     expect(confirmRes.error?.message).toMatch(/TASK_TERMINAL|BLUEPRINT_NOT_READY/u);
   });
+
+  it('supports P0-B retrospective attempts/audit + checkpoint CAS 409, and P1-A external handoff get/export/submit/reject RPCs', async () => {
+    const fixture = await createWebFixtureProject();
+    const server = await createWebServer({
+      projectRoot: fixture.projectRoot,
+      port: 0,
+      vite: false,
+      workbenchDiscovery: createStubDiscovery(true),
+      workbenchResolver: createStubResolver(),
+    });
+    cleanups.push(async () => {
+      await server.close();
+      fixture.cleanup();
+    });
+    await server.listen();
+    const token = readSessionToken(fixture.projectRoot);
+
+    // 1. Save a 2-node workflow with an external handoff node (requires: ['computer_use']) and a confirm checkpoint
+    const saveWf = await rpcCall(
+      server,
+      'workflow.save',
+      {
+        id: 'web-handoff-flow',
+        name: 'Web 交接流',
+        nodes: [
+          {
+            id: 'n1',
+            name: '外部实测节点',
+            role: 'designer',
+            workspace: 'none',
+            requires: ['computer_use'],
+            docKey: 'sim-report',
+            expectedDoc: '实测报告',
+            confirmAfter: true,
+          },
+          {
+            id: 'n2',
+            name: '最终汇总',
+            role: 'explorer',
+            workspace: 'none',
+            docKey: 'final-doc',
+            expectedDoc: '汇总文档',
+          },
+        ],
+      },
+      token,
+    );
+    expect(saveWf.status, JSON.stringify(saveWf)).toBe(200);
+
+    // Configure roles to use claude-code (no computer_use capability -> triggers external handoff!)
+    for (const rid of ['designer', 'explorer']) {
+      const saveRole = await rpcCall(
+        server,
+        'role.save',
+        {
+          id: rid,
+          driver: 'claude-code',
+          model: 'sonnet',
+          effort: 'default',
+          systemPrompt: `PROMPT_${rid}`,
+        },
+        token,
+      );
+      expect(saveRole.status).toBe(200);
+    }
+
+    // Create task -> pauses at awaiting_external
+    const created = await rpcCall<{ runId: string }>(
+      server,
+      'task.create',
+      {
+        mode: 'static',
+        templateId: 'web-handoff-flow',
+        prompt: '使用 ChatGPT Desktop 实测模拟器并回传截图',
+      },
+      token,
+    );
+    expect(created.status).toBe(200);
+    const runId = created.result!.runId;
+
+    // Wait for awaiting_external pause
+    type PausedTaskSnap = {
+      status: string;
+      pauseReason: string | null;
+      decisionVersion: number;
+      currentNodeId: string | null;
+      activeHandoff?: { task: { requestId: string }; handoffToken?: string } | null;
+    };
+    let pausedTask: PausedTaskSnap | null = null;
+    for (let i = 0; i < 40; i += 1) {
+      const res = await rpcCall<{ task: PausedTaskSnap }>(
+        server,
+        'task.get',
+        { runId },
+        token,
+      );
+      if (res.result?.task.pauseReason === 'awaiting_external') {
+        pausedTask = res.result.task;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(pausedTask?.pauseReason).toBe('awaiting_external');
+    expect(pausedTask?.activeHandoff?.handoffToken).toMatch(/^tkn_ho_/u);
+
+    // handoff.get & handoff.export
+    const hoGet = await rpcCall<{ activeHandoff: { task: { requestId: string }; handoffToken?: string } | null }>(
+      server,
+      'handoff.get',
+      { runId },
+      token,
+    );
+    expect(hoGet.status).toBe(200);
+    const reqId = hoGet.result!.activeHandoff!.task.requestId;
+    const hoToken = hoGet.result!.activeHandoff!.handoffToken!;
+
+    const hoExp = await rpcCall<{ copyablePrompt: string }>(
+      server,
+      'handoff.export',
+      { runId, requestId: reqId },
+      token,
+    );
+    expect(hoExp.status).toBe(200);
+    expect(hoExp.result?.copyablePrompt).toContain(reqId);
+
+    // handoff.submit with bad token -> 401 UNAUTHORIZED
+    const badSub = await rpcCall(
+      server,
+      'handoff.submit',
+      {
+        runId,
+        requestId: reqId,
+        handoffToken: 'tkn_ho_invalid',
+        summary: 'invalid',
+      },
+      token,
+    );
+    expect(badSub.status).toBe(401);
+
+    // handoff.submit with valid token + >1MB binary PNG evidence (MF-3: authenticated 20MB cap) -> pauses at confirm_checkpoint
+    const pngHeader = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const pngBase64 = Buffer.concat([pngHeader, Buffer.alloc(1.2 * 1024 * 1024, 0x22)]).toString('base64');
+    const goodSub = await rpcCall<{
+      task: { status: string; pauseReason: string | null; decisionVersion: number; evidenceItems?: unknown[] };
+    }>(
+      server,
+      'handoff.submit',
+      {
+        runId,
+        requestId: reqId,
+        handoffToken: hoToken,
+        executorIdentity: 'chatgpt-desktop',
+        summary: '模拟器点击正常',
+        documentContent: '# 实测结果\n通过',
+        evidenceFiles: [
+          { title: 'login.png', filename: 'login.png', mimeType: 'image/png', base64: pngBase64 },
+        ],
+      },
+      token,
+    );
+    expect(goodSub.status, JSON.stringify(goodSub)).toBe(200);
+    expect(goodSub.result?.task.pauseReason).toBe('confirm_checkpoint');
+    expect(goodSub.result?.task.evidenceItems).toHaveLength(1);
+
+    // Checkpoint CAS: stale decisionVersion returns HTTP 409!
+    const staleApprove = await rpcCall(
+      server,
+      'task.approveCheckpoint',
+      { runId, expectedDecisionVersion: (goodSub.result?.task.decisionVersion ?? 0) + 10 },
+      token,
+    );
+    expect(staleApprove.status).toBe(409);
+    expect(staleApprove.error?.message).toContain('CHECKPOINT_STALE');
+
+    // Valid decisionVersion succeeds and completes n2!
+    const okApprove = await rpcCall(
+      server,
+      'task.approveCheckpoint',
+      { runId, expectedDecisionVersion: goodSub.result!.task.decisionVersion },
+      token,
+    );
+    expect(okApprove.status).toBe(200);
+
+    // Wait for completion
+    let finalStatus = 'running';
+    for (let i = 0; i < 40; i += 1) {
+      const res = await rpcCall<{ task: { status: string } }>(server, 'task.get', { runId }, token);
+      finalStatus = res.result?.task.status ?? 'running';
+      if (finalStatus === 'passed') break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(finalStatus).toBe('passed');
+
+    // Retrospective RPCs: task.attempts, task.attemptDetail, task.auditSummary
+    const attRes = await rpcCall<{ attempts: Array<{ id: string; kind: string }> }>(
+      server,
+      'task.attempts',
+      { runId },
+      token,
+    );
+    expect(attRes.status).toBe(200);
+    expect(attRes.result!.attempts.length).toBeGreaterThanOrEqual(2);
+    expect(attRes.result!.attempts.some((a) => a.kind === 'external')).toBe(true);
+
+    const detailRes = await rpcCall<{ promptRedacted: string | null }>(
+      server,
+      'task.attemptDetail',
+      { runId, attemptId: attRes.result!.attempts[0]!.id },
+      token,
+    );
+    expect(detailRes.status).toBe(200);
+    expect(detailRes.result?.promptRedacted).toBeTruthy();
+
+    const auditRes = await rpcCall<{ valid: boolean; coverageStatus: string; eventCount: number }>(
+      server,
+      'task.auditSummary',
+      { runId },
+      token,
+    );
+    expect(auditRes.status).toBe(200);
+    expect(auditRes.result?.valid).toBe(true);
+    expect(auditRes.result?.coverageStatus).toBe('present');
+    expect(auditRes.result?.eventCount).toBeGreaterThanOrEqual(5);
+  });
 });

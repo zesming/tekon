@@ -307,6 +307,9 @@ export function createDualWriteAuditLogger(
     async verify(runId) {
       return audit.verify(runId);
     },
+    async verifyDetailed(runId) {
+      return audit.verifyDetailed(runId);
+    },
   };
 }
 

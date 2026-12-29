@@ -228,6 +228,16 @@ export function WorkbenchPage() {
   const [bpSaveOpen, setBpSaveOpen] = useState(false);
   const [busyControl, setBusyControl] = useState(false);
 
+  // ── P1-A External Handoff Form State ──
+  const [handoffSummary, setHandoffSummary] = useState('');
+  const [handoffDocBody, setHandoffDocBody] = useState('');
+  const [handoffExecutor, setHandoffExecutor] = useState('chatgpt-desktop');
+  const [handoffRejectReason, setHandoffRejectReason] = useState('');
+  const [handoffRejectOpen, setHandoffRejectOpen] = useState(false);
+  const [handoffEvidenceFiles, setHandoffEvidenceFiles] = useState<
+    Array<{ title: string; filename: string; mimeType: string; base64: string; sizeBytes: number }>
+  >([]);
+
   const notify = useCallback((msg: string) => {
     setToast(msg);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -691,7 +701,11 @@ export function WorkbenchPage() {
     const targetRunId = currentTask.runId;
     setBusyControl(true);
     try {
-      const res = await rpc.call('task.approveCheckpoint', { runId: targetRunId });
+      const res = await rpc.call('task.approveCheckpoint', {
+        runId: targetRunId,
+        expectedDecisionVersion: currentTask.decisionVersion,
+        expectedNodeId: currentTask.currentNodeId ?? undefined,
+      });
       if (routeRunIdRef.current === targetRunId) {
         setActiveTask(res.task);
         setReworkOpenNodeId(null);
@@ -700,6 +714,103 @@ export function WorkbenchPage() {
       notify('已确认，继续下一节点');
     } catch (err) {
       notify(err instanceof Error ? err.message : '确认失败');
+    } finally {
+      setBusyControl(false);
+    }
+  }
+
+  async function handleHandoffEvidenceSelect(e: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0) return;
+    const next = [...handoffEvidenceFiles];
+    let totalBytes = next.reduce((sum, f) => sum + f.sizeBytes, 0);
+    for (const file of files) {
+      if (file.size > 10 * 1024 * 1024) {
+        notify(`证据文件 ${file.name} 超过 Web 单文件 10MB 限制，大文件请使用 tekon handoff submit`);
+        continue;
+      }
+      if (totalBytes + file.size > 12 * 1024 * 1024) {
+        notify('Web 单次证据总大小上限为 12MB，更大文件请使用 tekon handoff submit');
+        break;
+      }
+      totalBytes += file.size;
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 1) {
+        binary += String.fromCharCode(bytes[i]!);
+      }
+      next.push({
+        title: file.name,
+        filename: file.name,
+        mimeType: file.type || 'application/octet-stream',
+        base64: btoa(binary),
+        sizeBytes: file.size,
+      });
+    }
+    setHandoffEvidenceFiles(next);
+  }
+
+  async function handleSubmitHandoff() {
+    if (!currentTask?.activeHandoff || !handoffSummary.trim() || busyControl) return;
+    const targetRunId = currentTask.runId;
+    const offer = currentTask.activeHandoff;
+    if (!offer.handoffToken) {
+      notify('当前任务缺少本地交接令牌，请使用 CLI 回传');
+      return;
+    }
+    setBusyControl(true);
+    try {
+      const res = await rpc.call('handoff.submit', {
+        runId: targetRunId,
+        requestId: offer.task.requestId,
+        handoffToken: offer.handoffToken,
+        summary: handoffSummary.trim(),
+        documentContent: handoffDocBody.trim() || undefined,
+        executorIdentity: handoffExecutor.trim() || 'chatgpt-desktop',
+        evidenceFiles: handoffEvidenceFiles.map((f) => ({
+          title: f.title,
+          filename: f.filename,
+          mimeType: f.mimeType,
+          base64: f.base64,
+        })),
+      });
+      if (routeRunIdRef.current === targetRunId) {
+        setActiveTask(res.task);
+        setHandoffSummary('');
+        setHandoffDocBody('');
+        setHandoffEvidenceFiles([]);
+        setHandoffRejectOpen(false);
+      }
+      await refreshTaskList();
+      notify('外部交接结果已校验并入库，继续执行');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '回传失败');
+    } finally {
+      setBusyControl(false);
+    }
+  }
+
+  async function handleRejectHandoff() {
+    if (!currentTask?.activeHandoff || !handoffRejectReason.trim() || busyControl) return;
+    const targetRunId = currentTask.runId;
+    setBusyControl(true);
+    try {
+      const res = await rpc.call('handoff.reject', {
+        runId: targetRunId,
+        requestId: currentTask.activeHandoff.task.requestId,
+        reason: handoffRejectReason.trim(),
+      });
+      if (routeRunIdRef.current === targetRunId) {
+        setActiveTask(res.task);
+        setHandoffRejectReason('');
+        setHandoffRejectOpen(false);
+      }
+      await refreshTaskList();
+      notify('已驳回外部交接任务');
+    } catch (err) {
+      notify(err instanceof Error ? err.message : '驳回失败');
     } finally {
       setBusyControl(false);
     }
@@ -1730,6 +1841,14 @@ export function WorkbenchPage() {
                         currentTask.status === 'paused' &&
                         currentTask.pauseReason === 'confirm_checkpoint' &&
                         currentTask.currentNodeId === node.id;
+                      const isAwaitingExternal =
+                        currentTask.executor === 'workbench' &&
+                        currentTask.status === 'paused' &&
+                        currentTask.pauseReason === 'awaiting_external' &&
+                        currentTask.activeHandoff?.task.nodeId === node.id;
+                      const nodeEvidence = (currentTask.evidenceItems ?? []).filter(
+                        (e) => e.nodeId === node.id,
+                      );
                       const retryOv = retryOverrides[node.id] ?? {
                         driver: node.driver,
                         model: node.model,
@@ -1783,6 +1902,11 @@ export function WorkbenchPage() {
                               {node.cacheReusePercent !== null ? (
                                 <span className="wb-mono" style={{ color: 'var(--accent-h)' }}>
                                   缓存 {node.cacheReusePercent}%
+                                </span>
+                              ) : null}
+                              {node.costUsd !== null && node.costUsd !== undefined ? (
+                                <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
+                                  ${node.costUsd.toFixed(4)}
                                 </span>
                               ) : null}
                               <button
@@ -1864,6 +1988,132 @@ export function WorkbenchPage() {
                                 >
                                   + 固化为文档
                                 </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+
+                          {/* Binary Evidence badges (P1-A) */}
+                          {nodeEvidence.length > 0 ? (
+                            <div className="wb-doc-chips" style={{ marginTop: 4 }}>
+                              {nodeEvidence.map((ev) => (
+                                <span key={ev.id} className="wb-tb-tag" title={ev.filePath}>
+                                  📎 {ev.title} ({ev.kind} · {Math.max(1, Math.round(ev.sizeBytes / 1024))}KB)
+                                </span>
+                              ))}
+                            </div>
+                          ) : null}
+
+                          {/* External Capability Handoff Action Card (P1-A) */}
+                          {isAwaitingExternal && currentTask.activeHandoff ? (
+                            <div className="wb-action-strip" data-testid="external-handoff-card">
+                              <div className="wb-as-row">
+                                <span className="wb-as-title">
+                                  跨 Agent 能力交接 · 等待外部执行（{currentTask.activeHandoff.task.targetAgent || 'external'}）
+                                </span>
+                                <div className="wb-as-btns">
+                                  <button
+                                    type="button"
+                                    className="wb-btn wb-btn-xs"
+                                    onClick={() => {
+                                      void navigator.clipboard
+                                        ?.writeText(currentTask.activeHandoff!.copyablePrompt)
+                                        .then(() => notify('已复制任务交接包（可直接粘贴到 ChatGPT Desktop）'))
+                                        .catch(() => notify('复制失败，请展开下方正文手动复制'));
+                                    }}
+                                  >
+                                    复制交接包
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="wb-btn wb-btn-xs"
+                                    onClick={() => setHandoffRejectOpen((v) => !v)}
+                                  >
+                                    驳回
+                                  </button>
+                                </div>
+                              </div>
+
+                              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, fontSize: 11.5, color: 'var(--text-s)' }}>
+                                <span className="wb-tb-tag">Request: {currentTask.activeHandoff.task.requestId}</span>
+                                {currentTask.activeHandoff.task.requiredCapabilities.map((cap) => (
+                                  <span key={cap} className="wb-tb-tag">能力: {cap}</span>
+                                ))}
+                                {currentTask.activeHandoff.task.sourceCommit ? (
+                                  <span className="wb-tb-tag">Commit: {currentTask.activeHandoff.task.sourceCommit.slice(0, 8)}</span>
+                                ) : null}
+                              </div>
+
+                              <details className="wb-trace-inline">
+                                <summary>查看交接任务包正文 (task.md)</summary>
+                                <pre className="wb-arc-detail" style={{ maxHeight: 220, overflow: 'auto' }}>
+                                  {currentTask.activeHandoff.copyablePrompt}
+                                </pre>
+                              </details>
+
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                <div className="wb-f-grid2">
+                                  <input
+                                    className="wb-input"
+                                    placeholder="执行端标识（如 chatgpt-desktop）"
+                                    value={handoffExecutor}
+                                    onChange={(e) => setHandoffExecutor(e.target.value)}
+                                    aria-label="外部执行端标识"
+                                  />
+                                  <label className="wb-btn wb-btn-xs" style={{ justifyContent: 'center', cursor: 'pointer' }}>
+                                    + 上传截图/日志证据 ({handoffEvidenceFiles.length})
+                                    <input
+                                      type="file"
+                                      multiple
+                                      style={{ display: 'none' }}
+                                      onChange={(e) => void handleHandoffEvidenceSelect(e)}
+                                    />
+                                  </label>
+                                </div>
+                                <input
+                                  className="wb-input"
+                                  placeholder="填写外部执行结论摘要（必填）…"
+                                  value={handoffSummary}
+                                  onChange={(e) => setHandoffSummary(e.target.value)}
+                                  aria-label="外部执行结论摘要"
+                                />
+                                <textarea
+                                  className="wb-input"
+                                  rows={3}
+                                  placeholder="可选：粘贴完整 Markdown 报告作为固化文档…"
+                                  value={handoffDocBody}
+                                  onChange={(e) => setHandoffDocBody(e.target.value)}
+                                  aria-label="外部执行完整报告"
+                                />
+                                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                                  <button
+                                    type="button"
+                                    className="wb-btn wb-btn-xs wb-btn-primary"
+                                    disabled={!handoffSummary.trim() || busyControl}
+                                    onClick={() => void handleSubmitHandoff()}
+                                  >
+                                    {WbIcons.check} 校验并回传继续
+                                  </button>
+                                </div>
+                              </div>
+
+                              {handoffRejectOpen ? (
+                                <div style={{ display: 'flex', gap: 6, marginTop: 4 }}>
+                                  <input
+                                    className="wb-input"
+                                    placeholder="填写驳回原因…"
+                                    value={handoffRejectReason}
+                                    onChange={(e) => setHandoffRejectReason(e.target.value)}
+                                    aria-label="交接驳回原因"
+                                  />
+                                  <button
+                                    type="button"
+                                    className="wb-btn wb-btn-xs"
+                                    disabled={!handoffRejectReason.trim() || busyControl}
+                                    onClick={() => void handleRejectHandoff()}
+                                  >
+                                    确认驳回
+                                  </button>
+                                </div>
                               ) : null}
                             </div>
                           ) : null}

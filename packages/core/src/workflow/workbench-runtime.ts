@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { mkdirSync, rmSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
 import { z } from 'zod';
@@ -7,7 +7,13 @@ import { z } from 'zod';
 import {
   createArtifactStore,
   resolveSafeTekonPath,
+  writeFileAtomically,
 } from '../artifact/store.js';
+import {
+  createAuditLogger,
+  type AuditLogger,
+  type AuditVerifyDetailedResult,
+} from '../audit/logger.js';
 import {
   createContextManager,
   validateTaskAttachments,
@@ -16,19 +22,30 @@ import {
   type SolidifiedDocumentItem,
 } from '../context/context-manager.js';
 import {
+  computeSessionMatchKey,
+  DEFAULT_RESUME_TTL_MS,
+  hashSystemPrompt,
   renderNodeContextPrompt,
   resolveSameRoleReuseMode,
   type ContextGeneralEntry,
 } from '../context/context-package.js';
+import { redactSecrets } from '../security/secrets.js';
+import { truncateHandoffBrief } from '../runtime/general-output.js';
 import type { TekonDatabase } from '../db/connection.js';
 import { createRepositories, type TekonRepositories } from '../db/repositories.js';
 import type { WriteQueue } from '../db/write-queue.js';
 import { loadRole } from '../role/loader.js';
 import { assertSafeProviderOverrideValue } from '../role/override-safety.js';
 import { listRolesDetailed } from '../role/role-store.js';
-import type { AgentRunInput, OutputStreamLine } from '../runtime/agent-adapter.js';
+import type {
+  AgentRunInput,
+  AgentRunResult,
+  OutputStreamLine,
+  RoleProviderOverrides,
+} from '../runtime/agent-adapter.js';
 import {
   applyAgentExecutability,
+  detectLocalSimulatorCapabilities,
   isAgentExecutable,
   type AgentDiscoveryRegistry,
   type AgentDiscoverySnapshot,
@@ -56,6 +73,7 @@ import {
 import type {
   BlueprintStatus,
   NodeContextMode,
+  NodeExecutionTarget,
   NodeStatus,
   NodeWorkspace,
   Role,
@@ -65,8 +83,18 @@ import type {
 import {
   identifierSchema,
   nodeContextModeSchema,
+  nodeExecutionTargetSchema,
   roleSchema,
 } from '../types/domain.js';
+import {
+  createExternalHandoffManager,
+  resolveNodeExecutionRoute,
+  type EvidenceItemRecord,
+  type ExternalHandoffView,
+  type ExternalTaskRecord,
+  type HandoffBundleExport,
+  type SubmitExternalHandoffInput,
+} from './external-handoff.js';
 import {
   getLinearWorkflow,
   saveLinearWorkflow,
@@ -84,6 +112,8 @@ export interface FrozenRoleSnapshot {
   effort: string;
   systemPrompt: string;
   isolated: boolean;
+  executionTarget?: NodeExecutionTarget;
+  capabilities?: string[];
 }
 
 export const dynamicBlueprintNodeSchema = z.object({
@@ -97,6 +127,8 @@ export const dynamicBlueprintNodeSchema = z.object({
   overrideModel: z.string().max(128).optional(),
   overrideEffort: z.string().max(32).optional(),
   contextMode: nodeContextModeSchema.optional(),
+  executionTarget: nodeExecutionTargetSchema.optional(),
+  requires: z.array(z.string().min(1).max(64)).optional(),
 });
 
 export const dynamicBlueprintSchema = z.object({
@@ -139,6 +171,87 @@ export interface TaskListItem {
   createdAt: string;
 }
 
+export interface ExecutionAttemptRecord {
+  id: string;
+  runId: string;
+  nodeId: string | null;
+  kind: 'node' | 'planning' | 'followup' | 'repair' | 'external';
+  roleId: string;
+  attemptGeneration: number;
+  status: string;
+  driver: string | null;
+  model: string | null;
+  effort: string | null;
+  promptPath: string | null;
+  promptSha256: string | null;
+  contextManifestPath: string | null;
+  contextManifestSha256: string | null;
+  sourceCommit: string | null;
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  cacheWriteTokens: number | null;
+  outputTokens: number | null;
+  totalInputTokens: number | null;
+  cacheReusePercent: number | null;
+  costUsd: number | null;
+  durationMs: number | null;
+  errorMessage: string | null;
+  startedAt: string;
+  completedAt: string | null;
+}
+
+export interface ProviderInvocationRecord {
+  id: string;
+  attemptId: string;
+  runId: string;
+  nodeId: string | null;
+  driver: string;
+  model: string | null;
+  effort: string | null;
+  resumeThreadId: string | null;
+  returnedThreadId: string | null;
+  resumeFallback: boolean;
+  exitCode: number | null;
+  timedOut: boolean;
+  cancelled: boolean;
+  stdoutPath: string | null;
+  stderrPath: string | null;
+  inputTokens: number | null;
+  cachedInputTokens: number | null;
+  cacheWriteTokens: number | null;
+  outputTokens: number | null;
+  totalInputTokens: number | null;
+  cacheReusePercent: number | null;
+  costUsd: number | null;
+  durationMs: number | null;
+  createdAt: string;
+}
+
+export interface ExecutionAttemptDetail {
+  attempt: ExecutionAttemptRecord;
+  invocations: ProviderInvocationRecord[];
+  promptRedacted: string | null;
+  contextManifest: Record<string, unknown> | null;
+}
+
+export interface BlueprintVersionRecord {
+  id: string;
+  runId: string;
+  version: number;
+  source: 'planner' | 'user_edit' | 'replan' | 'confirmed';
+  blueprint: DynamicBlueprint;
+  summary: string | null;
+  note: string | null;
+  attemptId: string | null;
+  createdAt: string;
+}
+
+export interface ApproveCheckpointOptions {
+  expectedNodeId?: string;
+  expectedAttemptGeneration?: number;
+  expectedDecisionVersion?: number;
+}
+
 export interface TaskNodeView {
   id: string;
   name: string;
@@ -149,6 +262,8 @@ export interface TaskNodeView {
   model: string;
   effort: string;
   contextMode: NodeContextMode;
+  executionTarget: NodeExecutionTarget;
+  requiresCapabilities: string[];
   docKey: string | null;
   expectedDoc: string | null;
   confirmAfter: boolean;
@@ -157,8 +272,10 @@ export interface TaskNodeView {
   durationMs: number | null;
   tokenInput: number | null;
   tokenCached: number | null;
+  tokenCacheWrite: number | null;
   tokenOutput: number | null;
   cacheReusePercent: number | null;
+  costUsd: number | null;
   handoffBrief: string | null;
   traceSummary: string | null;
   traceLines: string[];
@@ -179,6 +296,8 @@ export interface TaskDetailView {
   templateName: string;
   status: WorkflowStatus;
   pauseReason: WorkflowPauseReason | null;
+  decisionVersion: number;
+  sourceCommit: string | null;
   blueprintStatus: BlueprintStatus | null;
   blueprint: DynamicBlueprint | null;
   currentNodeId: string | null;
@@ -187,6 +306,8 @@ export interface TaskDetailView {
   documents: SolidifiedDocumentItem[];
   queuedConstraints: ContextGeneralEntry[];
   followUps: FollowUpTurnRecord[];
+  activeHandoff: ExternalHandoffView | null;
+  evidenceItems: EvidenceItemRecord[];
   createdAt: string;
   updatedAt: string;
 }
@@ -219,6 +340,7 @@ export interface CreateWorkbenchRuntimeOptions {
   repositories?: TekonRepositories;
   contextManager?: ContextManager;
   sessionStore?: SessionEventStore;
+  auditLogger?: AuditLogger;
 }
 
 export interface WorkbenchRuntime {
@@ -232,6 +354,26 @@ export interface WorkbenchRuntime {
     q?: string;
   }): TaskListItem[];
   getTaskDetail(runId: string): TaskDetailView;
+  listExecutionAttempts(runId: string): ExecutionAttemptRecord[];
+  getAttemptDetail(runId: string, attemptId: string): ExecutionAttemptDetail;
+  listBlueprintVersions(runId: string): BlueprintVersionRecord[];
+  getAuditSummary(runId: string): Promise<AuditVerifyDetailedResult>;
+  getActiveHandoff(runId: string): ExternalHandoffView | null;
+  listExternalTasks(runId: string): ExternalTaskRecord[];
+  listEvidenceItems(runId: string): EvidenceItemRecord[];
+  exportHandoffBundle(
+    runId: string,
+    requestId?: string,
+    outDir?: string,
+  ): HandoffBundleExport;
+  submitExternalHandoff(
+    runId: string,
+    input: SubmitExternalHandoffInput,
+  ): Promise<TaskDetailView>;
+  rejectExternalHandoff(
+    runId: string,
+    input: { requestId?: string; reason: string },
+  ): Promise<TaskDetailView>;
   createTask(input: {
     mode: 'static' | 'dynamic';
     templateId?: string;
@@ -246,7 +388,10 @@ export interface WorkbenchRuntime {
   resumeTask(runId: string): Promise<TaskDetailView>;
   cancelTask(runId: string): Promise<TaskDetailView>;
   appendConstraint(runId: string, text: string): Promise<TaskDetailView>;
-  approveCheckpoint(runId: string): Promise<TaskDetailView>;
+  approveCheckpoint(
+    runId: string,
+    options?: ApproveCheckpointOptions,
+  ): Promise<TaskDetailView>;
   reworkFromNode(
     runId: string,
     targetNodeId: string,
@@ -346,10 +491,307 @@ export function createWorkbenchRuntime(
   const subprocessRegistry =
     options.subprocessRegistry ?? createSubprocessRegistry();
   const artifactStore = createArtifactStore({ repoPath, repositories });
+  const auditLogger =
+    options.auditLogger ??
+    createAuditLogger({ repositories, db, writeQueue });
+  const handoffManager = createExternalHandoffManager({
+    db,
+    writeQueue,
+    repoPath,
+  });
 
   const activeRuns = new Map<string, ActiveRunControl>();
   const liveNodeTraces = new Map<string, string[]>();
   const liveNodeErrors = new Map<string, string>();
+
+  function normalizeProviderOverrides(
+    model?: string,
+    effort?: string,
+  ): RoleProviderOverrides | undefined {
+    const out: RoleProviderOverrides = {};
+    if (model && model !== 'default') out.model = model;
+    if (effort && effort !== 'default') out.effort = effort;
+    return Object.keys(out).length > 0 ? out : undefined;
+  }
+
+  function persistAttemptArtifacts(input: {
+    runId: string;
+    attemptId: string;
+    prompt: string;
+    contextManifest: Record<string, unknown>;
+  }): {
+    promptPath: string;
+    promptSha256: string;
+    contextManifestPath: string;
+    contextManifestSha256: string;
+  } {
+    const promptRel = `.tekon/runs/${input.runId}/attempts/${input.attemptId}/prompt.redacted.md`;
+    const manifestRel = `.tekon/runs/${input.runId}/attempts/${input.attemptId}/context-manifest.json`;
+    const redactedPrompt = redactSecrets(input.prompt).content;
+    const manifestJson = JSON.stringify(input.contextManifest, null, 2);
+    writeFileAtomically(resolveSafeTekonPath(repoPath, promptRel), redactedPrompt);
+    writeFileAtomically(resolveSafeTekonPath(repoPath, manifestRel), manifestJson);
+    return {
+      promptPath: promptRel,
+      promptSha256: createHash('sha256').update(redactedPrompt).digest('hex'),
+      contextManifestPath: manifestRel,
+      contextManifestSha256: createHash('sha256').update(manifestJson).digest('hex'),
+    };
+  }
+
+  async function recordAudit(
+    runId: string,
+    type: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    try {
+      await auditLogger.append({ runId, type, payload });
+    } catch {
+      // non-fatal audit append guard
+    }
+  }
+
+  async function recordBlueprintVersion(input: {
+    runId: string;
+    source: BlueprintVersionRecord['source'];
+    blueprint: DynamicBlueprint;
+    note?: string;
+    attemptId?: string;
+  }): Promise<number> {
+    let version = 1;
+    await writeQueue.enqueue(() => {
+      const row = db
+        .prepare(
+          `select coalesce(max(version), 0) as max_v from blueprint_versions where run_id = ?`,
+        )
+        .get(input.runId) as { max_v: number };
+      version = (row?.max_v ?? 0) + 1;
+      db.prepare(
+        `insert into blueprint_versions (
+           id, run_id, version, source, blueprint_json, summary, note, attempt_id, created_at
+         ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        `bpv_${randomUUID()}`,
+        input.runId,
+        version,
+        input.source,
+        JSON.stringify(input.blueprint),
+        input.blueprint.summary ?? null,
+        input.note ?? null,
+        input.attemptId ?? null,
+        new Date().toISOString(),
+      );
+    });
+    return version;
+  }
+
+  function listExecutionAttempts(runId: string): ExecutionAttemptRecord[] {
+    const rows = db
+      .prepare(
+        `select id, run_id, node_id, kind, role_id, attempt_generation, status,
+                driver, model, effort, prompt_path, prompt_sha256,
+                context_manifest_path, context_manifest_sha256, source_commit,
+                input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
+                total_input_tokens, cache_reuse_percent, cost_usd, duration_ms,
+                error_message, started_at, completed_at
+         from execution_attempts
+         where run_id = ?
+         order by started_at asc, rowid asc`,
+      )
+      .all(runId) as Array<{
+      id: string;
+      run_id: string;
+      node_id: string | null;
+      kind: ExecutionAttemptRecord['kind'];
+      role_id: string;
+      attempt_generation: number;
+      status: string;
+      driver: string | null;
+      model: string | null;
+      effort: string | null;
+      prompt_path: string | null;
+      prompt_sha256: string | null;
+      context_manifest_path: string | null;
+      context_manifest_sha256: string | null;
+      source_commit: string | null;
+      input_tokens: number | null;
+      cached_input_tokens: number | null;
+      cache_write_tokens: number | null;
+      output_tokens: number | null;
+      total_input_tokens: number | null;
+      cache_reuse_percent: number | null;
+      cost_usd: number | null;
+      duration_ms: number | null;
+      error_message: string | null;
+      started_at: string;
+      completed_at: string | null;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      runId: r.run_id,
+      nodeId: r.node_id,
+      kind: r.kind,
+      roleId: r.role_id,
+      attemptGeneration: r.attempt_generation,
+      status: r.status,
+      driver: r.driver,
+      model: r.model,
+      effort: r.effort,
+      promptPath: r.prompt_path,
+      promptSha256: r.prompt_sha256,
+      contextManifestPath: r.context_manifest_path,
+      contextManifestSha256: r.context_manifest_sha256,
+      sourceCommit: r.source_commit,
+      inputTokens: r.input_tokens,
+      cachedInputTokens: r.cached_input_tokens,
+      cacheWriteTokens: r.cache_write_tokens,
+      outputTokens: r.output_tokens,
+      totalInputTokens: r.total_input_tokens,
+      cacheReusePercent: r.cache_reuse_percent,
+      costUsd: r.cost_usd,
+      durationMs: r.duration_ms,
+      errorMessage: r.error_message,
+      startedAt: r.started_at,
+      completedAt: r.completed_at,
+    }));
+  }
+
+  function getAttemptDetail(
+    runId: string,
+    attemptId: string,
+  ): ExecutionAttemptDetail {
+    const attempt = listExecutionAttempts(runId).find((a) => a.id === attemptId);
+    if (!attempt) {
+      throw new Error(`ATTEMPT_NOT_FOUND: 执行记录 '${attemptId}' 不存在。`);
+    }
+    const invRows = db
+      .prepare(
+        `select id, attempt_id, run_id, node_id, driver, model, effort,
+                resume_thread_id, returned_thread_id, resume_fallback,
+                exit_code, timed_out, cancelled, stdout_path, stderr_path,
+                input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
+                total_input_tokens, cache_reuse_percent, cost_usd, duration_ms, created_at
+         from provider_invocations
+         where attempt_id = ? and run_id = ?
+         order by created_at asc, rowid asc`,
+      )
+      .all(attemptId, runId) as Array<{
+      id: string;
+      attempt_id: string;
+      run_id: string;
+      node_id: string | null;
+      driver: string;
+      model: string | null;
+      effort: string | null;
+      resume_thread_id: string | null;
+      returned_thread_id: string | null;
+      resume_fallback: number;
+      exit_code: number | null;
+      timed_out: number;
+      cancelled: number;
+      stdout_path: string | null;
+      stderr_path: string | null;
+      input_tokens: number | null;
+      cached_input_tokens: number | null;
+      cache_write_tokens: number | null;
+      output_tokens: number | null;
+      total_input_tokens: number | null;
+      cache_reuse_percent: number | null;
+      cost_usd: number | null;
+      duration_ms: number | null;
+      created_at: string;
+    }>;
+
+    const invocations: ProviderInvocationRecord[] = invRows.map((r) => ({
+      id: r.id,
+      attemptId: r.attempt_id,
+      runId: r.run_id,
+      nodeId: r.node_id,
+      driver: r.driver,
+      model: r.model,
+      effort: r.effort,
+      resumeThreadId: r.resume_thread_id,
+      returnedThreadId: r.returned_thread_id,
+      resumeFallback: Boolean(r.resume_fallback),
+      exitCode: r.exit_code,
+      timedOut: Boolean(r.timed_out),
+      cancelled: Boolean(r.cancelled),
+      stdoutPath: r.stdout_path,
+      stderrPath: r.stderr_path,
+      inputTokens: r.input_tokens,
+      cachedInputTokens: r.cached_input_tokens,
+      cacheWriteTokens: r.cache_write_tokens,
+      outputTokens: r.output_tokens,
+      totalInputTokens: r.total_input_tokens,
+      cacheReusePercent: r.cache_reuse_percent,
+      costUsd: r.cost_usd,
+      durationMs: r.duration_ms,
+      createdAt: r.created_at,
+    }));
+
+    let promptRedacted: string | null = null;
+    if (attempt.promptPath) {
+      try {
+        const abs = resolveSafeTekonPath(repoPath, attempt.promptPath);
+        if (existsSync(abs)) promptRedacted = readFileSync(abs, 'utf8');
+      } catch {
+        promptRedacted = null;
+      }
+    }
+
+    let contextManifest: Record<string, unknown> | null = null;
+    if (attempt.contextManifestPath) {
+      try {
+        const abs = resolveSafeTekonPath(repoPath, attempt.contextManifestPath);
+        if (existsSync(abs)) {
+          contextManifest = JSON.parse(readFileSync(abs, 'utf8')) as Record<
+            string,
+            unknown
+          >;
+        }
+      } catch {
+        contextManifest = null;
+      }
+    }
+
+    return { attempt, invocations, promptRedacted, contextManifest };
+  }
+
+  function listBlueprintVersions(runId: string): BlueprintVersionRecord[] {
+    const rows = db
+      .prepare(
+        `select id, run_id, version, source, blueprint_json, summary, note, attempt_id, created_at
+         from blueprint_versions
+         where run_id = ?
+         order by version asc`,
+      )
+      .all(runId) as Array<{
+      id: string;
+      run_id: string;
+      version: number;
+      source: BlueprintVersionRecord['source'];
+      blueprint_json: string;
+      summary: string | null;
+      note: string | null;
+      attempt_id: string | null;
+      created_at: string;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      runId: r.run_id,
+      version: r.version,
+      source: r.source,
+      blueprint: JSON.parse(r.blueprint_json) as DynamicBlueprint,
+      summary: r.summary,
+      note: r.note,
+      attemptId: r.attempt_id,
+      createdAt: r.created_at,
+    }));
+  }
+
+  async function getAuditSummary(runId: string): Promise<AuditVerifyDetailedResult> {
+    return auditLogger.verifyDetailed(runId);
+  }
 
   async function getAgentsSnapshot(
     opts?: { forceRefresh?: boolean },
@@ -436,7 +878,11 @@ export function createWorkbenchRuntime(
 
   async function resolveRoleExecutionSpec(
     roleId: string,
-    overrides?: { model?: string; effort?: string },
+    overrides?: {
+      model?: string;
+      effort?: string;
+      executionTarget?: NodeExecutionTarget;
+    },
   ): Promise<
     | { ok: true; snapshot: FrozenRoleSnapshot }
     | { ok: false; blocker: Omit<PreflightBlocker, 'nodeId' | 'nodeName'> }
@@ -465,11 +911,17 @@ export function createWorkbenchRuntime(
     }
 
     const declaredDriver = loaded.agent.driver?.trim();
+    const effectiveTarget =
+      overrides?.executionTarget ?? loaded.agent.executionTarget ?? 'local';
+    const isExternalTarget =
+      effectiveTarget === 'external' || effectiveTarget === 'human';
     const driver =
-      declaredDriver || readyAgents[0]?.id || resolver.defaultDriver;
+      declaredDriver ||
+      readyAgents[0]?.id ||
+      (isExternalTarget ? 'external' : resolver.defaultDriver);
     const agent = discoverySnap.agents.find((a) => a.id === driver);
 
-    if (!resolver.has(driver)) {
+    if (!isExternalTarget && !resolver.has(driver)) {
       return {
         ok: false,
         blocker: {
@@ -484,7 +936,7 @@ export function createWorkbenchRuntime(
       };
     }
 
-    if (driver !== 'mock' && !isAgentExecutable(agent)) {
+    if (!isExternalTarget && driver !== 'mock' && !isAgentExecutable(agent)) {
       const status =
         agent?.status === 'unauthenticated'
           ? 'unauthenticated'
@@ -538,6 +990,12 @@ export function createWorkbenchRuntime(
         effort,
         systemPrompt: loaded.systemPrompt,
         isolated: Boolean(loaded.agent.isolated),
+        ...(loaded.agent.executionTarget
+          ? { executionTarget: loaded.agent.executionTarget }
+          : {}),
+        ...(loaded.agent.capabilities?.length
+          ? { capabilities: [...loaded.agent.capabilities] }
+          : {}),
       },
     };
   }
@@ -640,6 +1098,8 @@ export function createWorkbenchRuntime(
         progressLabel = `${r.completed_nodes}/${r.total_nodes} 失败`;
       } else if (r.pause_reason === 'confirm_checkpoint') {
         progressLabel = `${r.completed_nodes}/${r.total_nodes} 待确认`;
+      } else if (r.pause_reason === 'awaiting_external') {
+        progressLabel = `${r.completed_nodes}/${r.total_nodes} 待外部交接`;
       } else if (r.pause_reason === 'user_pause') {
         progressLabel = '已暂停';
       }
@@ -677,6 +1137,8 @@ export function createWorkbenchRuntime(
                 wi.plan_snapshot as plan_snapshot,
                 wi.status as status,
                 wi.pause_reason as pause_reason,
+                wi.decision_version as decision_version,
+                wi.source_commit as source_commit,
                 wi.blueprint_json as blueprint_json,
                 wi.blueprint_status as blueprint_status,
                 wi.current_node_id as current_node_id,
@@ -698,6 +1160,8 @@ export function createWorkbenchRuntime(
           plan_snapshot: string | null;
           status: WorkflowStatus;
           pause_reason: WorkflowPauseReason | null;
+          decision_version: number | null;
+          source_commit: string | null;
           blueprint_json: string | null;
           blueprint_status: BlueprintStatus | null;
           current_node_id: string | null;
@@ -749,7 +1213,8 @@ export function createWorkbenchRuntime(
         `select id, name, role, status, node_order, resolved_driver, resolved_model,
                 resolved_effort, frozen_role_json, context_mode, doc_key, expected_doc,
                 confirm_after, attempt_generation, rework_count, duration_ms,
-                token_input, token_cached, token_output
+                token_input, token_cached, token_cache_write, token_output,
+                cache_reuse_percent, cost_usd, execution_target, requires_capabilities
          from nodes
          where run_id = ?
          order by node_order asc, id asc`,
@@ -773,7 +1238,12 @@ export function createWorkbenchRuntime(
       duration_ms: number | null;
       token_input: number | null;
       token_cached: number | null;
+      token_cache_write: number | null;
       token_output: number | null;
+      cache_reuse_percent: number | null;
+      cost_usd: number | null;
+      execution_target: NodeExecutionTarget | null;
+      requires_capabilities: string | null;
     }>;
 
     const generalEntries = contextManager.listGeneralEntries(runId);
@@ -833,10 +1303,29 @@ export function createWorkbenchRuntime(
         }
       }
 
+      const totalInput =
+        n.token_cache_write != null
+          ? (n.token_input ?? 0) + (n.token_cached ?? 0) + n.token_cache_write
+          : n.token_input ?? 0;
       const cacheReusePercent =
-        n.token_input && n.token_input > 0 && n.token_cached != null
-          ? Math.round((n.token_cached / n.token_input) * 100)
-          : null;
+        n.cache_reuse_percent ??
+        (totalInput > 0 && n.token_cached != null
+          ? Math.min(100, Math.round((n.token_cached / totalInput) * 100))
+          : null);
+
+      let requiresCapabilities: string[] = [];
+      if (n.requires_capabilities) {
+        try {
+          const parsedCaps = JSON.parse(n.requires_capabilities);
+          if (Array.isArray(parsedCaps)) {
+            requiresCapabilities = parsedCaps.filter(
+              (c): c is string => typeof c === 'string',
+            );
+          }
+        } catch {
+          requiresCapabilities = [];
+        }
+      }
 
       return {
         id: n.id,
@@ -848,6 +1337,8 @@ export function createWorkbenchRuntime(
         model: n.resolved_model ?? 'default',
         effort: n.resolved_effort ?? 'default',
         contextMode: n.context_mode ?? 'auto',
+        executionTarget: n.execution_target ?? 'local',
+        requiresCapabilities,
         docKey: n.doc_key ?? null,
         expectedDoc: n.expected_doc ?? null,
         confirmAfter: Boolean(n.confirm_after),
@@ -856,8 +1347,10 @@ export function createWorkbenchRuntime(
         durationMs: n.duration_ms ?? null,
         tokenInput: n.token_input ?? null,
         tokenCached: n.token_cached ?? null,
+        tokenCacheWrite: n.token_cache_write ?? null,
         tokenOutput: n.token_output ?? null,
         cacheReusePercent,
+        costUsd: n.cost_usd ?? null,
         handoffBrief: handoff?.content ?? null,
         traceSummary:
           traceArchive?.summary ||
@@ -881,6 +1374,8 @@ export function createWorkbenchRuntime(
       templateName,
       status: row.status,
       pauseReason: row.pause_reason,
+      decisionVersion: row.decision_version ?? 0,
+      sourceCommit: row.source_commit ?? null,
       blueprintStatus: row.blueprint_status,
       blueprint,
       currentNodeId: row.current_node_id,
@@ -889,6 +1384,8 @@ export function createWorkbenchRuntime(
       documents: contextManager.listRunDocuments(runId),
       queuedConstraints: generalEntries.filter((e) => e.status === 'queued_next'),
       followUps: contextManager.listFollowUpTurns(runId),
+      activeHandoff: handoffManager.getActiveOffer(runId),
+      evidenceItems: handoffManager.evidenceStore.listEvidence(runId),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -978,7 +1475,8 @@ export function createWorkbenchRuntime(
       .prepare(
         `select id, name, role, status, workspace, prompt, resolved_driver, resolved_model,
                 resolved_effort, frozen_role_json, context_mode, doc_key, expected_doc,
-                confirm_after, attempt_generation, node_order
+                confirm_after, attempt_generation, node_order,
+                execution_target, requires_capabilities
          from nodes
          where run_id = ?
          order by node_order asc, id asc`,
@@ -1000,6 +1498,8 @@ export function createWorkbenchRuntime(
       confirm_after: number | null;
       attempt_generation: number | null;
       node_order: number;
+      execution_target: NodeExecutionTarget | null;
+      requires_capabilities: string | null;
     }>;
 
     for (const node of nodeRows) {
@@ -1028,8 +1528,9 @@ export function createWorkbenchRuntime(
         return;
       }
 
-      // Activate queued user constraints at node start boundary
+      // Activate queued user constraints & check auto-compaction at node start boundary (T9)
       await contextManager.activateQueuedConstraints(runId);
+      await contextManager.maybeAutoCompact(runId);
 
       // Parse frozen role snapshot (NEVER reads disk `.tekon/roles/` during execution!)
       let frozenRole: FrozenRoleSnapshot;
@@ -1051,6 +1552,8 @@ export function createWorkbenchRuntime(
       const model = node.resolved_model ?? frozenRole.model;
       const effort = node.resolved_effort ?? frozenRole.effort;
       const attemptGen = node.attempt_generation ?? 1;
+      const attemptId = `att_${randomUUID()}`;
+      const isReadOnlyWorkspace = node.workspace === 'none';
 
       liveNodeErrors.delete(`${runId}:${node.id}`);
       const traceBuf: string[] = [];
@@ -1059,6 +1562,12 @@ export function createWorkbenchRuntime(
       const roleRunId = `rr_${randomUUID()}`;
       const startedAt = nowIso();
       const startMs = Date.now();
+
+      // Read current run-level sourceCommit (if an upstream worktree node promoted commits)
+      const wfMeta = db
+        .prepare(`select source_commit from workflow_instances where id = ?`)
+        .get(runId) as { source_commit: string | null } | undefined;
+      let effectiveSourceCommit = wfMeta?.source_commit ?? null;
 
       await writeQueue.enqueue(() => {
         db.prepare(
@@ -1086,12 +1595,224 @@ export function createWorkbenchRuntime(
 
       // Single Source of Truth context package (identical to context.inspectNode!)
       const pkg = contextManager.inspectNodeContext({ runId, nodeId: node.id });
-      const prompt = renderNodeContextPrompt({
+      const basePrompt = renderNodeContextPrompt({
         pkg,
         systemPrompt: frozenRole.systemPrompt,
         overridePrompt: node.prompt ?? undefined,
         docKey: node.doc_key ?? undefined,
         expectedDoc: node.expected_doc ?? undefined,
+        readOnlyWorkspace: isReadOnlyWorkspace,
+      });
+      const prompt =
+        isReadOnlyWorkspace && effectiveSourceCommit
+          ? `${basePrompt}\n\n---\n\n> 代码快照绑定：当前只读工作区已检出上游提交 \`${effectiveSourceCommit}\`，请基于该提交审查源码。`
+          : basePrompt;
+
+      // P1-A: Check capability routing (deterministic CLI > local capable > external/human handoff)
+      let requiredCapabilities: string[] = [];
+      if (node.requires_capabilities) {
+        try {
+          const parsed = JSON.parse(node.requires_capabilities);
+          if (Array.isArray(parsed)) {
+            requiredCapabilities = parsed.filter((x): x is string => typeof x === 'string');
+          }
+        } catch {
+          requiredCapabilities = [];
+        }
+      }
+      const discoverySnap = await getAgentsSnapshot();
+      const agentCaps = [
+        ...(discoverySnap.agents.find((a) => a.id === driver)?.capabilities ?? []),
+        ...(frozenRole.capabilities ?? []),
+      ];
+      const route = resolveNodeExecutionRoute({
+        executionTarget: node.execution_target ?? frozenRole.executionTarget ?? 'local',
+        requiresCapabilities: requiredCapabilities,
+        agentCapabilities: agentCaps,
+        localSimulatorCapabilities: detectLocalSimulatorCapabilities(),
+      });
+
+      if (route.target === 'external' || route.target === 'human') {
+        const externalContextManifest = {
+          runId,
+          nodeId: node.id,
+          roleId: node.role,
+          attemptGeneration: attemptGen,
+          executionTarget: route.target,
+          routeReason: route.reason,
+          requiredCapabilities,
+          missingCapabilities: route.missingCapabilities,
+          sourceCommit: effectiveSourceCommit,
+          documentRefs: pkg.documents.map((d) => ({
+            id: d.id,
+            docKey: d.docKey,
+            version: d.version,
+            delivery: d.delivery,
+            pinned: d.pinned,
+            filePath: d.filePath,
+            sha256: d.sha256,
+          })),
+        };
+        const extArtifacts = persistAttemptArtifacts({
+          runId,
+          attemptId,
+          prompt,
+          contextManifest: externalContextManifest,
+        });
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `insert into execution_attempts (
+               id, run_id, node_id, kind, role_id, attempt_generation, status,
+               driver, model, effort, prompt_path, prompt_sha256,
+               context_manifest_path, context_manifest_sha256, source_commit, started_at
+             ) values (?, ?, ?, 'external', ?, ?, 'awaiting_external', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            attemptId,
+            runId,
+            node.id,
+            node.role,
+            attemptGen,
+            route.target,
+            model,
+            effort,
+            extArtifacts.promptPath,
+            extArtifacts.promptSha256,
+            extArtifacts.contextManifestPath,
+            extArtifacts.contextManifestSha256,
+            effectiveSourceCommit,
+            startedAt,
+          );
+        });
+
+        const offer = await handoffManager.createOffer({
+          runId,
+          nodeId: node.id,
+          nodeName: node.name ?? node.id,
+          attemptId,
+          targetAgent:
+            route.missingCapabilities.includes('computer_use')
+              ? 'chatgpt-desktop'
+              : route.target === 'human'
+                ? 'human'
+                : 'external-agent',
+          requiredCapabilities:
+            requiredCapabilities.length > 0
+              ? requiredCapabilities
+              : route.missingCapabilities,
+          prompt,
+          contextManifest: externalContextManifest,
+          sourceCommit: effectiveSourceCommit,
+        });
+
+        const pausedAt = nowIso();
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update nodes set status = 'paused', updated_at = ? where id = ?`,
+          ).run(pausedAt, node.id);
+          db.prepare(
+            `update role_runs set status = 'paused', interrupted_at = ? where id = ?`,
+          ).run(pausedAt, roleRunId);
+          db.prepare(
+            `update workflow_instances
+             set status = 'paused',
+                 pause_reason = 'awaiting_external',
+                 decision_version = decision_version + 1,
+                 current_node_id = ?,
+                 paused_at = ?,
+                 updated_at = ?
+             where id = ?`,
+          ).run(node.id, pausedAt, pausedAt, runId);
+        });
+
+        // Never log plaintext handoffToken in audit_events!
+        await recordAudit(runId, 'workbench.handoff.offered', {
+          nodeId: node.id,
+          attemptId,
+          requestId: offer.task.requestId,
+          targetAgent: offer.task.targetAgent,
+          requiredCapabilities: offer.task.requiredCapabilities,
+          routeReason: route.reason,
+          inputDigest: offer.task.inputDigest,
+          sourceCommit: effectiveSourceCommit,
+          expiresAt: offer.task.expiresAt,
+        });
+        await emitEvent(sessionId, 'handoff/offered', {
+          runId,
+          nodeId: node.id,
+          requestId: offer.task.requestId,
+          targetAgent: offer.task.targetAgent,
+          requiredCapabilities: offer.task.requiredCapabilities,
+        });
+        return;
+      }
+
+      // Persist redacted prompt & context manifest outside outputDir (preserves Codex 4-segment invariant!)
+      const attemptArtifacts = persistAttemptArtifacts({
+        runId,
+        attemptId,
+        prompt,
+        contextManifest: {
+          runId,
+          nodeId: node.id,
+          roleId: node.role,
+          attemptGeneration: attemptGen,
+          driver,
+          model,
+          effort,
+          workspace: node.workspace,
+          sourceCommit: effectiveSourceCommit,
+          session: pkg.session,
+          documentRefs: pkg.documents.map((d) => ({
+            id: d.id,
+            docKey: d.docKey,
+            version: d.version,
+            delivery: d.delivery,
+            pinned: d.pinned,
+            filePath: d.filePath,
+            sha256: d.sha256,
+          })),
+          generalEntryIds: pkg.generalEntries.map((e) => e.id),
+          mountedArchiveIds: pkg.mountedArchives.map((a) => a.id),
+        },
+      });
+
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `insert into execution_attempts (
+             id, run_id, node_id, kind, role_id, attempt_generation, status,
+             driver, model, effort, prompt_path, prompt_sha256,
+             context_manifest_path, context_manifest_sha256, source_commit, started_at
+           ) values (?, ?, ?, 'node', ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          attemptId,
+          runId,
+          node.id,
+          node.role,
+          attemptGen,
+          driver,
+          model,
+          effort,
+          attemptArtifacts.promptPath,
+          attemptArtifacts.promptSha256,
+          attemptArtifacts.contextManifestPath,
+          attemptArtifacts.contextManifestSha256,
+          effectiveSourceCommit,
+          startedAt,
+        );
+      });
+
+      await recordAudit(runId, 'workbench.node.started', {
+        nodeId: node.id,
+        role: node.role,
+        attemptId,
+        attemptGeneration: attemptGen,
+        driver,
+        model,
+        effort,
+        workspace: node.workspace,
+        sourceCommit: effectiveSourceCommit,
+        promptSha256: attemptArtifacts.promptSha256,
+        contextManifestSha256: attemptArtifacts.contextManifestSha256,
       });
 
       // Exact 4-segment `.tekon/runs/<runId>/<nodeId>` layout matching Codex adapter contract
@@ -1101,7 +1822,8 @@ export function createWorkbenchRuntime(
       );
       mkdirSync(outputDir, { recursive: true });
       if (attemptGen > 1) {
-        // Clear stale handoff/doc files from prior attempt so rework never reads previous-gen output
+        // T15: Clear stale artifact-manifest.json, handoff.json, and doc files from prior attempt
+        rmSync(join(outputDir, 'artifact-manifest.json'), { force: true });
         rmSync(join(outputDir, 'handoff.json'), { force: true });
         if (node.doc_key) {
           rmSync(join(outputDir, `${node.doc_key}.md`), { force: true });
@@ -1126,6 +1848,7 @@ export function createWorkbenchRuntime(
 
       const { adapter } = resolver.resolve(driver);
       let realLease: WorktreeLease | null = null;
+      let readOnlySnapshot: { worktreePath: string; release: () => Promise<void> } | null = null;
       const failNode = async (errMsg: string, durMs: number) => {
         const finished = nowIso();
         liveNodeErrors.set(`${runId}:${node.id}`, errMsg);
@@ -1137,8 +1860,19 @@ export function createWorkbenchRuntime(
             `update role_runs set status = 'failed', completed_at = ? where id = ?`,
           ).run(finished, roleRunId);
           db.prepare(
+            `update execution_attempts
+             set status = 'failed', duration_ms = ?, error_message = ?, completed_at = ?
+             where id = ?`,
+          ).run(durMs, errMsg, finished, attemptId);
+          db.prepare(
             `update workflow_instances set status = 'failed', updated_at = ? where id = ?`,
           ).run(finished, runId);
+        });
+        await recordAudit(runId, 'workbench.node.failed', {
+          nodeId: node.id,
+          attemptId,
+          durationMs: durMs,
+          error: errMsg,
         });
         await emitEvent(sessionId, 'node/status', {
           runId,
@@ -1182,18 +1916,76 @@ export function createWorkbenchRuntime(
           return;
         }
       } else {
+        // P0-B: When workspace='none' and upstream promoted a sourceCommit, mount a
+        // detached read-only worktree snapshot at sourceCommit so reviewer inspects
+        // the committed delivery code instead of the user's dirty primary working tree!
+        let snapshotPath = repoPath;
+        if (
+          isReadOnlyWorkspace &&
+          effectiveSourceCommit &&
+          worktreeManager.createReadOnlySnapshot &&
+          (await isGitRepository(commandGateway, repoPath))
+        ) {
+          try {
+            readOnlySnapshot = await worktreeManager.createReadOnlySnapshot({
+              repoPath,
+              runId,
+              nodeId: node.id,
+              commitSha: effectiveSourceCommit,
+            });
+            snapshotPath = readOnlySnapshot.worktreePath;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            await failNode(
+              `创建只读代码快照（${effectiveSourceCommit}）失败：${msg}`,
+              Date.now() - startMs,
+            );
+            return;
+          }
+        }
         effectiveLease = {
           id: `lease_${runId}_${node.id}`,
           runId,
           nodeId: node.id,
           role: node.role,
           repoPath,
-          worktreePath: repoPath,
-          branchName: node.workspace === 'none' ? 'read-only' : 'in-place',
+          worktreePath: snapshotPath,
+          branchName: isReadOnlyWorkspace ? 'read-only' : 'in-place',
+          ...(effectiveSourceCommit ? { baseHead: effectiveSourceCommit } : {}),
           createdAt: startedAt,
         };
       }
 
+      const normalizedOverrides = normalizeProviderOverrides(model, effort);
+      const resumeThreadId =
+        pkg.session.mode === 'reuse' && pkg.session.providerThreadId
+          ? pkg.session.providerThreadId
+          : undefined;
+      // MF-1: When sending a delta prompt with resumeThreadId, also build the full stateless
+      // prefix prompt as fallbackPrompt so session_not_found fallback replays full context!
+      const fallbackBasePrompt = resumeThreadId
+        ? renderNodeContextPrompt({
+            pkg: {
+              ...pkg,
+              session: {
+                ...pkg.session,
+                mode: 'reset',
+                providerThreadId: undefined,
+              },
+            },
+            systemPrompt: frozenRole.systemPrompt,
+            overridePrompt: node.prompt ?? undefined,
+            docKey: node.doc_key ?? undefined,
+            expectedDoc: node.expected_doc ?? undefined,
+            readOnlyWorkspace: isReadOnlyWorkspace,
+          })
+        : undefined;
+      const fallbackPrompt =
+        fallbackBasePrompt !== undefined
+          ? isReadOnlyWorkspace && effectiveSourceCommit
+            ? `${fallbackBasePrompt}\n\n---\n\n> 代码快照绑定：当前只读工作区已检出上游提交 \`${effectiveSourceCommit}\`，请基于该提交审查源码。`
+            : fallbackBasePrompt
+          : undefined;
       const runInput: AgentRunInput = {
         roleConfig: { role: node.role, name: frozenRole.name },
         prompt,
@@ -1210,18 +2002,15 @@ export function createWorkbenchRuntime(
         artifactStore,
         requiredArtifactTypes: node.doc_key ? [node.doc_key] : [],
         signal,
-        providerOverrides: {
-          ...(model && model !== 'default' ? { model } : {}),
-          ...(effort && effort !== 'default' ? { effort } : {}),
-        },
-        ...(pkg.session.mode === 'reuse' && pkg.session.providerThreadId
-          ? { resumeThreadId: pkg.session.providerThreadId }
-          : {}),
+        ...(normalizedOverrides ? { providerOverrides: normalizedOverrides } : {}),
+        ...(resumeThreadId ? { resumeThreadId } : {}),
+        ...(fallbackPrompt ? { fallbackPrompt } : {}),
         onOutputLine,
         allowGeneralFallback: true,
+        readOnlyWorkspace: isReadOnlyWorkspace,
       };
 
-      let result;
+      let result: AgentRunResult;
       try {
         try {
           result = await adapter.runAgent(runInput);
@@ -1238,6 +2027,60 @@ export function createWorkbenchRuntime(
 
         const durationMs = result.durationMs ?? Date.now() - startMs;
         const finishedAt = nowIso();
+        const u = result.tokenUsage;
+        const invInput = u?.inputTokens ?? null;
+        const invCached = u?.cachedInputTokens ?? null;
+        const invCacheWrite = u?.cacheWriteTokens ?? null;
+        const invOutput = u?.outputTokens ?? null;
+        const invTotalInput =
+          u?.totalInputTokens ??
+          (invCacheWrite != null
+            ? (invInput ?? 0) + (invCached ?? 0) + invCacheWrite
+            : invInput);
+        const invCachePct =
+          u?.cacheReusePercent ??
+          (invTotalInput && invTotalInput > 0 && invCached != null
+            ? Math.min(100, Math.round((invCached / invTotalInput) * 100))
+            : null);
+        const invCostUsd = u?.costUsd ?? null;
+
+        // Record provider invocation ledger row (dual table for full retrospective)
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `insert into provider_invocations (
+               id, attempt_id, run_id, node_id, driver, model, effort,
+               resume_thread_id, returned_thread_id, resume_fallback,
+               exit_code, timed_out, cancelled, stdout_path, stderr_path,
+               input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
+               total_input_tokens, cache_reuse_percent, cost_usd, duration_ms, created_at
+             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            `inv_${randomUUID()}`,
+            attemptId,
+            runId,
+            node.id,
+            driver,
+            model,
+            effort,
+            resumeThreadId ?? null,
+            result.providerThreadId ?? null,
+            result.sessionResumeFallback ? 1 : 0,
+            result.exitCode ?? null,
+            result.timedOut ? 1 : 0,
+            result.cancelled || signal.aborted ? 1 : 0,
+            result.outputFiles?.[0] ?? null,
+            result.outputFiles?.[1] ?? null,
+            invInput,
+            invCached,
+            invCacheWrite,
+            invOutput,
+            invTotalInput,
+            invCachePct,
+            invCostUsd,
+            durationMs,
+            finishedAt,
+          );
+        });
 
         // Distinguish Pause abort vs Cancel abort!
         if (signal.aborted || result.cancelled) {
@@ -1252,6 +2095,11 @@ export function createWorkbenchRuntime(
               `update role_runs set status = ?, interrupted_at = ? where id = ?`,
             ).run(isPause ? 'paused' : 'interrupted', finishedAt, roleRunId);
             db.prepare(
+              `update execution_attempts
+               set status = ?, duration_ms = ?, completed_at = ?
+               where id = ?`,
+            ).run(isPause ? 'paused' : 'cancelled', durationMs, finishedAt, attemptId);
+            db.prepare(
               `update workflow_instances
                set status = ?, pause_reason = ?, paused_at = ?, updated_at = ?
                where id = ?`,
@@ -1263,6 +2111,11 @@ export function createWorkbenchRuntime(
               runId,
             );
           });
+          await recordAudit(
+            runId,
+            isPause ? 'workbench.node.paused' : 'workbench.node.cancelled',
+            { nodeId: node.id, attemptId, durationMs },
+          );
           await emitEvent(sessionId, 'node/status', {
             runId,
             nodeId: node.id,
@@ -1290,6 +2143,12 @@ export function createWorkbenchRuntime(
               await worktreeManager.promoteLeaseToRunBranch({
                 leaseId: realLease.id,
               });
+              effectiveSourceCommit = currentHead;
+              await writeQueue.enqueue(() => {
+                db.prepare(
+                  `update workflow_instances set source_commit = ?, updated_at = ? where id = ?`,
+                ).run(currentHead, nowIso(), runId);
+              });
             }
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
@@ -1305,6 +2164,9 @@ export function createWorkbenchRuntime(
           }
         }
       } finally {
+        if (readOnlySnapshot) {
+          await readOnlySnapshot.release().catch(() => {});
+        }
         if (realLease) {
           await worktreeManager.releaseLease(realLease.id).catch(() => {});
           await worktreeManager.cleanupRun(runId, repoPath).catch(() => {});
@@ -1314,16 +2176,19 @@ export function createWorkbenchRuntime(
       const durationMs = result.durationMs ?? Date.now() - startMs;
       const finishedAt = nowIso();
 
-      // Node succeeded! Persist handoff brief, private trace archive, role session, and token usage
+      // Node succeeded! Persist handoff brief (with explicit truncation marker, T14),
+      // private trace archive, role session, normalized token usage, and attempt completion.
       const handoffBrief =
         result.handoffBrief?.trim() ||
-        result.assistantText?.trim().slice(0, 1500) ||
-        `已完成「${node.name ?? node.id}」。`;
+        (result.assistantText?.trim()
+          ? truncateHandoffBrief(result.assistantText.trim()).text
+          : `已完成「${node.name ?? node.id}」。`);
       await contextManager.appendGeneralEntry({
         runId,
         nodeId: node.id,
         kind: 'handoff',
         content: handoffBrief,
+        attemptGeneration: attemptGen,
       });
 
       const prefs = contextManager.getPreferences();
@@ -1339,13 +2204,37 @@ export function createWorkbenchRuntime(
         });
       }
 
-      // Update role session anchor & token window tracking
-      const inputTokens = result.tokenUsage?.inputTokens ?? null;
-      const cachedTokens = result.tokenUsage?.cachedInputTokens ?? null;
-      const outputTokens = result.tokenUsage?.outputTokens ?? null;
+      // Normalized token/cache/cost accounting (T8)
+      const u = result.tokenUsage;
+      const inputTokens = u?.inputTokens ?? null;
+      const cachedTokens = u?.cachedInputTokens ?? null;
+      const cacheWriteTokens = u?.cacheWriteTokens ?? null;
+      const outputTokens = u?.outputTokens ?? null;
+      const totalInputTokens =
+        u?.totalInputTokens ??
+        (cacheWriteTokens != null
+          ? (inputTokens ?? 0) + (cachedTokens ?? 0) + cacheWriteTokens
+          : inputTokens);
+      const cacheReusePercent =
+        u?.cacheReusePercent ??
+        (totalInputTokens && totalInputTokens > 0 && cachedTokens != null
+          ? Math.min(100, Math.round((cachedTokens / totalInputTokens) * 100))
+          : null);
+      const costUsd = u?.costUsd ?? null;
 
       if (!frozenRole.isolated && node.context_mode !== 'isolated') {
         const prevSession = contextManager.getRoleSession(runId, node.role);
+        const matchKey = computeSessionMatchKey({
+          driver,
+          model,
+          effort,
+          systemPromptHash: hashSystemPrompt(frozenRole.systemPrompt),
+          workspaceMode: node.workspace,
+        });
+        // T8: Do not double-count cached prefix across turns — window occupancy equals latest turn's total input + output!
+        const currentWindowTokens =
+          (totalInputTokens ?? Math.ceil(prompt.length / 4)) +
+          (outputTokens ?? Math.ceil(handoffBrief.length / 4));
         await contextManager.upsertRoleSession({
           runId,
           roleId: node.role,
@@ -1353,11 +2242,12 @@ export function createWorkbenchRuntime(
           providerThreadId: result.sessionResumeFallback
             ? (result.providerThreadId ?? null)
             : (result.providerThreadId ?? prevSession?.providerThreadId ?? null),
-          anchorNodeId: prevSession?.anchorNodeId ?? node.id,
-          windowTokens:
-            (prevSession?.windowTokens ?? 0) +
-            (inputTokens ?? Math.round(prompt.length / 4)) +
-            (outputTokens ?? Math.round(handoffBrief.length / 4)),
+          anchorNodeId: node.id,
+          matchKey,
+          lastUsedAt: finishedAt,
+          lastDeliveredAt: finishedAt,
+          invalidated: false,
+          windowTokens: currentWindowTokens,
         });
       }
 
@@ -1386,20 +2276,65 @@ export function createWorkbenchRuntime(
                duration_ms = ?,
                token_input = ?,
                token_cached = ?,
+               token_cache_write = ?,
                token_output = ?,
+               cache_reuse_percent = ?,
+               cost_usd = ?,
                updated_at = ?
            where id = ?`,
         ).run(
           durationMs,
           inputTokens,
           cachedTokens,
+          cacheWriteTokens,
           outputTokens,
+          cacheReusePercent,
+          costUsd,
           finishedAt,
           node.id,
         );
         db.prepare(
           `update role_runs set status = 'passed', completed_at = ? where id = ?`,
         ).run(finishedAt, roleRunId);
+        db.prepare(
+          `update execution_attempts
+           set status = 'passed',
+               source_commit = ?,
+               input_tokens = ?,
+               cached_input_tokens = ?,
+               cache_write_tokens = ?,
+               output_tokens = ?,
+               total_input_tokens = ?,
+               cache_reuse_percent = ?,
+               cost_usd = ?,
+               duration_ms = ?,
+               completed_at = ?
+           where id = ?`,
+        ).run(
+          effectiveSourceCommit,
+          inputTokens,
+          cachedTokens,
+          cacheWriteTokens,
+          outputTokens,
+          totalInputTokens,
+          cacheReusePercent,
+          costUsd,
+          durationMs,
+          finishedAt,
+          attemptId,
+        );
+      });
+
+      await recordAudit(runId, 'workbench.node.completed', {
+        nodeId: node.id,
+        attemptId,
+        durationMs,
+        sourceCommit: effectiveSourceCommit,
+        totalInputTokens,
+        cachedTokens,
+        cacheReusePercent,
+        outputTokens,
+        costUsd,
       });
 
       await emitEvent(sessionId, 'node/status', {
@@ -1409,15 +2344,23 @@ export function createWorkbenchRuntime(
         durationMs,
       });
 
-      // Human confirmation checkpoint after node
+      // Human confirmation checkpoint after node (bump decision_version for CAS)
       if (node.confirm_after) {
         await writeQueue.enqueue(() => {
           db.prepare(
             `update workflow_instances
-             set status = 'paused', pause_reason = 'confirm_checkpoint',
-                 current_node_id = ?, paused_at = ?, updated_at = ?
+             set status = 'paused',
+                 pause_reason = 'confirm_checkpoint',
+                 decision_version = decision_version + 1,
+                 current_node_id = ?,
+                 paused_at = ?,
+                 updated_at = ?
              where id = ?`,
           ).run(node.id, finishedAt, finishedAt, runId);
+        });
+        await recordAudit(runId, 'workbench.checkpoint.waiting', {
+          nodeId: node.id,
+          attemptId,
         });
         await emitEvent(sessionId, 'checkpoint/waiting', {
           runId,
@@ -1437,6 +2380,7 @@ export function createWorkbenchRuntime(
          where id = ?`,
       ).run(doneAt, runId);
     });
+    await recordAudit(runId, 'workbench.run.completed', { runId });
     await emitEvent(sessionId, 'node/status', {
       runId,
       status: 'passed',
@@ -1496,10 +2440,29 @@ export function createWorkbenchRuntime(
       .join('\n');
 
     const { adapter } = resolver.resolve(resolved.snapshot.driver);
+    // T7: Include user-uploaded task attachments so the orchestrator plans with reference context
+    const attachmentDocs = contextManager
+      .listRunDocuments(runId)
+      .filter((d) => d.source === 'attachment');
+    const attachmentsSection =
+      attachmentDocs.length > 0
+        ? `# 参考附件\n\n${attachmentDocs
+            .map((d) => {
+              try {
+                const { content } = contextManager.getDocumentContent(runId, d.id);
+                return `## ${d.title} (${d.docKey})\n${content}`;
+              } catch {
+                return `## ${d.title} (${d.docKey})\n${d.summary}`;
+              }
+            })
+            .join('\n\n---\n\n')}`
+        : '';
+
     const basePrompt = [
       resolved.snapshot.systemPrompt,
       `# 可用角色库\n${roleCatalogText}`,
       `# 用户需求\n${prompt}`,
+      ...(attachmentsSection ? [attachmentsSection] : []),
       ...(extraInstruction ? [`# 补充调整要求\n${extraInstruction}`] : []),
       [
         '# 输出格式要求',
@@ -1550,6 +2513,53 @@ export function createWorkbenchRuntime(
       );
       mkdirSync(outputDir, { recursive: true });
 
+      const planAttemptId = `att_${randomUUID()}`;
+      const planStartedAt = nowIso();
+      const planStartMs = Date.now();
+      const planArtifacts = persistAttemptArtifacts({
+        runId,
+        attemptId: planAttemptId,
+        prompt: attemptPrompt,
+        contextManifest: {
+          runId,
+          kind: 'planning',
+          attempt,
+          roleId: orchRoleId,
+          driver: resolved.snapshot.driver,
+          model: resolved.snapshot.model,
+          effort: resolved.snapshot.effort,
+          attachmentIds: attachmentDocs.map((d) => d.id),
+          extraInstruction: extraInstruction ?? null,
+        },
+      });
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `insert into execution_attempts (
+             id, run_id, node_id, kind, role_id, attempt_generation, status,
+             driver, model, effort, prompt_path, prompt_sha256,
+             context_manifest_path, context_manifest_sha256, started_at
+           ) values (?, ?, null, 'planning', ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          planAttemptId,
+          runId,
+          orchRoleId,
+          attempt,
+          resolved.snapshot.driver,
+          resolved.snapshot.model,
+          resolved.snapshot.effort,
+          planArtifacts.promptPath,
+          planArtifacts.promptSha256,
+          planArtifacts.contextManifestPath,
+          planArtifacts.contextManifestSha256,
+          planStartedAt,
+        );
+      });
+
+      const planOverrides = normalizeProviderOverrides(
+        resolved.snapshot.model,
+        resolved.snapshot.effort,
+      );
+
       let res;
       try {
         res = await adapter.runAgent({
@@ -1562,8 +2572,8 @@ export function createWorkbenchRuntime(
             role: orchRoleId,
             repoPath,
             worktreePath: repoPath,
-            branchName: 'in-place',
-            createdAt: nowIso(),
+            branchName: 'read-only',
+            createdAt: planStartedAt,
           },
           outputDir,
           commandPolicy: defaultCommandPolicy(repoPath),
@@ -1575,32 +2585,79 @@ export function createWorkbenchRuntime(
             dataDir: join(repoPath, '.tekon'),
           },
           signal,
-          providerOverrides: {
-            ...(resolved.snapshot.model !== 'default'
-              ? { model: resolved.snapshot.model }
-              : {}),
-            ...(resolved.snapshot.effort !== 'default'
-              ? { effort: resolved.snapshot.effort }
-              : {}),
-          },
+          ...(planOverrides ? { providerOverrides: planOverrides } : {}),
           allowGeneralFallback: true,
+          readOnlyWorkspace: true,
         });
       } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update execution_attempts set status = 'failed', duration_ms = ?, error_message = ?, completed_at = ? where id = ?`,
+          ).run(Date.now() - planStartMs, msg, nowIso(), planAttemptId);
+        });
         if (signal.aborted) {
           await handlePlanningAbort();
           return;
         }
-        lastError = err instanceof Error ? err.message : String(err);
+        lastError = msg;
         continue;
       }
 
+      const planDurationMs = res.durationMs ?? Date.now() - planStartMs;
+      const planFinishedAt = nowIso();
+      const pu = res.tokenUsage;
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `insert into provider_invocations (
+             id, attempt_id, run_id, node_id, driver, model, effort,
+             returned_thread_id, exit_code, timed_out, cancelled,
+             stdout_path, stderr_path, input_tokens, cached_input_tokens,
+             cache_write_tokens, output_tokens, total_input_tokens,
+             cache_reuse_percent, cost_usd, duration_ms, created_at
+           ) values (?, ?, ?, null, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          `inv_${randomUUID()}`,
+          planAttemptId,
+          runId,
+          resolved.snapshot.driver,
+          resolved.snapshot.model,
+          resolved.snapshot.effort,
+          res.providerThreadId ?? null,
+          res.exitCode ?? null,
+          res.timedOut ? 1 : 0,
+          res.cancelled || signal.aborted ? 1 : 0,
+          res.outputFiles?.[0] ?? null,
+          res.outputFiles?.[1] ?? null,
+          pu?.inputTokens ?? null,
+          pu?.cachedInputTokens ?? null,
+          pu?.cacheWriteTokens ?? null,
+          pu?.outputTokens ?? null,
+          pu?.totalInputTokens ?? pu?.inputTokens ?? null,
+          pu?.cacheReusePercent ?? null,
+          pu?.costUsd ?? null,
+          planDurationMs,
+          planFinishedAt,
+        );
+      });
+
       if (signal.aborted || res.cancelled) {
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update execution_attempts set status = 'cancelled', duration_ms = ?, completed_at = ? where id = ?`,
+          ).run(planDurationMs, planFinishedAt, planAttemptId);
+        });
         await handlePlanningAbort();
         return;
       }
 
       if (res.exitCode !== 0 || res.timedOut) {
         lastError = res.diagnostic?.message ?? '编排者执行超时或异常退出';
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update execution_attempts set status = 'failed', duration_ms = ?, error_message = ?, completed_at = ? where id = ?`,
+          ).run(planDurationMs, lastError, planFinishedAt, planAttemptId);
+        });
         continue;
       }
 
@@ -1608,6 +2665,11 @@ export function createWorkbenchRuntime(
       const jsonMatch = rawText.match(/\{[\s\S]*\}/u);
       if (!jsonMatch) {
         lastError = '输出中未找到 JSON 对象';
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update execution_attempts set status = 'failed', duration_ms = ?, error_message = ?, completed_at = ? where id = ?`,
+          ).run(planDurationMs, lastError, planFinishedAt, planAttemptId);
+        });
         continue;
       }
       try {
@@ -1615,6 +2677,11 @@ export function createWorkbenchRuntime(
         const invalidRole = parsed.nodes.find((n) => !roleIds.has(n.roleId));
         if (invalidRole) {
           lastError = `引用了不存在的角色 '${invalidRole.roleId}'`;
+          await writeQueue.enqueue(() => {
+            db.prepare(
+              `update execution_attempts set status = 'failed', duration_ms = ?, error_message = ?, completed_at = ? where id = ?`,
+            ).run(planDurationMs, lastError, planFinishedAt, planAttemptId);
+          });
           continue;
         }
         const bp: DynamicBlueprint = {
@@ -1625,13 +2692,39 @@ export function createWorkbenchRuntime(
             docKey: n.docKey || `step-${idx + 1}`,
           })),
         };
+        const bpVersion = await recordBlueprintVersion({
+          runId,
+          source: extraInstruction ? 'replan' : 'planner',
+          blueprint: bp,
+          note: extraInstruction,
+          attemptId: planAttemptId,
+        });
         let reviewUpdated = false;
         await writeQueue.enqueue(() => {
+          db.prepare(
+            `update execution_attempts
+             set status = 'passed', input_tokens = ?, cached_input_tokens = ?,
+                 cache_write_tokens = ?, output_tokens = ?, total_input_tokens = ?,
+                 cache_reuse_percent = ?, cost_usd = ?, duration_ms = ?, completed_at = ?
+             where id = ?`,
+          ).run(
+            pu?.inputTokens ?? null,
+            pu?.cachedInputTokens ?? null,
+            pu?.cacheWriteTokens ?? null,
+            pu?.outputTokens ?? null,
+            pu?.totalInputTokens ?? pu?.inputTokens ?? null,
+            pu?.cacheReusePercent ?? null,
+            pu?.costUsd ?? null,
+            planDurationMs,
+            planFinishedAt,
+            planAttemptId,
+          );
           const info = db
             .prepare(
               `update workflow_instances
                set status = 'paused',
                    pause_reason = 'blueprint_review',
+                   decision_version = decision_version + 1,
                    blueprint_status = 'review',
                    blueprint_json = ?,
                    paused_at = ?,
@@ -1642,6 +2735,12 @@ export function createWorkbenchRuntime(
           reviewUpdated = info.changes === 1;
         });
         if (reviewUpdated) {
+          await recordAudit(runId, 'workbench.blueprint.planned', {
+            attemptId: planAttemptId,
+            version: bpVersion,
+            nodeCount: bp.nodes.length,
+            summary: bp.summary ?? null,
+          });
           await emitEvent(sessionId, 'blueprint/updated', {
             runId,
             blueprintStatus: 'review',
@@ -1651,6 +2750,11 @@ export function createWorkbenchRuntime(
         return;
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update execution_attempts set status = 'failed', duration_ms = ?, error_message = ?, completed_at = ? where id = ?`,
+          ).run(planDurationMs, lastError, nowIso(), planAttemptId);
+        });
       }
     }
 
@@ -1687,6 +2791,8 @@ export function createWorkbenchRuntime(
     overrideModel?: string;
     overrideEffort?: string;
     overridePrompt?: string;
+    executionTarget?: NodeExecutionTarget;
+    requires?: string[];
   };
 
   type PreparedNodeSpec = {
@@ -1704,6 +2810,7 @@ export function createWorkbenchRuntime(
       const res = await resolveRoleExecutionSpec(n.roleId, {
         model: n.overrideModel,
         effort: n.overrideEffort,
+        executionTarget: n.executionTarget,
       });
       if (!res.ok) {
         blockers.push({
@@ -1731,12 +2838,14 @@ export function createWorkbenchRuntime(
          id, run_id, phase_id, role, status, prompt, workspace, inputs, outputs,
          gates, dependencies, node_order, name, resolved_driver, resolved_model,
          resolved_effort, frozen_role_json, context_mode, doc_key, expected_doc,
-         confirm_after, attempt_generation, rework_count, created_at, updated_at
+         confirm_after, attempt_generation, rework_count,
+         execution_target, requires_capabilities, created_at, updated_at
        ) values (
          ?, ?, ?, ?, 'pending', ?, ?, '[]', '[]',
          '[]', ?, ?, ?, ?, ?,
          ?, ?, ?, ?, ?,
-         ?, 1, 0, ?, ?
+         ?, 1, 0,
+         ?, ?, ?, ?
        )`,
     );
     for (let i = 0; i < prepared.length; i += 1) {
@@ -1744,6 +2853,8 @@ export function createWorkbenchRuntime(
       const deps = i > 0 ? [prepared[i - 1]!.node.id] : [];
       const ws: NodeWorkspace =
         node.workspace ?? (node.roleId === 'coder' ? 'worktree' : 'none');
+      const execTarget: NodeExecutionTarget =
+        node.executionTarget ?? frozen.executionTarget ?? 'local';
       stmt.run(
         node.id,
         runId,
@@ -1762,6 +2873,8 @@ export function createWorkbenchRuntime(
         node.docKey ?? null,
         node.expectedDoc ?? null,
         node.confirmAfter ? 1 : 0,
+        execTarget,
+        JSON.stringify(node.requires ?? []),
         now,
         now,
       );
@@ -1787,6 +2900,191 @@ export function createWorkbenchRuntime(
     getWorkspaceInfo,
     listTasks,
     getTaskDetail,
+    listExecutionAttempts,
+    getAttemptDetail,
+    listBlueprintVersions,
+    getAuditSummary,
+    getActiveHandoff: (runId) => handoffManager.getActiveOffer(runId),
+    listExternalTasks: (runId) => handoffManager.listTasks(runId),
+    listEvidenceItems: (runId) => handoffManager.evidenceStore.listEvidence(runId),
+    exportHandoffBundle: (runId, requestId, outDir) =>
+      handoffManager.exportBundle(runId, requestId, outDir),
+
+    async submitExternalHandoff(runId, input) {
+      assertNotActivelyRunning(runId);
+      const task = getTaskDetail(runId);
+      assertWorkbenchOwnedTask(task);
+      const submitted = await handoffManager.submitHandoff(runId, input);
+      if (submitted.idempotentReplay) {
+        return getTaskDetail(runId);
+      }
+
+      const extTask = submitted.task;
+      const nodeRow = db
+        .prepare(
+          `select id, name, role, doc_key, expected_doc, confirm_after, attempt_generation
+           from nodes where id = ? and run_id = ?`,
+        )
+        .get(extTask.nodeId, runId) as
+        | {
+            id: string;
+            name: string | null;
+            role: Role;
+            doc_key: string | null;
+            expected_doc: string | null;
+            confirm_after: number | null;
+            attempt_generation: number | null;
+          }
+        | undefined;
+      if (!nodeRow) {
+        throw new Error(`NODE_NOT_FOUND: 节点 '${extTask.nodeId}' 不存在。`);
+      }
+
+      const summary = input.summary.trim();
+      const docBody = input.documentContent?.trim() || summary;
+      if (nodeRow.doc_key && docBody) {
+        await artifactStore.writeArtifact({
+          runId,
+          nodeId: nodeRow.id,
+          type: nodeRow.doc_key,
+          docKey: nodeRow.doc_key,
+          title: nodeRow.expected_doc ?? nodeRow.name ?? nodeRow.doc_key,
+          summary: summary.slice(0, 200),
+          content: docBody,
+        });
+        await emitEvent(task.sessionId, 'doc/created', {
+          runId,
+          nodeId: nodeRow.id,
+          count: 1,
+        });
+      }
+
+      const evidenceSummary =
+        submitted.evidenceItems.length > 0
+          ? `\n\n已归档证据 (${submitted.evidenceItems.length})：${submitted.evidenceItems.map((e) => `${e.title} (${e.kind}, ${e.filePath})`).join('；')}`
+          : '';
+      await contextManager.appendGeneralEntry({
+        runId,
+        nodeId: nodeRow.id,
+        kind: 'handoff',
+        content: truncateHandoffBrief(`${summary}${evidenceSummary}`).text,
+        attemptGeneration: nodeRow.attempt_generation ?? 1,
+      });
+
+      const finishedAt = new Date().toISOString();
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `update nodes set status = 'passed', updated_at = ? where id = ?`,
+        ).run(finishedAt, nodeRow.id);
+        db.prepare(
+          `update execution_attempts set status = 'passed', completed_at = ? where id = ?`,
+        ).run(finishedAt, extTask.attemptId);
+        db.prepare(
+          `update role_runs set status = 'passed', completed_at = ? where run_id = ? and node_id = ? and status = 'paused'`,
+        ).run(finishedAt, runId, nodeRow.id);
+      });
+
+      await recordAudit(runId, 'workbench.handoff.submitted', {
+        nodeId: nodeRow.id,
+        requestId: extTask.requestId,
+        attemptId: extTask.attemptId,
+        executorIdentity: extTask.executorIdentity,
+        evidenceIds: submitted.evidenceItems.map((e) => e.id),
+      });
+      await recordAudit(runId, 'workbench.handoff.verified', {
+        nodeId: nodeRow.id,
+        requestId: extTask.requestId,
+        inputDigest: extTask.inputDigest,
+        sourceCommit: extTask.sourceCommit,
+      });
+      await recordAudit(runId, 'workbench.handoff.completed', {
+        nodeId: nodeRow.id,
+        requestId: extTask.requestId,
+      });
+
+      await emitEvent(task.sessionId, 'node/status', {
+        runId,
+        nodeId: nodeRow.id,
+        status: 'passed',
+      });
+
+      if (nodeRow.confirm_after) {
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update workflow_instances
+             set status = 'paused',
+                 pause_reason = 'confirm_checkpoint',
+                 decision_version = decision_version + 1,
+                 current_node_id = ?,
+                 paused_at = ?,
+                 updated_at = ?
+             where id = ?`,
+          ).run(nodeRow.id, finishedAt, finishedAt, runId);
+        });
+        await emitEvent(task.sessionId, 'checkpoint/waiting', {
+          runId,
+          nodeId: nodeRow.id,
+          nodeName: nodeRow.name ?? nodeRow.id,
+        });
+        return getTaskDetail(runId);
+      }
+
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `update workflow_instances
+           set status = 'running',
+               pause_reason = null,
+               paused_at = null,
+               decision_version = decision_version + 1,
+               updated_at = ?
+           where id = ?`,
+        ).run(finishedAt, runId);
+      });
+      launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
+      return getTaskDetail(runId);
+    },
+
+    async rejectExternalHandoff(runId, input) {
+      assertNotActivelyRunning(runId);
+      const task = getTaskDetail(runId);
+      assertWorkbenchOwnedTask(task);
+      const rejected = await handoffManager.rejectHandoff(runId, input);
+      const now = new Date().toISOString();
+      liveNodeErrors.set(
+        `${runId}:${rejected.nodeId}`,
+        `外部交接已驳回：${rejected.rejectionReason ?? input.reason}`,
+      );
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `update nodes set status = 'failed', updated_at = ? where id = ?`,
+        ).run(now, rejected.nodeId);
+        db.prepare(
+          `update execution_attempts
+           set status = 'failed', error_message = ?, completed_at = ?
+           where id = ?`,
+        ).run(rejected.rejectionReason ?? input.reason, now, rejected.attemptId);
+        db.prepare(
+          `update workflow_instances
+           set status = 'failed',
+               pause_reason = null,
+               decision_version = decision_version + 1,
+               updated_at = ?
+           where id = ?`,
+        ).run(now, runId);
+      });
+      await recordAudit(runId, 'workbench.handoff.rejected', {
+        nodeId: rejected.nodeId,
+        requestId: rejected.requestId,
+        reason: rejected.rejectionReason ?? input.reason,
+      });
+      await emitEvent(task.sessionId, 'node/status', {
+        runId,
+        nodeId: rejected.nodeId,
+        status: 'failed',
+        error: rejected.rejectionReason ?? input.reason,
+      });
+      return getTaskDetail(runId);
+    },
 
     async createTask(input) {
       const prompt = input.prompt.trim();
@@ -1827,6 +3125,8 @@ export function createWorkbenchRuntime(
             overrideModel: n.overrideModel,
             overrideEffort: n.overrideEffort,
             overridePrompt: n.overridePrompt,
+            executionTarget: n.executionTarget,
+            requires: n.requires,
           })),
         );
         if (blockers.length > 0) {
@@ -1881,6 +3181,12 @@ export function createWorkbenchRuntime(
 
         await materializePreparedNodes(runId, phaseId, prepared);
 
+        await recordAudit(runId, 'workbench.task.created', {
+          mode: 'static',
+          templateId: wf.id,
+          nodeCount: prepared.length,
+        });
+
         launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
         return { runId, sessionId, task: getTaskDetail(runId) };
       }
@@ -1923,6 +3229,11 @@ export function createWorkbenchRuntime(
       if (input.attachments?.length) {
         await contextManager.addTaskAttachments(runId, input.attachments);
       }
+
+      await recordAudit(runId, 'workbench.task.created', {
+        mode: 'dynamic',
+        attachmentCount: input.attachments?.length ?? 0,
+      });
 
       launchBackground(runId, (sig) =>
         runDynamicPlanning(runId, prompt, undefined, sig),
@@ -2019,6 +3330,7 @@ export function createWorkbenchRuntime(
         await active.promise;
       }
       const now = new Date().toISOString();
+      await handoffManager.cancelActiveOffers(runId);
       await writeQueue.enqueue(() => {
         db.prepare(
           `update workflow_instances
@@ -2057,27 +3369,61 @@ export function createWorkbenchRuntime(
       return getTaskDetail(runId);
     },
 
-    async approveCheckpoint(runId) {
+    async approveCheckpoint(runId, options) {
       assertNotActivelyRunning(runId);
       const task = getTaskDetail(runId);
       assertWorkbenchOwnedTask(task);
       if (task.status !== 'paused' || task.pauseReason !== 'confirm_checkpoint') {
         throw new Error('NO_PENDING_CHECKPOINT: 当前任务没有待确认的人工确认点。');
       }
+      if (
+        options?.expectedDecisionVersion !== undefined &&
+        options.expectedDecisionVersion !== task.decisionVersion
+      ) {
+        throw new Error(
+          `CHECKPOINT_STALE: 确认点版本已过期（预期 ${options.expectedDecisionVersion}，当前 ${task.decisionVersion}），请刷新后重试。`,
+        );
+      }
+      if (
+        options?.expectedNodeId !== undefined &&
+        options.expectedNodeId !== task.currentNodeId
+      ) {
+        throw new Error(
+          `CHECKPOINT_STALE: 确认点节点已变化（预期 ${options.expectedNodeId}，当前 ${task.currentNodeId ?? 'none'}），请刷新后重试。`,
+        );
+      }
+      if (options?.expectedAttemptGeneration !== undefined) {
+        const curNode = task.nodes.find((n) => n.id === task.currentNodeId);
+        if (!curNode || curNode.attemptGeneration !== options.expectedAttemptGeneration) {
+          throw new Error(
+            `CHECKPOINT_STALE: 节点执行代次已变化（预期 ${options.expectedAttemptGeneration}），请刷新后重试。`,
+          );
+        }
+      }
       let updatedRows = 0;
       await writeQueue.enqueue(() => {
         const info = db
           .prepare(
             `update workflow_instances
-             set status = 'running', pause_reason = null, updated_at = ?
-             where id = ? and status = 'paused' and pause_reason = 'confirm_checkpoint'`,
+             set status = 'running',
+                 pause_reason = null,
+                 decision_version = decision_version + 1,
+                 updated_at = ?
+             where id = ?
+               and status = 'paused'
+               and pause_reason = 'confirm_checkpoint'
+               and decision_version = ?`,
           )
-          .run(new Date().toISOString(), runId);
+          .run(new Date().toISOString(), runId, task.decisionVersion);
         updatedRows = info.changes;
       });
       if (updatedRows !== 1) {
-        throw new Error('NO_PENDING_CHECKPOINT: 任务状态已变化，无法确认并继续执行。');
+        throw new Error('CHECKPOINT_STALE: 任务状态已并发变更，无法确认并继续执行。');
       }
+      await recordAudit(runId, 'workbench.checkpoint.approved', {
+        nodeId: task.currentNodeId,
+        decisionVersion: task.decisionVersion + 1,
+      });
       launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
       return getTaskDetail(runId);
     },
@@ -2126,6 +3472,15 @@ export function createWorkbenchRuntime(
 
       const now = new Date().toISOString();
       const nodesToRework = task.nodes.slice(targetIdx);
+      await handoffManager.cancelActiveOffers(runId);
+      // T12: Supersede stale handoffs from reworked/downstream nodes & reset their role sessions
+      const supersededCount = await contextManager.supersedeEntriesForNodes(
+        runId,
+        nodesToRework.map((n) => n.id),
+      );
+      const resetRoles = [...new Set(nodesToRework.map((n) => n.role))];
+      await contextManager.resetRoleSessions(runId, resetRoles);
+
       await writeQueue.enqueue(() => {
         for (const n of nodesToRework) {
           const nextStatus: NodeStatus =
@@ -2141,9 +3496,20 @@ export function createWorkbenchRuntime(
         }
         db.prepare(
           `update workflow_instances
-           set status = 'running', pause_reason = null, paused_at = null, updated_at = ?
+           set status = 'running',
+               pause_reason = null,
+               paused_at = null,
+               decision_version = decision_version + 1,
+               updated_at = ?
            where id = ?`,
         ).run(now, runId);
+      });
+
+      await recordAudit(runId, 'workbench.rework.triggered', {
+        targetNodeId,
+        note: feedback,
+        supersededCount,
+        resetRoles,
       });
 
       launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
@@ -2173,26 +3539,33 @@ export function createWorkbenchRuntime(
       }
 
       const candidateDriver = override?.driver?.trim() || target.driver;
-      const snap = await getAgentsSnapshot();
-      const candidateAgent = snap.agents.find((a) => a.id === candidateDriver);
-      if (!resolver.has(candidateDriver)) {
-        throw new Error(
-          `PREFLIGHT_BLOCKED: ${
-            candidateAgent?.unsupportedHint ??
-            `执行驱动「${candidateDriver}」尚未注册到当前运行时，请切换为可用 Agent 后再重试`
-          }`,
-        );
+      const isExternalTarget =
+        (target.executionTarget === 'external' || target.executionTarget === 'human') &&
+        !override?.driver;
+      if (!isExternalTarget) {
+        const snap = await getAgentsSnapshot();
+        const candidateAgent = snap.agents.find((a) => a.id === candidateDriver);
+        if (!resolver.has(candidateDriver)) {
+          throw new Error(
+            `PREFLIGHT_BLOCKED: ${
+              candidateAgent?.unsupportedHint ??
+              `执行驱动「${candidateDriver}」尚未注册到当前运行时，请切换为可用 Agent 后再重试`
+            }`,
+          );
+        }
+        if (candidateDriver !== 'mock' && !isAgentExecutable(candidateAgent)) {
+          const msg =
+            candidateAgent?.status === 'unauthenticated'
+              ? `Agent「${candidateDriver}」未登录，无法重试`
+              : candidateAgent?.status === 'unsupported'
+                ? candidateAgent.unsupportedHint ??
+                  `执行驱动「${candidateDriver}」尚未注册到当前运行时，请切换为可用 Agent`
+                : `Agent「${candidateDriver}」未安装或未就绪，无法重试`;
+          throw new Error(`PREFLIGHT_BLOCKED: ${msg}`);
+        }
       }
-      if (candidateDriver !== 'mock' && !isAgentExecutable(candidateAgent)) {
-        const msg =
-          candidateAgent?.status === 'unauthenticated'
-            ? `Agent「${candidateDriver}」未登录，无法重试`
-            : candidateAgent?.status === 'unsupported'
-              ? candidateAgent.unsupportedHint ??
-                `执行驱动「${candidateDriver}」尚未注册到当前运行时，请切换为可用 Agent`
-              : `Agent「${candidateDriver}」未安装或未就绪，无法重试`;
-        throw new Error(`PREFLIGHT_BLOCKED: ${msg}`);
-      }
+
+      await handoffManager.cancelActiveOffers(runId);
 
       const now = new Date().toISOString();
       let retryUpdated = false;
@@ -2210,7 +3583,7 @@ export function createWorkbenchRuntime(
         };
         const wfInfo = db
           .prepare(
-            `update workflow_instances set status = 'running', updated_at = ?
+            `update workflow_instances set status = 'running', pause_reason = null, updated_at = ?
              where id = ? and status not in ('cancelled', 'passed')`,
           )
           .run(now, runId);
@@ -2250,6 +3623,12 @@ export function createWorkbenchRuntime(
       }
 
       liveNodeErrors.delete(`${runId}:${nodeId}`);
+      await recordAudit(runId, 'workbench.retry.triggered', {
+        nodeId,
+        driver: override?.driver ?? target.driver,
+        model: override?.model ?? target.model,
+        effort: override?.effort ?? target.effort,
+      });
       launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
       return getTaskDetail(runId);
     },
@@ -2270,13 +3649,35 @@ export function createWorkbenchRuntime(
         throw new Error(`PREFLIGHT_BLOCKED: ${resolved.blocker.message}`);
       }
 
+      // T6 + SF-3: Validate driver, matchKey (model/effort/systemPromptHash), invalidation, and TTL
+      // before reusing thread; build full stateless prompt as fallbackPrompt (MF-1)!
+      const roleSession = contextManager.getRoleSession(runId, roleId);
+      const expectedFollowMatchPrefix = [
+        resolved.snapshot.driver,
+        resolved.snapshot.model,
+        resolved.snapshot.effort,
+        hashSystemPrompt(resolved.snapshot.systemPrompt),
+      ].join('|');
+      const matchKeyCompatible =
+        !roleSession?.matchKey ||
+        roleSession.matchKey.startsWith(`${expectedFollowMatchPrefix}|`);
+      const canReuseThread = Boolean(
+        roleSession?.providerThreadId &&
+          roleSession.driver === resolved.snapshot.driver &&
+          matchKeyCompatible &&
+          !roleSession.invalidated &&
+          roleSession.reuseMode !== 'reset' &&
+          (!roleSession.lastUsedAt ||
+            Date.now() - Date.parse(roleSession.lastUsedAt) <= DEFAULT_RESUME_TTL_MS),
+      );
+
       const docsSummary = task.documents
         .map((d) => {
           const { content } = contextManager.getDocumentContent(runId, d.id);
           return `## ${d.title} (${d.docKey} v${d.version})\n${content}`;
         })
         .join('\n\n---\n\n');
-      const fullPrompt = [
+      const statelessFullPrompt = [
         resolved.snapshot.systemPrompt,
         `# 任务原始目标\n${task.prompt}`,
         docsSummary ? `# 最新固化文档\n${docsSummary}` : '',
@@ -2285,7 +3686,32 @@ export function createWorkbenchRuntime(
         .filter(Boolean)
         .join('\n\n---\n\n');
 
-      const roleSession = contextManager.getRoleSession(runId, roleId);
+      let fullPrompt: string;
+      if (canReuseThread) {
+        const anchorTs = roleSession?.lastDeliveredAt
+          ? Date.parse(roleSession.lastDeliveredAt)
+          : Number.NaN;
+        const newDocs = task.documents.filter((d) => {
+          if (!Number.isFinite(anchorTs)) return false;
+          const ts = Date.parse(d.createdAt);
+          return Number.isFinite(ts) && ts > anchorTs;
+        });
+        const deltaDocsSummary = newDocs
+          .map((d) => {
+            const { content } = contextManager.getDocumentContent(runId, d.id);
+            return `## ${d.title} (${d.docKey} v${d.version})\n${content}`;
+          })
+          .join('\n\n---\n\n');
+        fullPrompt = [
+          deltaDocsSummary ? `# 新增/更新固化文档\n${deltaDocsSummary}` : '',
+          `# 用户追问\n${userPrompt}`,
+        ]
+          .filter(Boolean)
+          .join('\n\n---\n\n');
+      } else {
+        fullPrompt = statelessFullPrompt;
+      }
+
       const followNodeId = `followup-${Date.now()}`;
       const outputDir = resolveSafeTekonPath(
         repoPath,
@@ -2293,6 +3719,50 @@ export function createWorkbenchRuntime(
       );
       mkdirSync(outputDir, { recursive: true });
 
+      const attemptId = `att_${randomUUID()}`;
+      const startedAt = new Date().toISOString();
+      const startMs = Date.now();
+      const attemptArtifacts = persistAttemptArtifacts({
+        runId,
+        attemptId,
+        prompt: fullPrompt,
+        contextManifest: {
+          runId,
+          kind: 'followup',
+          roleId,
+          driver: resolved.snapshot.driver,
+          model: resolved.snapshot.model,
+          effort: resolved.snapshot.effort,
+          reusedThread: canReuseThread,
+          resumeThreadId: canReuseThread ? roleSession?.providerThreadId : null,
+        },
+      });
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `insert into execution_attempts (
+             id, run_id, node_id, kind, role_id, attempt_generation, status,
+             driver, model, effort, prompt_path, prompt_sha256,
+             context_manifest_path, context_manifest_sha256, started_at
+           ) values (?, ?, null, 'followup', ?, 1, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          attemptId,
+          runId,
+          roleId,
+          resolved.snapshot.driver,
+          resolved.snapshot.model,
+          resolved.snapshot.effort,
+          attemptArtifacts.promptPath,
+          attemptArtifacts.promptSha256,
+          attemptArtifacts.contextManifestPath,
+          attemptArtifacts.contextManifestSha256,
+          startedAt,
+        );
+      });
+
+      const followOverrides = normalizeProviderOverrides(
+        resolved.snapshot.model,
+        resolved.snapshot.effort,
+      );
       const { adapter } = resolver.resolve(resolved.snapshot.driver);
       let res;
       try {
@@ -2307,7 +3777,7 @@ export function createWorkbenchRuntime(
             repoPath,
             worktreePath: repoPath,
             branchName: 'read-only',
-            createdAt: new Date().toISOString(),
+            createdAt: startedAt,
           },
           outputDir,
           commandPolicy: defaultCommandPolicy(repoPath),
@@ -2318,42 +3788,132 @@ export function createWorkbenchRuntime(
             repoPath,
             dataDir: join(repoPath, '.tekon'),
           },
-          providerOverrides: {
-            ...(resolved.snapshot.model !== 'default'
-              ? { model: resolved.snapshot.model }
-              : {}),
-            ...(resolved.snapshot.effort !== 'default'
-              ? { effort: resolved.snapshot.effort }
-              : {}),
-          },
-          ...(roleSession?.providerThreadId
-            ? { resumeThreadId: roleSession.providerThreadId }
+          ...(followOverrides ? { providerOverrides: followOverrides } : {}),
+          ...(canReuseThread && roleSession?.providerThreadId
+            ? {
+                resumeThreadId: roleSession.providerThreadId,
+                fallbackPrompt: statelessFullPrompt,
+              }
             : {}),
           allowGeneralFallback: true,
+          readOnlyWorkspace: true,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update execution_attempts set status = 'failed', duration_ms = ?, error_message = ?, completed_at = ? where id = ?`,
+          ).run(Date.now() - startMs, msg, new Date().toISOString(), attemptId);
+        });
         throw new Error(`FOLLOWUP_FAILED: 追问执行失败（${msg}）。`);
       }
 
+      const durMs = res.durationMs ?? Date.now() - startMs;
+      const finishedAt = new Date().toISOString();
+      const fu = res.tokenUsage;
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `insert into provider_invocations (
+             id, attempt_id, run_id, node_id, driver, model, effort,
+             resume_thread_id, returned_thread_id, resume_fallback,
+             exit_code, timed_out, cancelled, stdout_path, stderr_path,
+             input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
+             total_input_tokens, cache_reuse_percent, cost_usd, duration_ms, created_at
+           ) values (?, ?, ?, null, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          `inv_${randomUUID()}`,
+          attemptId,
+          runId,
+          resolved.snapshot.driver,
+          resolved.snapshot.model,
+          resolved.snapshot.effort,
+          canReuseThread ? (roleSession?.providerThreadId ?? null) : null,
+          res.providerThreadId ?? null,
+          res.sessionResumeFallback ? 1 : 0,
+          res.exitCode ?? null,
+          res.timedOut ? 1 : 0,
+          res.cancelled ? 1 : 0,
+          res.outputFiles?.[0] ?? null,
+          res.outputFiles?.[1] ?? null,
+          fu?.inputTokens ?? null,
+          fu?.cachedInputTokens ?? null,
+          fu?.cacheWriteTokens ?? null,
+          fu?.outputTokens ?? null,
+          fu?.totalInputTokens ?? fu?.inputTokens ?? null,
+          fu?.cacheReusePercent ?? null,
+          fu?.costUsd ?? null,
+          durMs,
+          finishedAt,
+        );
+      });
+
+      const failFollowUp = async (errMsg: string): Promise<never> => {
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update execution_attempts set status = 'failed', duration_ms = ?, error_message = ?, completed_at = ? where id = ?`,
+          ).run(durMs, errMsg, finishedAt, attemptId);
+        });
+        throw new Error(errMsg);
+      };
+
       if (res.cancelled) {
-        throw new Error('FOLLOWUP_FAILED: 追问已取消，请重试。');
+        await failFollowUp('FOLLOWUP_FAILED: 追问已取消，请重试。');
       }
       if (res.timedOut) {
         const detail = res.diagnostic?.message?.trim();
-        throw new Error(
+        await failFollowUp(
           `FOLLOWUP_FAILED: 追问执行超时${detail ? `（${detail}）` : ''}，请重试。`,
         );
       }
       if (res.exitCode !== 0) {
         const detail =
           res.diagnostic?.message?.trim() || `退出码 ${res.exitCode ?? 1}`;
-        throw new Error(`FOLLOWUP_FAILED: 追问执行失败（${detail}）。`);
+        await failFollowUp(`FOLLOWUP_FAILED: 追问执行失败（${detail}）。`);
       }
 
       const reply = res.assistantText?.trim() || res.handoffBrief?.trim();
       if (!reply) {
-        throw new Error('FOLLOWUP_FAILED: Agent 未返回有效追问回复，请重试。');
+        await failFollowUp('FOLLOWUP_FAILED: Agent 未返回有效追问回复，请重试。');
+      }
+
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `update execution_attempts
+           set status = 'passed', input_tokens = ?, cached_input_tokens = ?,
+               cache_write_tokens = ?, output_tokens = ?, total_input_tokens = ?,
+               cache_reuse_percent = ?, cost_usd = ?, duration_ms = ?, completed_at = ?
+           where id = ?`,
+        ).run(
+          fu?.inputTokens ?? null,
+          fu?.cachedInputTokens ?? null,
+          fu?.cacheWriteTokens ?? null,
+          fu?.outputTokens ?? null,
+          fu?.totalInputTokens ?? fu?.inputTokens ?? null,
+          fu?.cacheReusePercent ?? null,
+          fu?.costUsd ?? null,
+          durMs,
+          finishedAt,
+          attemptId,
+        );
+      });
+
+      // T6: Update role session providerThreadId & timestamps after follow-up
+      if (!resolved.snapshot.isolated) {
+        const nextThreadId = res.sessionResumeFallback
+          ? (res.providerThreadId ?? null)
+          : (res.providerThreadId ?? roleSession?.providerThreadId ?? null);
+        await contextManager.upsertRoleSession({
+          runId,
+          roleId,
+          driver: resolved.snapshot.driver,
+          providerThreadId: nextThreadId,
+          lastUsedAt: finishedAt,
+          lastDeliveredAt: finishedAt,
+          invalidated: false,
+          windowTokens:
+            (fu?.totalInputTokens ?? fu?.inputTokens ?? Math.ceil(fullPrompt.length / 4)) +
+            (fu?.outputTokens ?? Math.ceil(reply!.length / 4)),
+        });
       }
 
       await contextManager.recordFollowUpTurn({
@@ -2362,7 +3922,14 @@ export function createWorkbenchRuntime(
         driver: resolved.snapshot.driver,
         model: resolved.snapshot.model,
         userText: userPrompt,
-        assistantText: reply,
+        assistantText: reply!,
+      });
+      await recordAudit(runId, 'workbench.followup.completed', {
+        attemptId,
+        roleId,
+        driver: resolved.snapshot.driver,
+        model: resolved.snapshot.model,
+        reusedThread: canReuseThread,
       });
       await emitEvent(task.sessionId, 'followup/completed', { runId, roleId });
       return getTaskDetail(runId);
@@ -2404,6 +3971,15 @@ export function createWorkbenchRuntime(
       if (bpUpdated !== 1) {
         throw new Error('BLUEPRINT_NOT_EDITABLE: 任务状态已变化，无法保存蓝图修改。');
       }
+      const ver = await recordBlueprintVersion({
+        runId,
+        source: 'user_edit',
+        blueprint: bp,
+      });
+      await recordAudit(runId, 'workbench.blueprint.updated', {
+        version: ver,
+        nodeCount: bp.nodes.length,
+      });
       return getTaskDetail(runId);
     },
 
@@ -2469,6 +4045,8 @@ export function createWorkbenchRuntime(
           confirmAfter: n.confirmAfter,
           overrideModel: n.overrideModel,
           overrideEffort: n.overrideEffort,
+          executionTarget: n.executionTarget,
+          requires: n.requires,
         })),
       );
       if (blockers.length > 0) {
@@ -2497,6 +4075,15 @@ export function createWorkbenchRuntime(
       if (updatedRows !== 1) {
         throw new Error('BLUEPRINT_NOT_READY: 任务状态已变化，无法确认并启动动态蓝图。');
       }
+      const confirmVer = await recordBlueprintVersion({
+        runId,
+        source: 'confirmed',
+        blueprint: task.blueprint,
+      });
+      await recordAudit(runId, 'workbench.blueprint.confirmed', {
+        version: confirmVer,
+        nodeCount: prepared.length,
+      });
 
       launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
       return getTaskDetail(runId);
@@ -2516,6 +4103,8 @@ export function createWorkbenchRuntime(
               overrideModel: n.overrideModel,
               overrideEffort: n.overrideEffort,
               contextMode: n.contextMode ?? 'auto',
+              executionTarget: n.executionTarget,
+              requires: n.requires,
             }))
           : task.nodes.map((n, idx) => ({
               id: `n${idx + 1}`,
@@ -2525,6 +4114,8 @@ export function createWorkbenchRuntime(
               expectedDoc: n.expectedDoc ?? undefined,
               confirmAfter: n.confirmAfter,
               contextMode: n.contextMode,
+              executionTarget: n.executionTarget,
+              requires: n.requiresCapabilities.length > 0 ? n.requiresCapabilities : undefined,
             }));
 
       const templateId = input.id?.trim() || slugifyId(input.name, 'tpl');

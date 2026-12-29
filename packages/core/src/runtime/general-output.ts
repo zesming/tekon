@@ -11,14 +11,223 @@ export interface ParsedProviderStdout {
   tokenUsage?: AgentRunResult['tokenUsage'];
 }
 
+export const DEFAULT_HANDOFF_MAX_CHARS = 1500;
+
 /**
- * Extracts assistant prose, session/thread ID, and real token usage (including
- * prompt cache read tokens) from Claude Code json/stream-json or Codex jsonl stdout.
+ * Truncates a handoff brief while preserving an explicit truncation marker so
+ * downstream nodes and reviewers know content was shortened rather than complete.
  */
+export function truncateHandoffBrief(
+  text: string,
+  maxChars = DEFAULT_HANDOFF_MAX_CHARS,
+): { text: string; truncated: boolean } {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) {
+    return { text: trimmed, truncated: false };
+  }
+  const marker = `\n\n[已截断：原文共 ${trimmed.length} 字，完整正文请查看节点文档或回溯记录]`;
+  const keep = Math.max(0, maxChars - marker.length);
+  return {
+    text: `${trimmed.slice(0, keep).trimEnd()}${marker}`,
+    truncated: true,
+  };
+}
+
+/**
+ * Detects whether a resume failure stderr/stdout indicates a missing or expired
+ * provider session/thread. Only such failures should trigger a stateless retry;
+ * ordinary task/API/permission failures must NOT cause duplicate execution (T3).
+ */
+export function isSessionNotFoundFailure(
+  stderrText: string,
+  stdoutText = '',
+): boolean {
+  const combined = `${stderrText}\n${stdoutText}`;
+  return /session[_ -]?not[_ -]?found|thread[_ -]?not[_ -]?found|no conversation found|conversation not found|invalid session|unknown session|expired session|cannot resume|could not find (?:session|thread|conversation)|resume.*not found/iu.test(
+    combined,
+  );
+}
+
+function normalizeClaudeUsage(
+  usage: Record<string, unknown>,
+  envelope?: Record<string, unknown>,
+): AgentRunResult['tokenUsage'] | undefined {
+  const inputTokens =
+    typeof usage.input_tokens === 'number' ? usage.input_tokens : undefined;
+  const cachedInputTokens =
+    typeof usage.cache_read_input_tokens === 'number'
+      ? usage.cache_read_input_tokens
+      : undefined;
+  const cacheWriteTokens =
+    typeof usage.cache_creation_input_tokens === 'number'
+      ? usage.cache_creation_input_tokens
+      : undefined;
+  const outputTokens =
+    typeof usage.output_tokens === 'number' ? usage.output_tokens : undefined;
+  const costUsd =
+    typeof envelope?.total_cost_usd === 'number'
+      ? envelope.total_cost_usd
+      : typeof envelope?.cost_usd === 'number'
+        ? envelope.cost_usd
+        : undefined;
+
+  if (
+    inputTokens === undefined &&
+    cachedInputTokens === undefined &&
+    cacheWriteTokens === undefined &&
+    outputTokens === undefined &&
+    costUsd === undefined
+  ) {
+    return undefined;
+  }
+
+  // Claude semantics: input_tokens EXCLUDES cache_read_input_tokens and cache_creation_input_tokens
+  const totalInputTokens =
+    inputTokens !== undefined ||
+    cachedInputTokens !== undefined ||
+    cacheWriteTokens !== undefined
+      ? (inputTokens ?? 0) + (cachedInputTokens ?? 0) + (cacheWriteTokens ?? 0)
+      : undefined;
+  const cacheReusePercent =
+    totalInputTokens !== undefined &&
+    totalInputTokens > 0 &&
+    cachedInputTokens !== undefined
+      ? Math.min(
+          100,
+          Math.max(0, Math.round((cachedInputTokens / totalInputTokens) * 100)),
+        )
+      : undefined;
+
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(totalInputTokens !== undefined ? { totalInputTokens } : {}),
+    ...(cacheReusePercent !== undefined ? { cacheReusePercent } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
+}
+
+function normalizeCodexUsage(
+  usage: Record<string, unknown>,
+  envelope?: Record<string, unknown>,
+): AgentRunResult['tokenUsage'] | undefined {
+  const inputTokens =
+    typeof usage.input_tokens === 'number' ? usage.input_tokens : undefined;
+  const cachedInputTokens =
+    typeof usage.cached_input_tokens === 'number'
+      ? usage.cached_input_tokens
+      : undefined;
+  const outputTokens =
+    typeof usage.output_tokens === 'number' ? usage.output_tokens : undefined;
+  const costUsd =
+    typeof envelope?.total_cost_usd === 'number'
+      ? envelope.total_cost_usd
+      : typeof envelope?.cost_usd === 'number'
+        ? envelope.cost_usd
+        : undefined;
+
+  if (
+    inputTokens === undefined &&
+    cachedInputTokens === undefined &&
+    outputTokens === undefined &&
+    costUsd === undefined
+  ) {
+    return undefined;
+  }
+
+  // Codex semantics: input_tokens ALREADY includes cached_input_tokens
+  const totalInputTokens = inputTokens;
+  const cacheReusePercent =
+    totalInputTokens !== undefined &&
+    totalInputTokens > 0 &&
+    cachedInputTokens !== undefined
+      ? Math.min(
+          100,
+          Math.max(0, Math.round((cachedInputTokens / totalInputTokens) * 100)),
+        )
+      : undefined;
+
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(totalInputTokens !== undefined ? { totalInputTokens } : {}),
+    ...(cacheReusePercent !== undefined ? { cacheReusePercent } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
+}
+
+function isClaudeProtocolObject(obj: Record<string, unknown>): boolean {
+  if (typeof obj.session_id === 'string' && obj.session_id) return true;
+  if (typeof obj.total_cost_usd === 'number') return true;
+  if (
+    typeof obj.usage === 'object' &&
+    obj.usage !== null &&
+    ('cache_read_input_tokens' in (obj.usage as Record<string, unknown>) ||
+      'cache_creation_input_tokens' in (obj.usage as Record<string, unknown>))
+  ) {
+    return true;
+  }
+  if (
+    typeof obj.type === 'string' &&
+    ['system', 'assistant', 'user', 'result', 'stream_event'].includes(obj.type) &&
+    ('result' in obj || 'message' in obj || 'session_id' in obj || 'usage' in obj)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isCodexProtocolObject(obj: Record<string, unknown>): boolean {
+  if (typeof obj.thread_id === 'string' && obj.thread_id) return true;
+  if (
+    typeof obj.type === 'string' &&
+    /^(thread|turn|item|error)\./u.test(obj.type)
+  ) {
+    return true;
+  }
+  if (
+    typeof obj.usage === 'object' &&
+    obj.usage !== null &&
+    ('input_tokens' in (obj.usage as Record<string, unknown>) ||
+      'cached_input_tokens' in (obj.usage as Record<string, unknown>) ||
+      'output_tokens' in (obj.usage as Record<string, unknown>))
+  ) {
+    return true;
+  }
+  if (
+    typeof obj.item === 'object' &&
+    obj.item !== null &&
+    typeof (obj.item as Record<string, unknown>).text === 'string'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Extracts assistant prose, session/thread ID, and normalized token usage
+ * (including prompt cache read/write tokens & costUsd) from Claude Code
+ * json/stream-json or Codex jsonl stdout.
+ * Preserves non-protocol raw JSON payloads (e.g. dynamic blueprints, T5).
+ */
+export function parseProviderStdout(stdoutPath: string): ParsedProviderStdout;
 export function parseProviderStdout(
   provider: 'claude-code' | 'codex',
   stdoutPath: string,
+): ParsedProviderStdout;
+export function parseProviderStdout(
+  providerOrPath: string,
+  maybePath?: string,
 ): ParsedProviderStdout {
+  const explicitProvider: 'claude-code' | 'codex' | undefined =
+    maybePath !== undefined
+      ? (providerOrPath as 'claude-code' | 'codex')
+      : undefined;
+  const stdoutPath = maybePath ?? providerOrPath;
+
   if (!existsSync(stdoutPath)) return {};
   let raw: string;
   try {
@@ -29,21 +238,43 @@ export function parseProviderStdout(
   const trimmed = raw.trim();
   if (!trimmed) return {};
 
-  if (provider === 'claude-code') {
-    // Try single JSON object first (`--output-format json`)
+  // Single JSON object check (Claude `--output-format json` or raw JSON payload)
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      return extractClaudeRecord(parsed);
+      if (
+        explicitProvider === 'claude-code' ||
+        (explicitProvider === undefined && isClaudeProtocolObject(parsed))
+      ) {
+        if (isClaudeProtocolObject(parsed)) {
+          return extractClaudeRecord(parsed);
+        }
+        // Raw non-protocol JSON (e.g. dynamic blueprint emitted directly)
+        return { assistantText: trimmed };
+      }
+      if (explicitProvider === 'codex' || explicitProvider === undefined) {
+        if (isCodexProtocolObject(parsed)) {
+          return extractCodexLines([parsed], trimmed);
+        }
+        // T5: Single-line non-protocol JSON is the assistant's own JSON output!
+        return { assistantText: trimmed };
+      }
     } catch {
-      // NDJSON (`--output-format stream-json --verbose`)
+      // Multi-line NDJSON — fall through
     }
+  }
+
+  if (explicitProvider === 'claude-code') {
     const merged: ParsedProviderStdout = {};
     const textParts: string[] = [];
+    let sawProtocol = false;
     for (const line of trimmed.split(/\r?\n/u)) {
       const s = line.trim();
       if (!s.startsWith('{')) continue;
       try {
         const obj = JSON.parse(s) as Record<string, unknown>;
+        if (!isClaudeProtocolObject(obj)) continue;
+        sawProtocol = true;
         const rec = extractClaudeRecord(obj);
         if (rec.providerThreadId) merged.providerThreadId = rec.providerThreadId;
         if (rec.tokenUsage) merged.tokenUsage = rec.tokenUsage;
@@ -54,47 +285,81 @@ export function parseProviderStdout(
     }
     if (textParts.length > 0) {
       merged.assistantText = textParts[textParts.length - 1];
+    } else if (!sawProtocol) {
+      merged.assistantText = trimmed;
     }
     return merged;
   }
 
-  // Codex JSONL (`codex exec --json`) or plain text
-  const merged: ParsedProviderStdout = {};
-  const messages: string[] = [];
-  let sawJson = false;
+  // Codex JSONL (`codex exec --json`), auto-detected NDJSON, or plain text
+  const protocolObjects: Record<string, unknown>[] = [];
+  let sawClaudeProtocol = false;
   for (const line of trimmed.split(/\r?\n/u)) {
     const s = line.trim();
     if (!s.startsWith('{')) continue;
     try {
       const obj = JSON.parse(s) as Record<string, unknown>;
-      sawJson = true;
-      if (typeof obj.thread_id === 'string' && obj.thread_id) {
-        merged.providerThreadId = obj.thread_id;
-      }
-      if (typeof obj.usage === 'object' && obj.usage !== null) {
-        const u = obj.usage as Record<string, unknown>;
-        merged.tokenUsage = {
-          ...(typeof u.input_tokens === 'number' ? { inputTokens: u.input_tokens } : {}),
-          ...(typeof u.cached_input_tokens === 'number'
-            ? { cachedInputTokens: u.cached_input_tokens }
-            : {}),
-          ...(typeof u.output_tokens === 'number' ? { outputTokens: u.output_tokens } : {}),
-        };
-      }
-      const item = obj.item as Record<string, unknown> | undefined;
-      if (item && typeof item.text === 'string' && item.text.trim()) {
-        messages.push(item.text.trim());
-      } else if (typeof obj.message === 'string' && obj.message.trim()) {
-        messages.push(obj.message.trim());
+      if (explicitProvider === undefined && isClaudeProtocolObject(obj)) {
+        sawClaudeProtocol = true;
+        protocolObjects.push(obj);
+      } else if (isCodexProtocolObject(obj)) {
+        protocolObjects.push(obj);
       }
     } catch {
       // ignore non-json
     }
   }
+
+  if (sawClaudeProtocol) {
+    const merged: ParsedProviderStdout = {};
+    const textParts: string[] = [];
+    for (const obj of protocolObjects) {
+      const rec = extractClaudeRecord(obj);
+      if (rec.providerThreadId) merged.providerThreadId = rec.providerThreadId;
+      if (rec.tokenUsage) merged.tokenUsage = rec.tokenUsage;
+      if (rec.assistantText) textParts.push(rec.assistantText);
+    }
+    if (textParts.length > 0) {
+      merged.assistantText = textParts[textParts.length - 1];
+    }
+    return merged;
+  }
+
+  if (protocolObjects.length === 0) {
+    return { assistantText: trimmed };
+  }
+
+  return extractCodexLines(protocolObjects, trimmed);
+}
+
+function extractCodexLines(
+  objects: Record<string, unknown>[],
+  rawTrimmed: string,
+): ParsedProviderStdout {
+  const merged: ParsedProviderStdout = {};
+  const messages: string[] = [];
+  for (const obj of objects) {
+    if (typeof obj.thread_id === 'string' && obj.thread_id) {
+      merged.providerThreadId = obj.thread_id;
+    }
+    if (typeof obj.usage === 'object' && obj.usage !== null) {
+      const usage = normalizeCodexUsage(
+        obj.usage as Record<string, unknown>,
+        obj,
+      );
+      if (usage) merged.tokenUsage = usage;
+    }
+    const item = obj.item as Record<string, unknown> | undefined;
+    if (item && typeof item.text === 'string' && item.text.trim()) {
+      messages.push(item.text.trim());
+    } else if (typeof obj.message === 'string' && obj.message.trim()) {
+      messages.push(obj.message.trim());
+    }
+  }
   if (messages.length > 0) {
     merged.assistantText = messages[messages.length - 1];
-  } else if (!sawJson) {
-    merged.assistantText = trimmed;
+  } else if (!merged.providerThreadId && !merged.tokenUsage) {
+    merged.assistantText = rawTrimmed;
   }
   return merged;
 }
@@ -109,29 +374,12 @@ function extractClaudeRecord(obj: Record<string, unknown>): ParsedProviderStdout
   }
   const usage = obj.usage as Record<string, unknown> | undefined;
   if (usage && typeof usage === 'object') {
-    const inputTokens =
-      typeof usage.input_tokens === 'number' ? usage.input_tokens : undefined;
-    const cachedInputTokens =
-      typeof usage.cache_read_input_tokens === 'number'
-        ? usage.cache_read_input_tokens
-        : undefined;
-    const outputTokens =
-      typeof usage.output_tokens === 'number' ? usage.output_tokens : undefined;
-    const costUsd =
-      typeof obj.total_cost_usd === 'number' ? obj.total_cost_usd : undefined;
-    if (
-      inputTokens !== undefined ||
-      cachedInputTokens !== undefined ||
-      outputTokens !== undefined ||
-      costUsd !== undefined
-    ) {
-      out.tokenUsage = {
-        ...(inputTokens !== undefined ? { inputTokens } : {}),
-        ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
-        ...(outputTokens !== undefined ? { outputTokens } : {}),
-        ...(costUsd !== undefined ? { costUsd } : {}),
-      };
+    const normalized = normalizeClaudeUsage(usage, obj);
+    if (normalized) {
+      out.tokenUsage = normalized;
     }
+  } else if (typeof obj.total_cost_usd === 'number') {
+    out.tokenUsage = { costUsd: obj.total_cost_usd };
   }
   return out;
 }
@@ -198,7 +446,9 @@ export async function ingestGeneralNodeOutput(input: {
         docSummary?: unknown;
       };
       if (typeof parsed.summary === 'string' && parsed.summary.trim()) {
-        handoffBrief = redactSecrets(parsed.summary.trim()).content.slice(0, 1500);
+        handoffBrief = truncateHandoffBrief(
+          redactSecrets(parsed.summary.trim()).content,
+        ).text;
       }
       if (typeof parsed.docTitle === 'string' && parsed.docTitle.trim()) {
         parsedDocTitle = redactSecrets(parsed.docTitle.trim()).content;
@@ -212,7 +462,9 @@ export async function ingestGeneralNodeOutput(input: {
   }
 
   if (!handoffBrief && assistantText?.trim()) {
-    handoffBrief = redactSecrets(assistantText.trim()).content.slice(0, 1500);
+    handoffBrief = truncateHandoffBrief(
+      redactSecrets(assistantText.trim()).content,
+    ).text;
   }
 
   const artifacts: Artifact[] = [];

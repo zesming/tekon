@@ -32,6 +32,7 @@ export interface DiscoveredAgent {
   models: string[];
   efforts: string[];
   modelEfforts?: Record<string, string[]>;
+  capabilities?: string[];
   source: 'built-in' | 'user-config';
 }
 
@@ -53,6 +54,7 @@ const userAgentEntrySchema = z
       .optional(),
     loginHint: z.string().max(240).optional(),
     installHint: z.string().max(240).optional(),
+    capabilities: z.array(z.string().min(1).max(64)).optional(),
   })
   .strict();
 
@@ -72,6 +74,7 @@ const BUILT_IN_AGENT_CATALOG: Record<
     models: string[];
     efforts: string[];
     modelEfforts?: Record<string, string[]>;
+    capabilities: string[];
     loginHint: string;
     installHint: string;
   }
@@ -81,6 +84,7 @@ const BUILT_IN_AGENT_CATALOG: Record<
     iconKey: 'claude-code',
     models: ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-haiku-4-5'],
     efforts: ['default'],
+    capabilities: ['code_edit', 'shell', 'read_repo'],
     loginHint: '在终端运行 `claude auth login` 或配置 ANTHROPIC_API_KEY',
     installHint: '安装 Claude Code CLI 后重启或刷新探测',
   },
@@ -95,6 +99,7 @@ const BUILT_IN_AGENT_CATALOG: Record<
       'gpt-5-codex': ['low', 'medium', 'high'],
       o3: ['low', 'medium', 'high'],
     },
+    capabilities: ['code_edit', 'shell', 'read_repo'],
     loginHint: '在终端运行 `codex login` 或配置 OPENAI_API_KEY',
     installHint: '安装 Codex CLI (`npm i -g @openai/codex`) 后刷新探测',
   },
@@ -103,10 +108,27 @@ const BUILT_IN_AGENT_CATALOG: Record<
     iconKey: 'antigravity',
     models: ['default'],
     efforts: ['default'],
+    capabilities: ['code_edit', 'shell', 'read_repo'],
     loginHint: '检查本机 dsh headless 配置与登录状态',
     installHint: '安装并配置 dsh CLI 后刷新探测',
   },
 };
+
+/**
+ * Detects deterministic local simulator/device CLI capabilities on PATH.
+ * Capability routing prefers deterministic CLI/MCP tools over GUI Computer Use
+ * and external manual handoff whenever available.
+ */
+export function detectLocalSimulatorCapabilities(
+  env: NodeJS.ProcessEnv = process.env,
+): string[] {
+  const caps: string[] = [];
+  if (findExecutable('xcrun', env)) caps.push('ios_sim_cli');
+  if (findExecutable('idb', env)) caps.push('ios_idb_cli');
+  if (findExecutable('adb', env)) caps.push('android_adb_cli');
+  if (findExecutable('hdc', env)) caps.push('harmony_hdc_cli');
+  return caps;
+}
 
 export interface CreateAgentDiscoveryOptions {
   userHome?: string;
@@ -237,6 +259,7 @@ export function createAgentDiscoveryRegistry(
         installHint: cat.installHint,
         models: uniqueNonEmpty([...localModels, ...cat.models]),
         efforts: [...cat.efforts],
+        capabilities: [...cat.capabilities],
         source: 'built-in',
       });
     }
@@ -257,6 +280,7 @@ export function createAgentDiscoveryRegistry(
         models: uniqueNonEmpty([...localModels, ...cat.models]),
         efforts: [...cat.efforts],
         modelEfforts: cat.modelEfforts ? { ...cat.modelEfforts } : undefined,
+        capabilities: [...cat.capabilities],
         source: 'built-in',
       });
     }
@@ -276,6 +300,7 @@ export function createAgentDiscoveryRegistry(
           installHint: cat.installHint,
           models: [...cat.models],
           efforts: [...cat.efforts],
+          capabilities: [...cat.capabilities],
           source: 'built-in',
         });
       }
@@ -291,6 +316,7 @@ export function createAgentDiscoveryRegistry(
         authKind: 'unknown',
         models: ['mock-default', 'mock-fast'],
         efforts: ['low', 'medium', 'high'],
+        capabilities: ['code_edit', 'shell', 'read_repo'],
         source: 'built-in',
       });
     }
@@ -308,6 +334,7 @@ export function createAgentDiscoveryRegistry(
         installHint: entry.installHint,
         models: uniqueNonEmpty(entry.models),
         efforts: uniqueNonEmpty(entry.efforts.length ? entry.efforts : ['default']),
+        ...(entry.capabilities?.length ? { capabilities: [...entry.capabilities] } : {}),
         ...(entry.modelEfforts ? { modelEfforts: entry.modelEfforts } : {}),
         source: 'user-config',
       };
