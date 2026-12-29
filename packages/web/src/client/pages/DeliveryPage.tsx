@@ -1,7 +1,13 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useRef, useEffect } from 'react';
 
 import { useQuery, useMutation, useSessionToken, useAuthScope } from '../hooks/index.js';
-import { rpc } from '../lib/rpc-client.js';
+import {
+  ApiClientError,
+  getRpcProjectId,
+  getRpcSessionToken,
+  rpc,
+} from '../lib/rpc-client.js';
+import { performPasskeyStepUp } from '../components/workbench/AnywherePanels.js';
 import { queryKeys } from '../lib/query-keys.js';
 import type {
   ProjectOverviewOutput,
@@ -27,6 +33,15 @@ export function DeliveryPage() {
   const scope = useAuthScope();
   const [showCreatePrConfirm, setShowCreatePrConfirm] = useState(false);
   const [prResult, setPrResult] = useState<DeliveryCreatePrOutput | null>(null);
+  const authGenRef = useRef(0);
+  useEffect(() => {
+    authGenRef.current += 1;
+    setShowCreatePrConfirm(false);
+    setPrResult(null);
+    return () => {
+      authGenRef.current += 1;
+    };
+  }, [token, scope]);
 
   // ── 1. Project overview → latest run ───────────────────────────────────
   const overviewQuery = useQuery<ProjectOverviewOutput>(
@@ -62,10 +77,43 @@ export function DeliveryPage() {
   );
 
   const createPrMutation = useMutation<
-    { runId: string; token: string; approveHuman: true },
+    { runId: string; token?: string; approveHuman: true },
     DeliveryCreatePrOutput
   >(
-    (input) => rpc.call('delivery.createPr', input),
+    async (input) => {
+      // R6-05: Pin session token & projectId at action start and abort on identity/project switch!
+      const gen = authGenRef.current;
+      const pinnedToken = getRpcSessionToken();
+      const pinnedProjectId = getRpcProjectId() || 'proj_default';
+      try {
+        return await rpc.callWithOptions('delivery.createPr', input, {
+          token: pinnedToken,
+          projectId: pinnedProjectId,
+        });
+      } catch (err) {
+        if (gen !== authGenRef.current) {
+          throw new Error('身份或项目已切换，创建 PR 已取消。');
+        }
+        if (err instanceof ApiClientError && err.message.includes('STEP_UP_REQUIRED')) {
+          const stepUpToken = await performPasskeyStepUp({
+            projectId: pinnedProjectId,
+            action: 'delivery.createPr',
+            resourceId: input.runId,
+            expectedToken: pinnedToken,
+            isStale: () => gen !== authGenRef.current,
+          });
+          if (gen !== authGenRef.current || getRpcSessionToken() !== pinnedToken) {
+            throw new Error('身份或项目已切换，创建 PR 已取消。');
+          }
+          return await rpc.callWithOptions('delivery.createPr', input, {
+            token: pinnedToken,
+            projectId: pinnedProjectId,
+            stepUpToken,
+          });
+        }
+        throw err;
+      }
+    },
     { invalidateKeys: ['review.', 'project.overview'] },
   );
 

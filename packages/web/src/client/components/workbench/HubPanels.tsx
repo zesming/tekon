@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useAuth } from '../../context/auth-context.js';
 import { rpc } from '../../lib/rpc-client.js';
 import { WbIcons } from './AgentIcon.js';
 
@@ -522,6 +523,8 @@ export function TokensSettingsPanel({
       revokedAt: string | null;
     }>
   >([]);
+  const { token } = useAuth();
+  const tokSeqRef = useRef(0);
   const [label, setLabel] = useState('');
   const [scopes, setScopes] = useState<Array<'read' | 'operate' | 'approve' | 'admin'>>(['read', 'operate']);
   const [projectScope, setProjectScope] = useState<string>('*');
@@ -529,17 +532,26 @@ export function TokensSettingsPanel({
   const [newToken, setNewToken] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
+    const seq = ++tokSeqRef.current;
     try {
       const res = await rpc.call('token.list', { includeRevoked: false });
+      if (seq !== tokSeqRef.current) return;
       setPrincipals(res.principals as typeof principals);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '加载令牌列表失败');
+      if (seq === tokSeqRef.current) {
+        setPrincipals([]);
+        onNotify(err instanceof Error ? err.message : '加载令牌列表失败');
+      }
     }
   }, [onNotify]);
 
   useEffect(() => {
+    // R3-08: Clear previous principal's issued plaintext token & list immediately on auth switch!
+    tokSeqRef.current += 1;
+    setNewToken(null);
+    setPrincipals([]);
     void reload();
-  }, [reload]);
+  }, [reload, token]);
 
   const toggleScope = (s: 'read' | 'operate' | 'approve' | 'admin') => {
     setScopes((prev) =>
@@ -603,6 +615,7 @@ export function TokensSettingsPanel({
               className="wb-btn wb-btn-xs wb-btn-primary"
               disabled={!label.trim() || scopes.length === 0}
               onClick={async () => {
+                const reqGen = tokSeqRef.current;
                 try {
                   const res = await rpc.call('token.create', {
                     label: label.trim(),
@@ -610,12 +623,15 @@ export function TokensSettingsPanel({
                     projectIds: [projectScope],
                     ttlDays,
                   });
+                  if (reqGen !== tokSeqRef.current) return;
                   setNewToken(res.plaintextToken);
                   setLabel('');
                   await reload();
                   onNotify('已签发新令牌（明文仅显示一次）');
                 } catch (err) {
-                  onNotify(err instanceof Error ? err.message : '签发令牌失败');
+                  if (reqGen === tokSeqRef.current) {
+                    onNotify(err instanceof Error ? err.message : '签发令牌失败');
+                  }
                 }
               }}
             >

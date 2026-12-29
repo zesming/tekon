@@ -1,6 +1,6 @@
 # Tekon 现行产品范围
 
-2026-12-29 · 适用 `v0.44.0`，当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [用户手册](../manual/tekon-user-manual.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [ADE 产品蓝图](tekon-ade-product-blueprint.md)
+2026-12-29 · 适用 `v0.45.0`，当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [用户手册](../manual/tekon-user-manual.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [ADE 产品蓝图](tekon-ade-product-blueprint.md)
 
 > 本文只记录已落地、有代码与验收证据支撑的能力和当前未开放项。Tekon 的长期定位（跨设备、跨 Agent 的多角色工作流 ADE）、分期路线与目标对象模型见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)，蓝图中的规划项不构成当前能力承诺。
 
@@ -8,13 +8,14 @@
 
 Tekon 面向需要把研发需求推进到可审阅交付材料的仓库维护者。用户提出目标、确认计划与风险，Tekon 按工作流把任务拆给不同角色，并为每个节点选择本机已安装的 Agent（Claude Code、Codex、Antigravity `agy` 等）执行；节点在隔离 worktree 或只读快照中运行，Tekon 收集 Artifact、Gate、交接文档、Audit、diff 和 PR 准备包。用户依据证据决定是否创建 PR、合入和上线。
 
-适合边界清楚、能用仓库命令验证的功能开发、缺陷修复、测试、文档和调研任务。需求不清晰时先塑形和批准需求卡；命令画像不完整时先确认检查如何执行。自 `v0.44.0`（M1a）起，单个 `tekon ui` 进程升级为**本地多项目 Hub**（默认仅绑定 `127.0.0.1`），支持在统一控制面内切换多个 Git 仓库并按作用域令牌鉴权；跨设备随身控制（移动端 PWA、设备配对、IM 网关）与跨设备 Worker 执行网将在 M1b/M2 分期落地。
+适合边界清楚、能用仓库命令验证的功能开发、缺陷修复、测试、文档和调研任务。需求不清晰时先塑形和批准需求卡；命令画像不完整时先确认检查如何执行。自 `v0.45.0`（M1b）起，单进程多项目 Hub 具备完整**随身控制面**（响应式移动 PWA、单次防提权设备配对与吊销、RFC 8291 加密 Web Push、W3C WebAuthn Passkey 二次强认证及纯出站飞书 IM 双向控制）；跨 OS 网络化 Worker 执行网与强沙箱将在 M2/M3 分期落地。
 
 ## 已开放的路径
 
 | 场景 | 用户操作与得到的结果 | 判断结果 |
 | --- | --- | --- |
 | 受控交付 Deliver | Web 入口或 `tekon run` 默认进入轻量 `lightweight-delivery`（plan→实现→人工确认）；`standard-delivery` 等其他内置或自定义模板需显式选择 | 审阅角色产物、Gate 和 diff；Run 通过不等于 PR/CI 已就绪。能否交付由冻结计划中的模板 `delivery:` 声明裁决：五个产代码模板可按自身声明走向 PR，轻量/plan-only/goal 没有声明，结构性不可交付、不会自动产出 PR，Web Prepare 按钮禁用并显示原因 |
+| 随身控制与飞书 IM（M1b） | `tekon pair create` / `tekon device list\|revoke` 或 Web「设置 → 设备与 IM」生成单次配对链接（`#pair=`），手机 PWA 自动兑换并在「待我处理」跨项目收件箱轻量审批/约束注入；Web Push 仅发脱敏标题与状态；`tekon im` 与飞书纯出站长连接支持指令与交互卡片 | 远程非回环监听强制原生 TLS，反代限回环 + HTTPS `--public-url`；远程高危动作（如创建 PR）须经服务端钉扎 `(projectId, action, resourceId)` 的 Passkey 二次强认证；IM 端硬拒绝高危动作且所有操作写入带 `deviceId`/`surface` 的审计链 |
 | 多项目 Hub 与作用域令牌 | 单 `tekon ui` 进程纳管 `~/.tekon/hub/hub.sqlite` 注册的多仓库（Web 切换器或 `tekon project add\|list\|remove`）；签发/吊销作用域令牌（`read/operate/approve/admin` + `projectIds` + `ownerSessionOnly`） | 跨项目请求必须携带有效 Principal 并通过物理仓库指纹校验；旧项目/角色数据接口统一要求 Session 鉴权；吊销后立即返回 401 并切断对应 SSE |
 | 多 Agent 工作台与并行 DAG | Web 工作台按节点混排不同 Provider，内置 `devflow`（含 `architect` 角色）、`deep-research`、`quick-dev` 等模板；支持 `dependsOn` + `writeScope` 写域互斥校验的并行 `worktree` 波次与隔离 detached Fan-in 合并 | 节点卡片显示驱动、模型、耗时、Token、缓存命中率与费用；写域重叠在准入期静态阻断，合并冲突暂停保护人工现场，最终通过前校验全量祖先覆盖 |
 | 统一 L1 工具链与自动容灾 | `tekon skill\|mcp` 与 Web「工具」页签统一管理 `~/.tekon/tools/tools.lock.json`；角色可绑定技能/MCP 及备选模型链，遇到 429/503/限额触发熔断与备选切换 | 切换备选前对脏工作树做严格 UTF-8 校验与 `0o600` 本地无损归档再重置；人工接管或含二进制/非 UTF-8 路径时 fail-closed 保留现场 |
@@ -51,8 +52,8 @@ push、创建 PR、合入、上线及高危动作保留人工控制。网络不�
 
 ## 尚未开放与独立工作项
 
-- **跨设备随身控制与分布式 Worker**：设备扫码配对、响应式移动 PWA、Web Push、飞书/IM 网关（M1b）及跨 OS 网络化 `tekon worker`（M2）、通用 ACP 适配与容器强隔离（M3）尚未开放。方向见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)。
-- **持续协作**：运行中 steer、完整 Provider 增量流以及 Collaborate→Deliver 升级路径未开放（[SDK/ACP 集成 #14](https://github.com/zesming/tekon/issues/14)、[持续协作 #19](https://github.com/zesming/tekon/issues/19)）；已开放的只有运行完成后的追问。
+- **跨设备执行网与强沙箱**：跨 OS 网络化 `tekon worker` 与 L2 工具同步（M2）、通用 ACP 适配器、容器/microVM 强隔离 Worker 与多用户 RBAC（M3）尚未开放。方向见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)。
+- **轮次中途流式 Steer 与持续协作**：已开放节点边界约束注入（`task.steer` / `/steer`）及运行完成后多轮追问；轮次中途流式 steer、完整 Provider 增量流以及 Collaborate→Deliver 升级路径未开放（[SDK/ACP 集成 #14](https://github.com/zesming/tekon/issues/14)、[持续协作 #19](https://github.com/zesming/tekon/issues/19)）。
 - 完整只读导出、snapshot/manifest、retention/purge 和生命周期安全清理：[#18](https://github.com/zesming/tekon/issues/18)、[#33](https://github.com/zesming/tekon/issues/33)。当前 `clean` 只清理已结束运行的 worktree 和节点分支，不删除证据和审计；历史分页不等于完整导出。
 - DSH 新发行版本与完整依赖树的兼容性验收：[#17](https://github.com/zesming/tekon/issues/17)。tested CLI pin 保持 `0.1.2-alpha.3`，不代表整棵传递依赖树已锁定。
 - 全域权威事件日志、OS 级隔离以及所有外部副作用的硬 fencing。现有 SQLite owner fence 保护其覆盖的写入，但不能停止逃逸进程或撤回外部动作。
@@ -60,6 +61,6 @@ push、创建 PR、合入、上线及高危动作保留人工控制。网络不�
 
 ## 证据与发布口径
 
-[正式审阅入口](../reviews/current.md)记录各轮结论与边界。[v0.44.0 M1a ADE 核心闭环验收](../reviews/2026-12-29-v0.44.0-m1a-acceptance.md)覆盖 Codex `gpt-6.3-astra` 10 轮对抗复审清零（`Must Fix: 0`）、291/291 自动化套件、Playwright 10/10 及真实自举运行 `run_4d5fd9d2-56a` 与内置浏览器实测；[v0.43.0 三端原生协同验收](../reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md)覆盖三端原生协同实机运行 `run_a77da32b-eb2`；早期第 26/27 轮正式验收保留在[验收索引](../reviews/current.md#保留的正式验收与发布证据)。单元测试、真实 SQLite 竞争、真实进程 e2e、Chromium 交互和真实 Provider 任务各自证明的范围不同；mock 或只读 smoke 不能替代真实交付。没有 push/PR/CI 的样本不能宣称 readiness 全部通过；浏览器视口矩阵不等于读屏、其他 OS 或生产负载验收。
+[正式审阅入口](../reviews/current.md)记录各轮结论与边界。[v0.45.0 M1b 随身控制与飞书 IM 验收](../reviews/2026-12-29-v0.45.0-m1b-acceptance.md)覆盖 Codex `gpt-6.3-astra` 9 轮对抗复审清零（`Must Fix: 0`）、295/295 自动化套件（3,039 passed）、Playwright 10/10 及内置浏览器桌面端 + 移动 PWA（`390×844`）配对/吊销实测；[v0.44.0 M1a ADE 核心闭环验收](../reviews/2026-12-29-v0.44.0-m1a-acceptance.md)覆盖 M1a D1–D6 与真实自举运行 `run_4d5fd9d2-56a`；[v0.43.0 三端原生协同验收](../reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md)覆盖三端原生协同实机运行 `run_a77da32b-eb2`；早期第 26/27 轮正式验收保留在[验收索引](../reviews/current.md#保留的正式验收与发布证据)。单元测试、真实 SQLite 竞争、真实进程 e2e、Chromium 交互和真实 Provider 任务各自证明的范围不同；mock 或只读 smoke 不能替代真实交付。没有 push/PR/CI 的样本不能宣称 readiness 全部通过；浏览器视口矩阵不等于读屏、其他 OS 或生产负载验收。
 
 历史方案与过程记录不再作为当前能力承诺，需要时可从 Git 历史检索；正式验收和发布证据保留在 `docs/reviews/`。

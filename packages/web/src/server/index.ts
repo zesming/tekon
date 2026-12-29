@@ -25,6 +25,14 @@ if (typeof legacyToken !== 'string' || !legacyToken) {
 const host = process.env.HOST ?? '127.0.0.1';
 const port = Number(process.env.PORT ?? 3000);
 const userHome = process.env.TEKON_HOME_OVERRIDE;
+const tlsCertPath = process.env.TEKON_TLS_CERT || undefined;
+const tlsKeyPath = process.env.TEKON_TLS_KEY || undefined;
+const trustProxy = process.env.TEKON_TRUST_PROXY === '1';
+const publicUrl = process.env.TEKON_PUBLIC_URL || undefined;
+const allowedHosts = process.env.TEKON_ALLOWED_HOSTS
+  ? process.env.TEKON_ALLOWED_HOSTS.split(',').map((s) => s.trim()).filter(Boolean)
+  : undefined;
+const scheme = tlsCertPath && tlsKeyPath ? 'https' : 'http';
 
 let lockHandle: HubLockHandle | null = null;
 if (process.env.TEKON_HUB_NO_LOCK !== '1') {
@@ -32,7 +40,7 @@ if (process.env.TEKON_HUB_NO_LOCK !== '1') {
     userHome,
     host,
     port,
-    url: `http://${host}:${port}`,
+    url: publicUrl ?? `${scheme}://${host}:${port}`,
     version: TEKON_CORE_VERSION,
   });
   if (!lockRes.acquired) {
@@ -49,6 +57,11 @@ const server = await createWebServer({
   host,
   port,
   userHome,
+  tlsCertPath,
+  tlsKeyPath,
+  trustProxy,
+  publicUrl,
+  allowedHosts,
   vite: webDevModeFromEnv(process.env),
 });
 
@@ -66,6 +79,22 @@ const ownerSession = createOwnerSessionPrincipal(server.hub.hubDb, {
   label: `Tekon Hub UI (${new Date().toISOString().slice(0, 10)})`,
   projectIds: ['*'],
 });
+
+// Optional: auto-start Feishu/Lark outbound WebSocket IM gateway when --im-lark is enabled
+if (process.env.TEKON_IM_LARK === '1') {
+  try {
+    const larkRes = await server.hub.dispatchHubProcedure({
+      path: 'im.startLark',
+      rawInput: {},
+      principal: ownerSession.principal,
+    });
+    console.log(`Tekon Feishu IM gateway started: ${JSON.stringify(larkRes)}`);
+  } catch (err) {
+    console.warn(
+      `Tekon Feishu IM gateway auto-start failed: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+}
 
 // Reveal the static local credential only after a successful bind. If the port
 // is occupied, listen() rejects and no clickable token URL reaches the shell.

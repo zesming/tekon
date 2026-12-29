@@ -9,8 +9,10 @@ import { commandEval } from './commands/eval.js';
 import { commandHelp } from './commands/help.js';
 import { commandDoctor } from './commands/doctor.js';
 import { commandHandoff } from './commands/handoff.js';
+import { commandIm } from './commands/im.js';
 import { commandInit } from './commands/init.js';
 import { commandMcp } from './commands/mcp.js';
+import { commandDevice, commandPair } from './commands/pair.js';
 import { commandProject } from './commands/project.js';
 import { commandReview } from './commands/review.js';
 import { commandRole } from './commands/role.js';
@@ -50,6 +52,19 @@ const COMMANDS: CommandMeta[] = [
     { name: 'create', description: '签发限定范围和项目的访问令牌' },
     { name: 'list', description: '列出令牌主体与状态' },
     { name: 'revoke', description: '吊销指定令牌主体' },
+  ] },
+  { name: 'pair', description: '生成零信任一次性设备配对链接（手机 PWA / 远程浏览器）', group: '项目管理', subcommands: [
+    { name: 'create', description: '生成一次性短时效设备配对码与链接' },
+  ] },
+  { name: 'device', description: '管理已配对远程设备并支持立即吊销', group: '项目管理', subcommands: [
+    { name: 'list', description: '列出已配对设备与活跃状态' },
+    { name: 'revoke', description: '吊销指定设备及其关联令牌' },
+  ] },
+  { name: 'im', description: '管理飞书 / Lark 双向控制白名单与出站网关', group: '项目管理', subcommands: [
+    { name: 'status', description: '查看本机 lark-cli 状态与已绑定账号' },
+    { name: 'bind', description: '绑定飞书 Open ID 到最小权限 Token' },
+    { name: 'unbind', description: '解绑指定飞书白名单账号' },
+    { name: 'send-test', description: '向指定飞书会话发送连通性测试卡片' },
   ] },
   { name: 'draft', description: '创建和管理需求草案', group: '项目管理', subcommands: [
     { name: 'new', description: '创建新的需求草案' },
@@ -164,6 +179,12 @@ export async function runCli(
         return await commandProject(rest, io);
       case 'token':
         return await commandToken(rest, io);
+      case 'pair':
+        return await commandPair(rest, io);
+      case 'device':
+        return await commandDevice(rest, io);
+      case 'im':
+        return await commandIm(rest, io);
       case 'skill':
         return await commandSkill(rest, io);
       case 'mcp':

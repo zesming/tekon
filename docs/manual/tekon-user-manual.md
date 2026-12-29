@@ -1308,3 +1308,34 @@ WantedBy=default.target
 4. **Code Diff 行级批注打回、IDE/终端逃生舱与并行 DAG**：
    - 在任务详情页可展开结构化 Code Diff 审阅器，对任意行添加草稿批注并原子提交返工（返工后行号自动迁移）；支持一键在本机 IDE/终端或 SSH 远程打开当前 worktree（人工修改受 `releaseLease`、`cleanupRun` 与 `tekon clean` 默认保护，显式覆写需 `--force`）。
    - 模板节点支持通过 `dependsOn`、`writeScope` 与 `merge: true` 编排并行 `worktree` 波次与隔离 detached Fan-in 合并；发生冲突时暂停并保留人工解决现场，解决提交后在 Web 恢复合并。
+
+### 13.9 M1b 随身控制面：移动 PWA、设备配对、Web Push、Passkey 与飞书 IM（v0.45.0）
+
+1. **安全远程启动（私网 TLS 优先 / 反向代理）**：
+   - 默认仍仅绑定回环 `127.0.0.1`。若要在局域网或 Tailscale 私网直接远程访问，**必须同时提供 TLS 证书与私钥**；若前置 HTTPS 反向代理（如 Tailscale Serve / Caddy），仅允许回环监听并显式声明 `https://` 公网地址：
+     ```bash
+     # 方式 A：直接原生 TLS 监听私网 IP
+     tekon ui --host 100.64.0.10 --tls-cert ./cert.pem --tls-key ./key.pem --public-url https://tekon.tailnet.ts.net
+     # 方式 B：回环监听 + HTTPS 反向代理
+     tekon ui --host 127.0.0.1 --trust-proxy --public-url https://tekon.tailnet.ts.net
+     ```
+2. **零信任设备配对与响应式移动 PWA**：
+   - 在 Web「设置 → 设备与 IM」或 CLI 生成 5 分钟内单次有效的防提权配对链接（`#pair=`），手机打开后自动兑换独立可吊销令牌并从地址栏清除 hash；iOS Safari（16.4+）可通过「分享 → 添加到主屏幕」以独立 PWA 运行并启用底部导航与 Web Push：
+     ```bash
+     tekon pair create --label "iPhone PWA" --scopes read,operate,approve --projects "*" --ttl-days 30
+     tekon device list
+     tekon device revoke <deviceId>
+     ```
+   - 吊销设备后原子清理对应 Principal 与 Web Push 订阅，并在 1 秒内切断活跃 SSE 连接。
+3. **Passkey 二次强认证与 RFC 8291 Web Push**：
+   - 远程已配对设备触发高危动作（如任务页或交付页点击「创建 PR」）时，系统自动要求完成绑定具体 `(projectId, action, resourceId)` 的 W3C WebAuthn Passkey 二次强认证。
+   - Web Push 载荷经 RFC 8291 `aes128gcm` 端到端加密且**绝不携带代码、Prompt 或密钥**（仅含任务标题、枚举状态与同源跳转路径）；推送网络层强制校验公开 IPv4/IPv6 CIDR 与单次独立连接 DNS 钉扎防 SSRF。
+4. **飞书（Lark）纯出站长连接 IM 双向控制**：
+   - 基于本机已登录的 `lark-cli`（纯出站 WebSocket，**无需暴露公网 Webhook 端口**），通过 `--im-lark` 启动参数或在 Web「设置 → 设备与 IM」一键启停网关，并通过白名单绑定飞书 Open ID 到最小权限 `issued-token`（禁止直接绑定 Owner 会话）：
+     ```bash
+     tekon im status
+     tekon im bind --channel lark --user-id ou_xxx --principal <issuedTokenId> [--chat-id oc_xxx]
+     tekon im unbind <bindingId>
+     tekon im send-test --chat-id oc_xxx
+     ```
+   - 支持指令 `/list`、`/status [runId]`、`/run <模板> <需求>`、`/pause <runId>`、`/resume <runId>`、`/approve <runId> v<N>`、`/approve-plan <runId> v<N>`、`/steer <runId> <约束>` 及飞书 Card 2.0 按钮回调；**高危动作（创建 PR / push / merge / 逃生舱）在 IM 端硬拒绝**，卡片仅提供跳转强认证 Web/PWA 的安全深链。

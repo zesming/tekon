@@ -153,8 +153,13 @@ export interface DraftShapeDetailInput {
   token: string;
 }
 
-export interface DeliveryCreatePrInput extends TokenRunInput {
+export interface DeliveryCreatePrInput {
+  runId: string;
+  token?: string;
   approveHuman: true;
+  /** Internal server-injected flag set ONLY by HTTP Hub Auth (stripped from untrusted client payloads). */
+  _hubAuthorized?: boolean;
+  _approvedBy?: string;
 }
 
 export interface DeliveryCiStatusInput {

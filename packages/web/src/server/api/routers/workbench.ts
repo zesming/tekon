@@ -419,11 +419,13 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
       async updateBlueprint(input: {
         runId: string;
         nodes: Parameters<WorkbenchRuntime['updateBlueprint']>[1]['nodes'];
+        expectedDecisionVersion?: number;
       }) {
         try {
           return {
             task: await runtime.updateBlueprint(input.runId, {
               nodes: input.nodes,
+              expectedDecisionVersion: input.expectedDecisionVersion,
             }),
           };
         } catch (err) {
@@ -439,9 +441,13 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
           mapWorkbenchError(err);
         }
       },
-      async confirmBlueprint(input: { runId: string }) {
+      async confirmBlueprint(input: { runId: string; expectedDecisionVersion?: number }) {
         try {
-          return { task: await runtime.confirmBlueprint(input.runId) };
+          return {
+            task: await runtime.confirmBlueprint(input.runId, {
+              expectedDecisionVersion: input.expectedDecisionVersion,
+            }),
+          };
         } catch (err) {
           mapWorkbenchError(err);
         }
@@ -451,6 +457,7 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
         id?: string;
         name: string;
         description?: string;
+        expectedDecisionVersion?: number;
       }) {
         try {
           return await runtime.saveTaskAsTemplate(input.runId, input);
@@ -468,6 +475,15 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
               input.runId,
               input.expectedDecisionVersion,
             ),
+          };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async steer(input: { runId: string; note: string }) {
+        try {
+          return {
+            task: await runtime.appendConstraint(input.runId, input.note),
           };
         } catch (err) {
           mapWorkbenchError(err);

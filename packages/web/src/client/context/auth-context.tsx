@@ -10,11 +10,14 @@ import type { ReactElement } from 'react';
 
 import { authScope } from '../lib/query-keys.js';
 import { queryCache } from '../lib/query-cache.js';
-import { setRpcSessionToken } from '../lib/rpc-client.js';
+import { onRpcAuthInvalidated, setRpcSessionToken } from '../lib/rpc-client.js';
 import {
   hashHasToken,
+  persistPairedDeviceToken,
   persistToken,
+  readPairCodeFromLocation,
   readTokenFromLocation,
+  redeemPairCode,
   stripTokenFragment,
 } from '../lib/session-bootstrap.js';
 
@@ -89,20 +92,59 @@ export function AuthProvider({
   // already-open Tekon tab; browsers handle that as a hashchange rather than a
   // full reload, so a mount-only read would leave the old/null credential in
   // memory and the secret visible in the address bar.
+  const pairSeqRef = useRef(0);
+
   useEffect(() => {
     const captureTokenFragment = () => {
-      if (!hashHasToken()) return;
-      const fragmentToken = readTokenFromLocation();
-      if (fragmentToken) {
-        setToken(fragmentToken);
+      if (hashHasToken()) {
+        pairSeqRef.current += 1;
+        const fragmentToken = readTokenFromLocation();
+        if (fragmentToken) {
+          setToken(fragmentToken);
+        }
+        stripTokenFragment();
+        return;
       }
-      stripTokenFragment();
+      const pairCode = readPairCodeFromLocation();
+      if (pairCode) {
+        stripTokenFragment();
+        const mySeq = ++pairSeqRef.current;
+        void redeemPairCode(pairCode)
+          .then((redeemed) => {
+            // SF-B9: Ignore stale async pairing result if another auth transition happened!
+            if (mySeq !== pairSeqRef.current) return;
+            if (redeemed) {
+              persistPairedDeviceToken(redeemed.token);
+              setToken(redeemed.token);
+            } else {
+              try {
+                sessionStorage.setItem('tekon.pairError', '设备配对码无效、已过期或已被使用。');
+              } catch {
+                // ignore
+              }
+            }
+          })
+          .catch(() => {
+            if (mySeq !== pairSeqRef.current) return;
+            try {
+              sessionStorage.setItem('tekon.pairError', '设备配对请求失败，请重试。');
+            } catch {
+              // ignore
+            }
+          });
+      }
     };
 
     captureTokenFragment();
     window.addEventListener('hashchange', captureTokenFragment);
     return () => window.removeEventListener('hashchange', captureTokenFragment);
   }, [setToken]);
+
+  useEffect(() => {
+    return onRpcAuthInvalidated((failedToken) => {
+      setTokenState((cur) => (cur === failedToken ? null : cur));
+    });
+  }, []);
 
   // Scope revocation belongs exclusively to the synchronous setter above.
   useEffect(() => {

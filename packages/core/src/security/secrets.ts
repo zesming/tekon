@@ -589,6 +589,13 @@ const BLOCKING_RULES: SecretRule[] = [
 // linear on adversarial input.
 const REDACTION_ONLY_RULES: SecretRule[] = [
   {
+    id: 'tekon-hub-token',
+    severity: 'high',
+    pattern: /(?<![A-Za-z0-9_-])(?:tk|tkn|tkh|tko|su|pair)_[A-Za-z0-9_-]{8,}/u,
+    redactPattern: /(?<![A-Za-z0-9_-])(?:tk|tkn|tkh|tko|su|pair)_[A-Za-z0-9_-]{8,}/gu,
+    message: 'A Tekon Hub token, pairing code, or step-up token is present.',
+  },
+  {
     id: 'slack-token',
     severity: 'high',
     pattern: /(?<![A-Za-z0-9-])xox[abposr]-[A-Za-z0-9-]{10,}/u,

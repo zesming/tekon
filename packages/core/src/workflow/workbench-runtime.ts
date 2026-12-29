@@ -518,13 +518,24 @@ export interface WorkbenchRuntime {
   ): Promise<TaskDetailView>;
   updateBlueprint(
     runId: string,
-    blueprint: { nodes: Array<z.input<typeof dynamicBlueprintNodeSchema>> },
+    blueprint: {
+      nodes: Array<z.input<typeof dynamicBlueprintNodeSchema>>;
+      expectedDecisionVersion?: number;
+    },
   ): Promise<TaskDetailView>;
   replanBlueprint(runId: string, instruction?: string): Promise<TaskDetailView>;
-  confirmBlueprint(runId: string): Promise<TaskDetailView>;
+  confirmBlueprint(
+    runId: string,
+    options?: { expectedDecisionVersion?: number },
+  ): Promise<TaskDetailView>;
   saveTaskAsTemplate(
     runId: string,
-    input: { id?: string; name: string; description?: string },
+    input: {
+      id?: string;
+      name: string;
+      description?: string;
+      expectedDecisionVersion?: number;
+    },
   ): Promise<{ id: string; name: string }>;
   // M1a D4: Code Diff review & line-level rework comments + IDE/Terminal escape hatch
   getCodeDiffSummary(input: {
@@ -742,6 +753,42 @@ export function createWorkbenchRuntime(
     }
   }
 
+  function recordBlueprintVersionSync(input: {
+    runId: string;
+    source: BlueprintVersionRecord['source'];
+    blueprint: DynamicBlueprint;
+    note?: string;
+    attemptId?: string;
+    probeCatalogSha256?: string;
+    probeCatalogJson?: string;
+  }): number {
+    const row = db
+      .prepare(
+        `select coalesce(max(version), 0) as max_v from blueprint_versions where run_id = ?`,
+      )
+      .get(input.runId) as { max_v: number };
+    const version = (row?.max_v ?? 0) + 1;
+    db.prepare(
+      `insert into blueprint_versions (
+         id, run_id, version, source, blueprint_json, summary, note, attempt_id,
+         probe_catalog_sha256, probe_catalog_json, created_at
+       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      `bpv_${randomUUID()}`,
+      input.runId,
+      version,
+      input.source,
+      JSON.stringify(input.blueprint),
+      input.blueprint.summary ?? null,
+      input.note ?? null,
+      input.attemptId ?? null,
+      input.probeCatalogSha256 ?? null,
+      input.probeCatalogJson ?? null,
+      new Date().toISOString(),
+    );
+    return version;
+  }
+
   async function recordBlueprintVersion(input: {
     runId: string;
     source: BlueprintVersionRecord['source'];
@@ -753,30 +800,7 @@ export function createWorkbenchRuntime(
   }): Promise<number> {
     let version = 1;
     await writeQueue.enqueue(() => {
-      const row = db
-        .prepare(
-          `select coalesce(max(version), 0) as max_v from blueprint_versions where run_id = ?`,
-        )
-        .get(input.runId) as { max_v: number };
-      version = (row?.max_v ?? 0) + 1;
-      db.prepare(
-        `insert into blueprint_versions (
-           id, run_id, version, source, blueprint_json, summary, note, attempt_id,
-           probe_catalog_sha256, probe_catalog_json, created_at
-         ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      ).run(
-        `bpv_${randomUUID()}`,
-        input.runId,
-        version,
-        input.source,
-        JSON.stringify(input.blueprint),
-        input.blueprint.summary ?? null,
-        input.note ?? null,
-        input.attemptId ?? null,
-        input.probeCatalogSha256 ?? null,
-        input.probeCatalogJson ?? null,
-        new Date().toISOString(),
-      );
+      version = recordBlueprintVersionSync(input);
     });
     return version;
   }
@@ -2413,6 +2437,8 @@ export function createWorkbenchRuntime(
           await recordAudit(runId, 'dag.delivery.incomplete', {
             missingNodes: stillMissing.map((n) => n.id),
           });
+          // R3-04: Emit terminal workflow/status event on delivery integrity failure!
+          await emitEvent(sessionId, 'workflow/status', { runId, status: 'failed' });
           return;
         }
       }
@@ -2429,6 +2455,11 @@ export function createWorkbenchRuntime(
     });
     await recordAudit(runId, 'workbench.run.completed', { runId });
     await emitEvent(sessionId, 'node/status', {
+      runId,
+      status: 'passed',
+    });
+    // R3-04: Emit explicit terminal workflow/status event on normal completion!
+    await emitEvent(sessionId, 'workflow/status', {
       runId,
       status: 'passed',
     });
@@ -2815,6 +2846,11 @@ export function createWorkbenchRuntime(
           nodeId: node.id,
           status: 'failed',
           error: errMsg,
+        });
+        // R3-04: Emit explicit terminal workflow/status event on node failure!
+        await emitEvent(sessionId, 'workflow/status', {
+          runId,
+          status: 'failed',
         });
       };
 
@@ -4961,6 +4997,9 @@ export function createWorkbenchRuntime(
               version: 4,
               templateId: wf.id,
               templateName: wf.name,
+              delivery: {
+                deliverable: true,
+              },
             }),
             now,
             now,
@@ -5031,7 +5070,13 @@ export function createWorkbenchRuntime(
           runId,
           projectId,
           demandId,
-          JSON.stringify({ version: 4, templateName: '动态编排' }),
+          JSON.stringify({
+            version: 4,
+            templateName: '动态编排',
+            delivery: {
+              deliverable: true,
+            },
+          }),
           now,
           now,
         );
@@ -5167,11 +5212,13 @@ export function createWorkbenchRuntime(
 
     async appendConstraint(runId, text) {
       const content = text.trim();
-      if (!content) return getTaskDetail(runId);
+      if (!content) {
+        throw new Error('CONSTRAINT_EMPTY: 补充约束内容不能为空。');
+      }
       const task = getTaskDetail(runId);
       assertWorkbenchOwnedTask(task);
-      if (task.status === 'cancelled') {
-        throw new Error('TASK_CANCELLED: 已取消任务不可补充约束。');
+      if (task.status === 'cancelled' || task.status === 'passed' || task.status === 'failed') {
+        throw new Error('TASK_TERMINAL: 已结束任务不可补充约束，请改用追问或重试。');
       }
       const lastNode = task.nodes[task.nodes.length - 1];
       if (
@@ -5761,37 +5808,74 @@ export function createWorkbenchRuntime(
         throw new Error('BLUEPRINT_NOT_EDITABLE: 仅处于等待蓝图确认暂停状态的动态蓝图可编辑。');
       }
       const parsed = dynamicBlueprintSchema.parse({ nodes: input.nodes });
+      const bpNodes = parsed.nodes.map((n, idx) => ({
+        ...n,
+        id: n.id || `n${idx + 1}`,
+        docKey: n.docKey || `step-${idx + 1}`,
+      }));
+      // R3-03: Reject duplicate node IDs up front before saving!
+      const seenNodeIds = new Set<string>();
+      for (const n of bpNodes) {
+        if (seenNodeIds.has(n.id)) {
+          throw new Error(`BLUEPRINT_DUPLICATE_NODE_ID: 蓝图节点 ID '${n.id}' 重复，请保证每个节点 ID 唯一。`);
+        }
+        seenNodeIds.add(n.id);
+      }
       const bp: DynamicBlueprint = {
         summary: task.blueprint?.summary,
-        nodes: parsed.nodes.map((n, idx) => ({
-          ...n,
-          id: n.id || `n${idx + 1}`,
-          docKey: n.docKey || `step-${idx + 1}`,
-        })),
+        nodes: bpNodes,
       };
-      let bpUpdated = 0;
-      await writeQueue.enqueue(() => {
-        const info = db
-          .prepare(
-            `update workflow_instances set blueprint_json = ?, updated_at = ?
-             where id = ? and status = 'paused' and pause_reason = 'blueprint_review' and blueprint_status = 'review'`,
-          )
-          .run(JSON.stringify(bp), new Date().toISOString(), runId);
-        bpUpdated = info.changes;
-      });
-      if (bpUpdated !== 1) {
-        throw new Error('BLUEPRINT_NOT_EDITABLE: 任务状态已变化，无法保存蓝图修改。');
+      const expectedVer = input.expectedDecisionVersion;
+      if (expectedVer !== undefined && expectedVer !== task.decisionVersion) {
+        throw new Error(
+          `CHECKPOINT_STALE: 蓝图已被其他端修改（预期 v${expectedVer}，当前 v${task.decisionVersion}），请刷新后重新审阅。`,
+        );
       }
-      const ver = await recordBlueprintVersion({
-        runId,
-        source: 'user_edit',
-        blueprint: bp,
+      let bpUpdated = 0;
+      let savedSnapshot: TaskDetailView | null = null;
+      let savedVer = 1;
+      await writeQueue.enqueue(() => {
+        // R3-02 + R5-01: Execute CAS + version history + frozen task snapshot inside ONE atomic IMMEDIATE transaction!
+        const tx = db.transaction(() => {
+          const info =
+            expectedVer !== undefined
+              ? db
+                  .prepare(
+                    `update workflow_instances
+                     set blueprint_json = ?, decision_version = decision_version + 1, updated_at = ?
+                     where id = ? and status = 'paused' and pause_reason = 'blueprint_review'
+                       and blueprint_status = 'review' and decision_version = ?`,
+                  )
+                  .run(JSON.stringify(bp), new Date().toISOString(), runId, expectedVer)
+              : db
+                  .prepare(
+                    `update workflow_instances
+                     set blueprint_json = ?, decision_version = decision_version + 1, updated_at = ?
+                     where id = ? and status = 'paused' and pause_reason = 'blueprint_review'
+                       and blueprint_status = 'review'`,
+                  )
+                  .run(JSON.stringify(bp), new Date().toISOString(), runId);
+          bpUpdated = info.changes;
+          if (bpUpdated === 1) {
+            savedVer = recordBlueprintVersionSync({
+              runId,
+              source: 'user_edit',
+              blueprint: bp,
+            });
+            // Capture the EXACT committed snapshot (with exact new decisionVersion) before releasing transaction lock!
+            savedSnapshot = getTaskDetail(runId);
+          }
+        });
+        tx.immediate();
       });
+      if (bpUpdated !== 1 || !savedSnapshot) {
+        throw new Error('CHECKPOINT_STALE: 蓝图状态或版本已变化，无法保存修改，请刷新后重试。');
+      }
       await recordAudit(runId, 'workbench.blueprint.updated', {
-        version: ver,
+        version: savedVer,
         nodeCount: bp.nodes.length,
       });
-      return getTaskDetail(runId);
+      return savedSnapshot;
     },
 
     async replanBlueprint(runId, instruction) {
@@ -5809,10 +5893,12 @@ export function createWorkbenchRuntime(
       }
       let replanUpdated = 0;
       await writeQueue.enqueue(() => {
+        // MF-B12/B14 (#8): Increment decision_version atomically on blueprint replan!
         const info = db
           .prepare(
             `update workflow_instances
-             set status = 'running', pause_reason = null, blueprint_status = 'planning', updated_at = ?
+             set status = 'running', pause_reason = null, blueprint_status = 'planning',
+                 decision_version = decision_version + 1, updated_at = ?
              where id = ? and status not in ('cancelled', 'passed') and coalesce(blueprint_status, '') != 'locked'`,
           )
           .run(new Date().toISOString(), runId);
@@ -5827,7 +5913,7 @@ export function createWorkbenchRuntime(
       return getTaskDetail(runId);
     },
 
-    async confirmBlueprint(runId) {
+    async confirmBlueprint(runId, options) {
       assertNotActivelyRunning(runId);
       const task = getTaskDetail(runId);
       assertWorkbenchOwnedTask(task);
@@ -5844,7 +5930,25 @@ export function createWorkbenchRuntime(
       ) {
         throw new Error('BLUEPRINT_NOT_READY: 仅等待蓝图确认的暂停任务可确认并启动执行。');
       }
+      const expectedVersion = options?.expectedDecisionVersion ?? task.decisionVersion;
+      if (
+        options?.expectedDecisionVersion !== undefined &&
+        options.expectedDecisionVersion !== task.decisionVersion
+      ) {
+        throw new Error(
+          `CHECKPOINT_STALE: 蓝图版本已过期（预期 v${options.expectedDecisionVersion}，当前 v${task.decisionVersion}），请刷新后重试。`,
+        );
+      }
       const phaseId = `phase_${runId}_main`;
+      // R3-03: Validate node ID uniqueness BEFORE touching SQLite!
+      const seenBpIds = new Set<string>();
+      for (let idx = 0; idx < task.blueprint.nodes.length; idx++) {
+        const nid = task.blueprint.nodes[idx]!.id || `n${idx + 1}`;
+        if (seenBpIds.has(nid)) {
+          throw new Error(`BLUEPRINT_DUPLICATE_NODE_ID: 蓝图节点 ID '${nid}' 重复，无法确认执行。`);
+        }
+        seenBpIds.add(nid);
+      }
       const bpIdMap = new Map(
         task.blueprint.nodes.map((n, idx) => [
           n.id || `n${idx + 1}`,
@@ -5888,27 +5992,35 @@ export function createWorkbenchRuntime(
 
       const now = new Date().toISOString();
       let updatedRows = 0;
+      let confirmVer = 1;
       await writeQueue.enqueue(() => {
-        const info = db
-          .prepare(
-            `update workflow_instances
-             set status = 'running', pause_reason = null, blueprint_status = 'locked', updated_at = ?
-             where id = ? and status = 'paused' and pause_reason = 'blueprint_review' and blueprint_status = 'review'`,
-          )
-          .run(now, runId);
-        updatedRows = info.changes;
-        if (updatedRows === 1) {
-          insertPreparedNodesSync(runId, phaseId, prepared, now);
-        }
+        // R3-03 + R4-02: Execute version CAS + node replace + confirmed blueprint history inside ONE atomic SQLite IMMEDIATE transaction!
+        const tx = db.transaction(() => {
+          const info = db
+            .prepare(
+              `update workflow_instances
+               set status = 'running', pause_reason = null, blueprint_status = 'locked',
+                   decision_version = decision_version + 1, updated_at = ?
+               where id = ? and status = 'paused' and pause_reason = 'blueprint_review'
+                 and blueprint_status = 'review' and decision_version = ?`,
+            )
+            .run(now, runId, expectedVersion);
+          updatedRows = info.changes;
+          if (updatedRows === 1) {
+            db.prepare('delete from nodes where run_id = ?').run(runId);
+            insertPreparedNodesSync(runId, phaseId, prepared, now);
+            confirmVer = recordBlueprintVersionSync({
+              runId,
+              source: 'confirmed',
+              blueprint: task.blueprint!,
+            });
+          }
+        });
+        tx.immediate();
       });
       if (updatedRows !== 1) {
-        throw new Error('BLUEPRINT_NOT_READY: 任务状态已变化，无法确认并启动动态蓝图。');
+        throw new Error('CHECKPOINT_STALE: 蓝图内容或任务状态已被并发修改，请刷新后重新确认。');
       }
-      const confirmVer = await recordBlueprintVersion({
-        runId,
-        source: 'confirmed',
-        blueprint: task.blueprint,
-      });
       await recordAudit(runId, 'workbench.blueprint.confirmed', {
         version: confirmVer,
         nodeCount: prepared.length,
@@ -5919,7 +6031,19 @@ export function createWorkbenchRuntime(
     },
 
     async saveTaskAsTemplate(runId, input) {
-      const task = getTaskDetail(runId);
+      // R5-02: Atomically verify expectedDecisionVersion & read matching blueprint snapshot in one transaction!
+      const task = db.transaction(() => {
+        const snap = getTaskDetail(runId);
+        if (
+          input.expectedDecisionVersion !== undefined &&
+          snap.decisionVersion !== input.expectedDecisionVersion
+        ) {
+          throw new Error(
+            `CHECKPOINT_STALE: 蓝图版本已变化（预期 v${input.expectedDecisionVersion}，当前 v${snap.decisionVersion}），拒绝另存未经审阅的模板，请刷新后重试。`,
+          );
+        }
+        return snap;
+      })();
       const sourceNodes: LinearWorkflowNodeInput[] =
         task.blueprint?.nodes.length
           ? task.blueprint.nodes.map((n, idx) => ({
