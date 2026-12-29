@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Tekon v0.42.0 三端协同全局黑盒验收归档</title>
+  <style>
+    :root{--ink:#19313b;--muted:#5b6f77;--line:#dce7e8;--accent:#126b62;--soft:#eef7f4;--page:#f5f8f7;--paper:#fff;--warn-bg:#fff8e8;--warn-border:#bf8426;--ok-bg:#e9f7ef;--ok-ink:#146c43}
+    *{box-sizing:border-box}body{margin:0;background:var(--page);color:var(--ink);font:16px/1.8 system-ui,-apple-system,"Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+    .masthead{background:#163c43;color:#eaf7f4;padding:20px max(20px,calc((100vw - 1120px)/2));letter-spacing:.12em;font-size:12px}
+    main{max-width:1120px;margin:28px auto;padding:38px 50px 50px;background:var(--paper);border:1px solid var(--line);border-radius:14px;box-shadow:0 12px 35px rgba(23,57,61,.06)}
+    h1{margin:0 0 8px;color:#123f46;font-size:32px;line-height:1.35}h2{margin:36px 0 14px;padding-top:18px;border-top:2px solid var(--line);font-size:22px}p{margin:12px 0 16px}
+    code{padding:2px 5px;border-radius:4px;background:#edf4f2;font:.88em ui-monospace,SFMono-Regular,Consolas,monospace;overflow-wrap:anywhere}
+    .badge{display:inline-block;padding:3px 10px;border-radius:999px;font-size:13px;font-weight:600;background:var(--warn-bg);color:#8a5a00;border:1px solid #e6c67c;vertical-align:middle}
+    .scroll{overflow:auto;border:1px solid var(--line);border-radius:8px;margin:16px 0 20px}
+    table{width:100%;min-width:680px;border-collapse:collapse;font-size:14px;line-height:1.7}th,td{padding:11px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}th{background:#e9f4f1;color:#194c50}tr:nth-child(even) td{background:#fbfdfc}tr:last-child td{border-bottom:0}
+    li{margin:8px 0}.note{padding:14px 18px;background:var(--warn-bg);border-left:4px solid var(--warn-border);border-radius:4px;margin:16px 0}
+    .shots{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:18px;margin:18px 0}
+    figure{margin:0;border:1px solid var(--line);border-radius:10px;overflow:hidden;background:#fafcfc}
+    figure img{display:block;width:100%;height:auto}
+    figcaption{padding:10px 14px;font-size:13px;color:var(--muted);border-top:1px solid var(--line)}
+    @media(max-width:700px){main{margin:12px;padding:24px 18px}h1{font-size:24px}}
+  </style>
+</head>
+<body>
+  <header class="masthead">TEKON / GLOBAL BLACK-BOX ACCEPTANCE ARCHIVE / v0.42.0 / 2026-12-29</header>
+  <main>
+    <h1>Tekon v0.42.0 三端协同全局黑盒验收归档 <span class="badge">CONDITIONAL_PASS</span></h1>
+    <p>验证日期：2026-12-29 · 分支：<code>feat/p0-p1a-context-audit-handoff</code> · 基线提交：<code>1a62d18</code> · 适用版本：<code>v0.42.0</code></p>
+
+    <h2>1. 验收结论与适用范围</h2>
+    <p>本次在隔离沙盒仓库（<code>/tmp/tekon-acceptance/acc_20261229_v0420/repos/demo-repo</code>，提交 <code>e88bb06</code>）启动真实 Tekon Web 管理端（<code>http://127.0.0.1:3421</code>），通过<strong>内置浏览器</strong>驱动全流程，并调用<strong>本机真实三大 Agent（Claude CLI + ChatGPT Desktop 内置 Codex CLI + Antigravity Desktop <code>agy</code> CLI）</strong>完成 <code>v0.42.0</code> P0 与 P1-A 黑盒闭环验收。</p>
+    <ul>
+      <li><strong>节点 1（Claude CLI <code>2.1.352</code>）</strong>：<code>claude-code / opus</code> 耗时 37.8s 完成只读分析，Write 工具禁用生效，运行时自动固化 1,834 字《代码分析报告 · v1》并带显式截断提示，缓存命中率 <code>91%</code> / <code>$0.4689</code>，准确停在人工确认点（<code>confirm_checkpoint</code>）。</li>
+      <li><strong>节点 2（ChatGPT Desktop Codex CLI <code>0.180.0-alpha.5.1</code>）</strong>：经 Web UI CAS 审批推进后，<code>codex / gpt-6.3-astra / low</code> 耗时 26.9s 完成独立评审，自动触发结构化压缩（窗口占用降至 <code>31%</code>），缓存命中率 <code>66%</code>，在只读沙箱内额外复现出 <code>average([1e308, 1e308])</code> 累加溢出缺陷并固化《独立评审意见 · v1》。</li>
+      <li><strong>节点 3（Antigravity Desktop <code>agy 1.6.0</code> 经 P1-A 外部交接）</strong>：自动暂停于 <code>awaiting_external</code>（<code>req_9dfe5a1a0d8141f0</code>），经 CLI <code>tekon handoff show/export</code> 导出任务包交由本机 <code>agy -p --model gemini-4-carbon-low</code> 13s 输出验证报告，并通过内置浏览器在 Web 外部交接卡片上传 122KB PNG 实机截图证据后回传，整条流程完成 <code>3/3 passed</code>。</li>
+    </ul>
+
+    <h2>2. 真实运行证据摘要（<code>run_458a12b3-56f</code>）</h2>
+    <div class="scroll"><table><thead><tr><th>维度</th><th>实测记录</th></tr></thead><tbody>
+      <tr><td>运行 ID / 模板</td><td><code>run_458a12b3-56f</code> · <code>tri-agent-acceptance</code>（<code>三端协同全局验收 (Claude + Codex + AGY)</code>，3 节点）</td></tr>
+      <tr><td>本机 Agent 探测</td><td><code>claude-code</code>: <code>就绪</code>（<code>2.1.352</code>，<code>opus</code> 等 4 模型）；<code>codex</code>: <code>就绪</code>（<code>0.180.0-alpha.5.1</code>，<code>gpt-6.3-astra</code> 等 5 模型）</td></tr>
+      <tr><td>节点 1（Claude CLI）</td><td><code>status = passed</code>，<code>37,835 ms</code>，<code>input = 33,445</code>，<code>cache_read = 336,384</code>，<code>total_input = 369,829</code>，<code>output = 5,340</code>，缓存 <code>91%</code>，费用 <code>$0.4689</code></td></tr>
+      <tr><td>节点 2（ChatGPT Codex）</td><td><code>status = passed</code>，<code>26,876 ms</code>，<code>input = 61,512</code>，<code>cache_read = 40,638</code>，<code>output = 598</code>，缓存 <code>66%</code>，自动压缩后窗口占用 <code>31%</code></td></tr>
+      <tr><td>节点 3（AGY 外部交接）</td><td><code>req_9dfe5a1a0d8141f0</code>（<code>status = completed</code>），<code>executor_identity = antigravity-desktop (agy 1.6.0)</code>，<code>input_digest = c4ee3a3f...</code>，<code>agy</code> 耗时 <code>13s</code></td></tr>
+      <tr><td>二进制证据归档</td><td><code>ev_58d880b7-563c-412a-8b69-ddb6cae192b1</code> · <code>agy-verification-evidence.png</code>（<code>image/png</code>，<code>125,026 B</code>，SHA-256 <code>fb0defcf...</code>，文件权限 <code>0o600</code>）</td></tr>
+      <tr><td>复盘归档与防泄露</td><td>3 次尝试均已落盘 <code>prompt.redacted.md</code> 与 <code>context-manifest.json</code>；审计表与复盘文件均零 <code>tkn_ho_</code> 令牌泄露；完成后 <code>tekon handoff show</code> 不再回显令牌</td></tr>
+      <tr><td>哈希链审计与只读沙箱</td><td><code>verifyDetailed</code> → <code>valid = true</code>，<code>eventCount = 12</code>，<code>coverageStatus = present</code>，<code>headHash = d86559f2...4be82d4</code>；<code>decision_version = 4</code>；<code>git status</code> 零改动</td></tr>
+    </tbody></table></div>
+
+    <h2>3. 内置浏览器实机截图与自动化基线</h2>
+    <p>Web 管理端经 <code>#token=</code> 自动认证、深色模式切换正常、三种内容宽度（<code>616px / 835.59px / 936.13px</code>）零横向溢出、零 Console 报错；同基线 <code>1a62d18</code> 自动化测试全绿（<code>pnpm typecheck</code>、<code>pnpm test --run</code> 283/283 文件 2,990 passed、Playwright Chromium 10/10、独立代码审查 <code>Must Fix: 0</code>）。</p>
+    <div class="shots">
+      <figure>
+        <img src="assets/v0.42.0-global-acceptance/01-node3-external-handoff.png" alt="节点 3 外部任务交接操作卡片">
+        <figcaption>图 1：节点 2（Codex）完成后自动停在节点 3 外部交接卡片（<code>req_9dfe5a1a0d8141f0</code>）</figcaption>
+      </figure>
+      <figure>
+        <img src="assets/v0.42.0-global-acceptance/02-completed-audit-drawer.png" alt="全流程 3/3 完成与右侧检查器抽屉">
+        <figcaption>图 2：AGY 验证结论与 122KB PNG 证据回传后整条工作流 3/3 完成及上下文/审计检查器</figcaption>
+      </figure>
+    </div>
+
+    <h2>4. 发现项、人工兜底与未覆盖边界</h2>
+    <div class="note">
+      <strong>降级为 <code>CONDITIONAL_PASS</code> 的核心说明与观察项：</strong>
+      <ul>
+        <li><strong>原生驱动边界</strong>：Tekon <code>v0.42.0</code> 内置 <code>claude-code</code>、<code>codex</code>（ChatGPT Desktop 内置 Codex CLI）和 <code>dsh-headless</code> 驱动，<strong>尚未内置 Antigravity Desktop（<code>agy</code> CLI）原生适配器</strong>；当前通过 P1-A 外部任务交接协同完成。</li>
+        <li><strong>非阻断 UI 细节</strong>：外部节点处于 <code>awaiting_external</code> 时，橙色交接卡片上方副标题仍显示「等待上游节点完成」且模型标签回退显示默认项目模型 <code>claude-code/opus/default</code>（检查器显示 <code>external / opus</code>），建议后续迭代优化文案与外部节点模型标签显示。</li>
+        <li><strong>源码运行前提</strong>：从源码检出目录执行 <code>node packages/cli/dist/index.js ui</code>（非 <code>~/.tekon</code> 安装）需显式设置 <code>TEKON_HOME</code>。</li>
+        <li><strong>未覆盖与人工控制边界</strong>：本次实机三端运行使用 <code>workspace: none</code> 只读模式，未在真实 Provider 上执行 <code>workspace: worktree</code> 写入与 <code>sourceCommit</code> 分离只读快照晋升；远端 push / 创建 PR / 合入保留人工控制；P1-B（IM 网关）与 P2（跨设备 Worker）不在 <code>v0.42.0</code> 范围内。</li>
+      </ul>
+    </div>
+
+    <h2>5. 沙盒与资源清理确认</h2>
+    <p>验收完成后已终止监听 <code>3421</code> 端口的后台 Web 服务，并按精确路径删除 <code>/tmp/tekon-acceptance/acc_20261229_v0420</code> 及浏览器上传暂存文件，复核不存在；主仓库仅归档本脱敏报告与 2 张无凭据截图。</p>
+  </main>
+</body>
+</html>
