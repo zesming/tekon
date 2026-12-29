@@ -15,10 +15,11 @@ export class ApiClientError extends Error {
 }
 
 // ---------------------------------------------------------------------------
-// Session token management
+// Session token & active project management
 // ---------------------------------------------------------------------------
 
 let rpcSessionToken: string | null = null;
+let rpcActiveProjectId: string | null = null;
 
 /**
  * Set the session token used for authenticated RPC calls.
@@ -26,6 +27,14 @@ let rpcSessionToken: string | null = null;
  */
 export function setRpcSessionToken(token: string | null): void {
   rpcSessionToken = token;
+}
+
+export function setRpcProjectId(projectId: string | null): void {
+  rpcActiveProjectId = projectId?.trim() || null;
+}
+
+export function getRpcProjectId(): string | null {
+  return rpcActiveProjectId;
 }
 
 // ---------------------------------------------------------------------------
@@ -67,11 +76,18 @@ export const rpc = {
     if (rpcSessionToken) {
       headers['x-session-token'] = rpcSessionToken;
     }
+    if (rpcActiveProjectId) {
+      headers['x-project-id'] = rpcActiveProjectId;
+    }
 
     const response = await fetch('/api/rpc', {
       method: 'POST',
       headers,
-      body: JSON.stringify({ path: procedure, input }),
+      body: JSON.stringify({
+        path: procedure,
+        input,
+        ...(rpcActiveProjectId ? { projectId: rpcActiveProjectId } : {}),
+      }),
     });
 
     if (!response.ok) {

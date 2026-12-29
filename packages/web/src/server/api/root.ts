@@ -34,6 +34,8 @@ import {
   TESTED_DSH_VERSION,
   type AgentDiscoveryRegistry,
   type AuditLogger,
+  type HubSettings,
+  type ModelCircuitBreaker,
   type ProviderAdapterResolver,
   type ProviderPreflight,
   type RunPlan,
@@ -163,6 +165,9 @@ export async function createApiCaller(
     /** Optional workbench discovery/resolver injection (e.g. Playwright E2E multi-provider stubs). */
     workbenchDiscovery?: AgentDiscoveryRegistry;
     workbenchResolver?: ProviderAdapterResolver;
+    circuitBreaker?: ModelCircuitBreaker;
+    getHubSettings?: () => HubSettings;
+    userHome?: string;
   },
 ): Promise<ApiCaller> {
   const projectContext = createProjectContext(input);
@@ -383,10 +388,13 @@ export async function createApiCaller(
     repoPath: projectContext.projectRoot,
     builtInRolesDir,
     builtInWorkflowsDir,
+    userHome: input.userHome,
     discovery: workbenchDiscovery,
     resolver: workbenchResolver,
     commandGateway: workbenchGateway,
     worktreeManager: workbenchWorktreeManager,
+    circuitBreaker: input.circuitBreaker,
+    getHubSettings: input.getHubSettings,
     legacyController: {
       async pauseRun(runId) {
         const res = await sessionService.requestPause({ runId });
@@ -413,6 +421,7 @@ export async function createApiCaller(
     repoPath: projectContext.projectRoot,
     builtInRolesDir,
     builtInWorkflowsDir,
+    userHome: input.userHome,
   });
 
   const demandRouter = createDemandRouter(context);
@@ -441,6 +450,8 @@ export async function createApiCaller(
     doc: workbenchRouters.doc,
     context: workbenchRouters.context,
     handoff: workbenchRouters.handoff,
+    diff: workbenchRouters.diff,
+    escape: workbenchRouters.escape,
     progress: createProgressRouter(context),
     session: createSessionRouter(context),
     sessions,

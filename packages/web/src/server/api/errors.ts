@@ -1,6 +1,7 @@
 export type ApiErrorCode =
   | 'NOT_FOUND'
   | 'UNAUTHORIZED'
+  | 'FORBIDDEN'
   | 'BAD_REQUEST'
   | 'CONFLICT'
   | 'INTERNAL_ERROR';

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 
 import type { NodeContextMode, NodeWorkspace } from '../types/domain.js';
+import type { InjectedSkillEntry } from '../tools/skill-registry.js';
 
 export const DEFAULT_RESUME_TTL_MS = 5 * 60 * 1000;
 
@@ -90,6 +91,7 @@ export interface NodeContextPackage {
   documents: ContextDocEntry[];
   isolatedArchives: ContextArchiveEntry[];
   mountedArchives: ContextArchiveEntry[];
+  injectedSkills?: InjectedSkillEntry[];
 }
 
 export interface BuildNodeContextInput {
@@ -362,7 +364,8 @@ function renderOutputContract(input: {
     const lines = readOnlyWorkspace
       ? [
           '## 输出契约（Tekon 只读模式）',
-          '- 当前节点处于只读沙箱模式：Write / Edit / NotebookEdit 工具已由 Tekon 禁用以保护仓库源码，请勿尝试写文件或通过 Bash 重定向写文件。',
+          '- 当前节点处于只读沙箱模式：Write / Edit / NotebookEdit 工具已由 Tekon 禁用以保护仓库源码，请勿尝试写文件、创建内部计划文件或通过终端命令写文件。',
+          '- 浏览与检索仓库时请优先使用内置只读文件工具（如 `read_file` / `view_file` / `list_dir` / `find_by_name` / `grep_search`），不要调用 `run_command` / `Bash` 等终端命令以免触发无头只读权限拦截。',
           `- 请直接输出本节点的完整固化文档正文（${expectedDoc ?? docKey}，纯 Markdown），Tekon 运行时会自动将其落盘固化为 \`${docKey}.md\`。`,
           '- 请在回复末尾单独附带一个 `tekon-handoff` 专用围栏代码块作为下游交接摘要，格式为：',
           '```tekon-handoff',
@@ -495,8 +498,15 @@ export function renderNodeContextPrompt(input: {
 
   const sections: string[] = [];
 
-  // 1. Stable prefix: Role system prompt
+  // 1. Stable prefix: Role system prompt + frozen global Skills
   sections.push(`# 角色设定 (${pkg.roleId})\n\n${systemPrompt.trim()}`);
+  if (pkg.injectedSkills && pkg.injectedSkills.length > 0) {
+    sections.push(
+      `# 角色受控 Skills（稳定前缀）\n\n${pkg.injectedSkills
+        .map((sk) => `## ${sk.name} (\`${sk.id}\`)\n\n${sk.contentRedacted}`)
+        .join('\n\n---\n\n')}`,
+    );
+  }
 
   // 2. Stable prefix: Task goal & pinned documents first (maximizes provider prompt cache)
   const goals = pkg.generalEntries.filter((e) => e.kind === 'goal');

@@ -39,7 +39,7 @@ afterEach(() => {
 });
 
 describe('role-store and template-store CRUD, reference protection, and cascading override cleanup', () => {
-  it('lists 5 general built-in roles and 2 general linear templates while preserving delivery templates when requested', () => {
+  it('lists 6 general built-in roles and 3 general linear templates while preserving delivery templates when requested', () => {
     const repoPath = makeTempRepo();
     const generalRoles = listRolesDetailed({
       repoPath,
@@ -49,6 +49,7 @@ describe('role-store and template-store CRUD, reference protection, and cascadin
     expect(generalRoles.map((r) => r.id)).toEqual([
       'explorer',
       'designer',
+      'architect',
       'reviewer',
       'coder',
       'orchestrator',
@@ -59,7 +60,11 @@ describe('role-store and template-store CRUD, reference protection, and cascadin
       repoPath,
       builtInWorkflowsDir: BUILT_IN_WORKFLOWS,
     });
-    expect(generalWorkflows.map((w) => w.id)).toEqual(['deep-research', 'quick-dev']);
+    expect(generalWorkflows.map((w) => w.id)).toEqual([
+      'deep-research',
+      'devflow',
+      'quick-dev',
+    ]);
 
     const allWorkflows = listLinearWorkflows(
       { repoPath, builtInWorkflowsDir: BUILT_IN_WORKFLOWS },

@@ -1,5 +1,6 @@
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 
 import type { AgentAdapterConfig, CommandPolicy } from '../types/config.js';
 import type { Artifact, CommandInvocation } from '../types/domain.js';
@@ -135,6 +136,29 @@ export function createClaudeCodeAdapter(
       const startedAt = Date.now();
       const manifestPath = join(input.outputDir, 'artifact-manifest.json');
 
+      const mcpEnvExtra: Record<string, string> = {};
+      let tempMcpConfigPath: string | undefined;
+      if (input.mountedMcps && input.mountedMcps.length > 0) {
+        mkdirSync(input.outputDir, { recursive: true });
+        tempMcpConfigPath = join(
+          input.outputDir,
+          `mcp-config-${randomUUID().slice(0, 8)}.json`,
+        );
+        const mcpServers: Record<string, { command: string; args: string[] }> = {};
+        for (const srv of input.mountedMcps) {
+          mcpServers[srv.id] = { command: srv.command, args: [...srv.args] };
+          for (const envName of srv.envNames) {
+            const val = process.env[envName];
+            if (val !== undefined) mcpEnvExtra[envName] = val;
+          }
+        }
+        writeFileSync(
+          tempMcpConfigPath,
+          JSON.stringify({ mcpServers }, null, 2),
+          { encoding: 'utf8', mode: 0o600 },
+        );
+      }
+
       const executeOnce = async (
         resumeThreadId?: string,
         promptOverride?: string,
@@ -150,6 +174,9 @@ export function createClaudeCodeAdapter(
           input.commandPolicy,
           input.providerOverrides,
         );
+        if (tempMcpConfigPath) {
+          command.args.push('--mcp-config', tempMcpConfigPath, '--strict-mcp-config');
+        }
         const result = await gateway.run({
           command,
           cwd: input.worktreeLease.worktreePath,
@@ -161,6 +188,7 @@ export function createClaudeCodeAdapter(
           envMode: 'exact',
           env: {
             ...buildClaudeProviderEnv(process.env, config.passthroughEnv),
+            ...mcpEnvExtra,
             TEKON_OUTPUT_DIR: input.outputDir,
             TEKON_ARTIFACT_MANIFEST: manifestPath,
             TEKON_RUN_ID: input.runContext.runId,
@@ -176,36 +204,50 @@ export function createClaudeCodeAdapter(
       };
 
       let sessionResumeFallback = false;
-      let { command, result } = await executeOnce(input.resumeThreadId);
+      let command: ReturnType<typeof buildClaudeCodeCommand>;
+      let result: Awaited<ReturnType<typeof gateway.run>>;
+      let parsedStdout: ReturnType<typeof parseProviderStdout> | undefined;
 
-      let parsedStdout =
-        result.status === 'executed'
-          ? parseProviderStdout('claude-code', result.stdoutPath)
-          : undefined;
+      try {
+        ({ command, result } = await executeOnce(input.resumeThreadId));
 
-      // T3 + MF-05: Only fall back to stateless invocation when the failure
-      // explicitly indicates a missing/expired session from stderr or structured
-      // protocolError (covering both non-zero exit and exit-0 protocol errors).
-      if (
-        input.resumeThreadId &&
-        !input.signal?.aborted &&
-        result.status === 'executed' &&
-        !result.timedOut &&
-        (result.exitCode !== 0 || Boolean(parsedStdout?.protocolError)) &&
-        isSessionNotFoundFailure(
-          readTail(result.stderrPath) ?? '',
-          parsedStdout?.protocolError,
-        )
-      ) {
-        sessionResumeFallback = true;
-        ({ command, result } = await executeOnce(
-          undefined,
-          input.fallbackPrompt ?? input.prompt,
-        ));
         parsedStdout =
           result.status === 'executed'
             ? parseProviderStdout('claude-code', result.stdoutPath)
             : undefined;
+
+        // T3 + MF-05: Only fall back to stateless invocation when the failure
+        // explicitly indicates a missing/expired session from stderr or structured
+        // protocolError (covering both non-zero exit and exit-0 protocol errors).
+        if (
+          input.resumeThreadId &&
+          !input.signal?.aborted &&
+          result.status === 'executed' &&
+          !result.timedOut &&
+          (result.exitCode !== 0 || Boolean(parsedStdout?.protocolError)) &&
+          isSessionNotFoundFailure(
+            readTail(result.stderrPath) ?? '',
+            parsedStdout?.protocolError,
+          )
+        ) {
+          sessionResumeFallback = true;
+          ({ command, result } = await executeOnce(
+            undefined,
+            input.fallbackPrompt ?? input.prompt,
+          ));
+          parsedStdout =
+            result.status === 'executed'
+              ? parseProviderStdout('claude-code', result.stdoutPath)
+              : undefined;
+        }
+      } finally {
+        if (tempMcpConfigPath && existsSync(tempMcpConfigPath)) {
+          try {
+            unlinkSync(tempMcpConfigPath);
+          } catch {
+            // Best-effort cleanup
+          }
+        }
       }
 
       if (result.status !== 'executed') {

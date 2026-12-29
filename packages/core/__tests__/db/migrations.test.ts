@@ -82,6 +82,8 @@ describe('database migrations', () => {
       'context_archives',
       'delivery_pull_requests',
       'demands',
+      'diff_review_batches',
+      'diff_review_comments',
       'evidence_items',
       'execution_attempts',
       'external_tasks',
@@ -155,7 +157,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(9);
+    expect(versions[0].version).toBe(10);
 
     db.close();
   });
@@ -187,7 +189,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(9);
+    expect(versions[0].version).toBe(10);
 
     db.close();
   });
@@ -325,7 +327,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(9);
+    expect(versions[0].version).toBe(10);
 
     db.close();
   });

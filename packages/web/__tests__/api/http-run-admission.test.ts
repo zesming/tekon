@@ -192,7 +192,7 @@ describe('真实 HTTP 的计划保密与幂等受理', () => {
     expect(db.prepare('select count(*) as count from role_runs where run_id=?').get(runId)).toEqual({ count: 0 });
     const lookup = await rpc('project.admission', { token: fixture.sessionToken, requestId: input.requestId });
     expect(lookup.body.result.state).toBe('recovery-required');
-    const detail = await rpc('project.detail', { projectId: failed.body.result.run.projectId });
+    const detail = await rpc('project.detail', { projectId: failed.body.result.run.projectId }, fixture.sessionToken);
     expect(detail.body.result.runs.find((run: { id: string }) => run.id === runId).admissionState).toBe('recovery-required');
     const sessionList = await rpc('session.list', undefined, fixture.sessionToken);
     expect(sessionList.status).toBe(200);

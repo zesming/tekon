@@ -205,7 +205,7 @@ describe('R24 真实 HTTP 的有效检查绑定', () => {
     expect(detail.body.result.executionBinding).toBe('invalid');
     const session = await rpc('session.get', { sessionId: run.body.result.sessionId }, true);
     expect(session.body.result.session.executionBinding).toBe('invalid');
-    const project = await rpc('project.detail', { projectId: run.body.result.run.projectId });
+    const project = await rpc('project.detail', { projectId: run.body.result.run.projectId }, true);
     expect(project.body.result.runs.find((r: { id: string }) => r.id === runId).executionBinding).toBe('invalid');
   });
 });

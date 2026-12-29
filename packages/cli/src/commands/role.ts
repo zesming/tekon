@@ -3,10 +3,13 @@ import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
 import {
+  getWorkflowsDir,
   listRoleIds,
   loadRole,
   materializeProjectRole,
+  resolveTekonHome,
   roleSchema,
+  saveRoleConfig,
 } from '@tekon/core';
 
 import type { CliIO } from '../lib/context.js';
@@ -24,15 +27,20 @@ export async function commandRole(
   const [subcommand, roleId, ...rest] = argv;
   const args = parseArgs({
     args: rest,
-    options: { repo: { type: 'string' } },
+    options: {
+      repo: { type: 'string' },
+      global: { type: 'boolean', default: false },
+    },
     allowPositionals: true,
   });
   const repoPath = resolveProjectRepoPath(args.values.repo);
   const builtInRolesDir = getBuiltInRolesDir();
+  const userHome = process.env.TEKON_HOME_OVERRIDE;
 
   if (subcommand === 'list') {
     const roles = new Set([
       ...listRoleIds(builtInRolesDir),
+      ...listRoleIds(join(resolveTekonHome(userHome), 'roles')),
       ...listRoleIds(join(repoPath, '.tekon', 'roles')),
     ]);
     io.stdout.write(`${[...roles].sort().join('\n')}\n`);
@@ -54,7 +62,7 @@ export async function commandRole(
   const role = roleParse.data;
 
   if (subcommand === 'show') {
-    const loadedRole = loadRole({ role, repoPath, builtInRolesDir });
+    const loadedRole = loadRole({ role, repoPath, builtInRolesDir, userHome });
     io.stdout.write(
       [
         `role=${loadedRole.role}`,
@@ -67,20 +75,41 @@ export async function commandRole(
   }
 
   if (subcommand === 'path') {
-    const loadedRole = loadRole({ role, repoPath, builtInRolesDir });
+    const loadedRole = loadRole({ role, repoPath, builtInRolesDir, userHome });
     io.stdout.write(`${loadedRole.roleDir}\n`);
     return;
   }
 
   if (subcommand === 'create') {
+    if (args.values.global) {
+      const globalTarget = join(resolveTekonHome(userHome), 'roles', roleId);
+      if (existsSync(globalTarget)) {
+        throw new Error(`全局角色已存在: ${roleId}（${globalTarget}）。`);
+      }
+      saveRoleConfig(
+        {
+          repoPath,
+          builtInRolesDir,
+          builtInWorkflowsDir: getWorkflowsDir(),
+          userHome,
+        },
+        {
+          id: role,
+          name: role,
+          scope: 'global',
+          systemPrompt: `你是 ${role}。请严格按任务目标与约束完成当前节点工作。`,
+        },
+      );
+      io.stdout.write(`${globalTarget}\n`);
+      return;
+    }
+
     await ensureInitialized(repoPath, io);
     const target = join(repoPath, '.tekon', 'roles', roleId);
     if (existsSync(target)) {
       throw new Error(`角色已存在: ${roleId}（${target}）。`);
     }
 
-    // 物化逻辑（内置整目录复制/自定义脚手架、realpath 锚定与软链闸门、
-    // 临时目录原子替换）下沉 core，CLI 与 Web 共用同一实现。
     const result = materializeProjectRole({
       role,
       repoPath,

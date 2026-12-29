@@ -8,7 +8,7 @@
 
 | 文档 | 适合回答的问题 | 权威范围 |
 | --- | --- | --- |
-| [现行产品范围](product/tekon-current-product-scope.md) · [HTML](product/tekon-current-product-scope.html) | Tekon 当前（`v0.43.0`）已开放哪些能力？哪些动作仍由人控制？ | 当前已落地用户价值、开放场景、未开放能力、发布口径 |
+| [现行产品范围](product/tekon-current-product-scope.md) · [HTML](product/tekon-current-product-scope.html) | Tekon 当前（`v0.44.0`）已开放哪些能力？哪些动作仍由人控制？ | 当前已落地用户价值、开放场景、未开放能力、发布口径 |
 | [ADE 产品蓝图](product/tekon-ade-product-blueprint.md) · [HTML](product/tekon-ade-product-blueprint.html) | Tekon 面向「跨设备 × 跨 Agent ADE」的完整产品方案与 M1a–M3 路线是什么？ | 目标定位、四维正交绑定模型、跨设备旅程、安全红线与分期路线（规划，不构成当前承诺） |
 | [运行控制设计](design/tekon-run-control-design.md) · [HTML](design/tekon-run-control-design.html) | Web 页面如何发起、观察、暂停、取消、恢复和进入证据？ | 页面责任、反馈、错误、可访问性、视口与证据导航 |
 | [运行时与 Harness 合同](technical/tekon-runtime-contract.md) · [HTML](technical/tekon-runtime-contract.html) | Run、Session、Job、Gate、Artifact、恢复和 Provider 的事实源与边界是什么？ | 持久状态、事务、owner fence、退出证据、代次恢复、Harness 接入 |
@@ -18,7 +18,7 @@
 
 ## 当前边界
 
-Tekon 当前（`v0.43.0`）是本地、单项目优先的多 Agent 工作台，原生接入 `claude-code`、`codex`、`agy` 及 P1-A 跨 Agent 外部任务交接；标准交付会收集需求、角色产物、Gate、Audit、diff 和 PR 准备材料，push、创建 PR、合入、上线及权限扩大仍需人工控制。工作台支持运行完成后多轮追问，`Session` feed 是观察投影，不能代替领域记录或持续协作接口；跨设备随身控制（PWA/IM）与跨 OS Worker 编排处于规划阶段，详见[ADE 产品蓝图](product/tekon-ade-product-blueprint.md)。
+Tekon 当前（`v0.44.0`）已完成 M1a 本地 ADE 核心闭环：单进程多项目 Hub 与作用域令牌、L1 统一 Skills/MCP 工具链与角色 Persona、模型可用性自动容灾与无损脏工作树重置、Code Diff 行级批注打回与 IDE/终端逃生舱、写域互斥并行 DAG 与 Fan-in 合并、动态探测 5 级绑定，原生接入 `claude-code`、`codex`、`agy` 及 P1-A 跨 Agent 外部任务交接。push、创建 PR、合入、上线及权限扩大仍需人工控制。工作台支持运行完成后多轮追问，`Session` feed 是观察投影，不能代替领域记录或持续协作接口；跨设备随身控制（M1b：PWA/设备配对/飞书 IM）与跨 OS Worker 执行网（M2/M3）处于规划与分期落地阶段，详见[ADE 产品蓝图](product/tekon-ade-product-blueprint.md)。
 
 角色 `tools.yaml`、`permissionProfile` 和 workflow helper 主要提供提示和顶层策略；它们不是 Provider 内部工具或 OS 沙箱。CommandGateway、工作树和 human gate 只覆盖 Tekon 管理且能观测到的动作，不能据编译或顶层调用测试宣称阻断 Agent 在 Provider 内部自行调用 `git`、`gh` 或其他外部工具。
 

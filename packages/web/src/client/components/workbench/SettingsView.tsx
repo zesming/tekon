@@ -10,6 +10,12 @@ import type {
   workbenchPreferencesSchema,
 } from '../../../shared/workbench-contract.js';
 import { AgentIcon, WbIcons } from './AgentIcon.js';
+import {
+  CircuitBreakerBanner,
+  ToolsSettingsPanel,
+  TokensSettingsPanel,
+  type HubProjectItem,
+} from './HubPanels.js';
 
 type DiscoveredAgent = z.infer<typeof discoveredAgentSchema>;
 type AgentSnapshot = z.infer<typeof agentDiscoverySnapshotSchema>;
@@ -18,7 +24,7 @@ type WorkflowRecord = z.infer<typeof linearWorkflowRecordSchema>;
 type WorkflowNode = z.infer<typeof linearWorkflowNodeSchema>;
 type WorkbenchPrefs = z.infer<typeof workbenchPreferencesSchema>;
 
-export type SettingsTab = 'workflows' | 'roles' | 'agents';
+export type SettingsTab = 'workflows' | 'roles' | 'agents' | 'tools' | 'tokens';
 
 function isExecutableAgent(agent: DiscoveredAgent | undefined): boolean {
   return Boolean(agent && agent.status === 'ready' && agent.executable !== false);
@@ -63,6 +69,12 @@ interface RoleDraft {
   model: string;
   effort: string;
   isolated: boolean;
+  scope: 'global' | 'project';
+  skillsText: string;
+  mcpsText: string;
+  fallbackPolicy: 'cross_provider' | 'same_provider' | 'pin' | 'ask';
+  fallbacksText: string;
+  maxCostMultiplier: number;
   systemPrompt: string;
 }
 
@@ -79,6 +91,7 @@ export function SettingsView({
   agentsSnapshot,
   roles,
   workflows,
+  projects,
   prefs,
   onRefreshAgents,
   onReloadCatalog,
@@ -90,6 +103,7 @@ export function SettingsView({
   agentsSnapshot: AgentSnapshot | null;
   roles: RoleRecord[];
   workflows: WorkflowRecord[];
+  projects: HubProjectItem[];
   prefs: WorkbenchPrefs;
   onRefreshAgents: () => Promise<void>;
   onReloadCatalog: () => Promise<void>;
@@ -149,6 +163,14 @@ export function SettingsView({
           model: r.model,
           effort: r.effort,
           isolated: r.isolated,
+          scope: r.source === 'project' ? 'project' : 'global',
+          skillsText: (r.skills ?? []).join(', '),
+          mcpsText: (r.mcps ?? []).map((m) => (m.required ? `${m.id}!` : m.id)).join(', '),
+          fallbackPolicy: r.fallbackPolicy ?? 'cross_provider',
+          fallbacksText: (r.fallbacks ?? [])
+            .map((f) => `${f.driver}/${f.model}${f.effort ? `/${f.effort}` : ''}`)
+            .join(', '),
+          maxCostMultiplier: r.maxCostMultiplier ?? 2.0,
           systemPrompt: r.systemPrompt,
         };
       }
@@ -202,6 +224,30 @@ export function SettingsView({
     if (!draft) return;
     setSavingRoleId(roleId);
     try {
+      const parsedSkills = draft.skillsText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const parsedMcps = draft.mcpsText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((token) =>
+          token.endsWith('!')
+            ? { id: token.slice(0, -1).trim(), required: true }
+            : { id: token, required: false },
+        )
+        .filter((m) => m.id.length > 0);
+      const parsedFallbacks = draft.fallbacksText
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((entry) => {
+          const [drv, mod, eff] = entry.split('/').map((x) => x.trim());
+          return drv && mod ? { driver: drv, model: mod, ...(eff ? { effort: eff } : {}) } : null;
+        })
+        .filter((f): f is { driver: string; model: string; effort?: string } => f !== null);
+
       const res = await rpc.call('role.save', {
         id: draft.id,
         name: draft.name,
@@ -210,6 +256,12 @@ export function SettingsView({
         model: draft.model,
         effort: draft.effort,
         isolated: draft.isolated,
+        scope: draft.scope,
+        skills: parsedSkills,
+        mcps: parsedMcps,
+        fallbacks: parsedFallbacks,
+        fallbackPolicy: draft.fallbackPolicy,
+        maxCostMultiplier: draft.maxCostMultiplier,
         systemPrompt: draft.systemPrompt,
       });
       await onReloadCatalog();
@@ -223,6 +275,14 @@ export function SettingsView({
           model: res.role.model,
           effort: res.role.effort,
           isolated: res.role.isolated,
+          scope: res.role.source === 'project' ? 'project' : 'global',
+          skillsText: (res.role.skills ?? []).join(', '),
+          mcpsText: (res.role.mcps ?? []).map((m) => (m.required ? `${m.id}!` : m.id)).join(', '),
+          fallbackPolicy: res.role.fallbackPolicy ?? 'cross_provider',
+          fallbacksText: (res.role.fallbacks ?? [])
+            .map((f) => `${f.driver}/${f.model}${f.effort ? `/${f.effort}` : ''}`)
+            .join(', '),
+          maxCostMultiplier: res.role.maxCostMultiplier ?? 2.0,
           systemPrompt: res.role.systemPrompt,
         },
       }));
@@ -300,6 +360,14 @@ export function SettingsView({
           model: res.role.model,
           effort: res.role.effort,
           isolated: res.role.isolated,
+          scope: res.role.source === 'project' ? 'project' : 'global',
+          skillsText: (res.role.skills ?? []).join(', '),
+          mcpsText: (res.role.mcps ?? []).map((m) => (m.required ? `${m.id}!` : m.id)).join(', '),
+          fallbackPolicy: res.role.fallbackPolicy ?? 'cross_provider',
+          fallbacksText: (res.role.fallbacks ?? [])
+            .map((f) => `${f.driver}/${f.model}${f.effort ? `/${f.effort}` : ''}`)
+            .join(', '),
+          maxCostMultiplier: res.role.maxCostMultiplier ?? 2.0,
           systemPrompt: res.role.systemPrompt,
         },
       }));
@@ -473,6 +541,24 @@ export function SettingsView({
           onClick={() => onTabChange('agents')}
         >
           Agent 与上下文
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'tools'}
+          className={`wb-s-tab ${tab === 'tools' ? 'active' : ''}`}
+          onClick={() => onTabChange('tools')}
+        >
+          工具与逃生舱
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'tokens'}
+          className={`wb-s-tab ${tab === 'tokens' ? 'active' : ''}`}
+          onClick={() => onTabChange('tokens')}
+        >
+          访问令牌
         </button>
       </div>
 
@@ -813,7 +899,13 @@ export function SettingsView({
                           <span className="wb-tb-tag">{r.id}</span>
                         </div>
                         <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
-                          {r.builtIn ? (r.overridden ? '内置·已改' : '内置') : '自定义'}
+                          {r.source === 'project'
+                            ? '项目覆写'
+                            : r.source === 'user'
+                              ? '全局人格'
+                              : r.builtIn
+                                ? '内置'
+                                : '自定义'}
                         </span>
                       </div>
 
@@ -893,6 +985,93 @@ export function SettingsView({
                         </div>
                       </div>
 
+                      <details className="wb-trace-inline" style={{ marginBottom: 10 }}>
+                        <summary>人格扩展：保存层级 / Skills / MCP / 容灾备选模型</summary>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 8 }}>
+                          <div className="wb-f-grid2">
+                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                              <label>保存层级</label>
+                              <select
+                                className="wb-select"
+                                value={draft.scope}
+                                onChange={(e) =>
+                                  patchRoleDraft(r.id, {
+                                    scope: e.target.value as 'global' | 'project',
+                                  })
+                                }
+                              >
+                                <option value="global">全局默认 (~/.tekon/roles)</option>
+                                <option value="project">仅本项目 (.tekon/roles)</option>
+                              </select>
+                            </div>
+                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                              <label>容灾切换策略</label>
+                              <select
+                                className="wb-select"
+                                value={draft.fallbackPolicy}
+                                onChange={(e) =>
+                                  patchRoleDraft(r.id, {
+                                    fallbackPolicy: e.target.value as RoleDraft['fallbackPolicy'],
+                                  })
+                                }
+                              >
+                                <option value="cross_provider">跨 Provider 自动切换（默认）</option>
+                                <option value="same_provider">仅同 Provider 切换</option>
+                                <option value="pin">固定不切换 (pin)</option>
+                                <option value="ask">暂停询问 (ask)</option>
+                              </select>
+                            </div>
+                          </div>
+                          <div className="wb-f-grid2">
+                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                              <label>挂载全局 Skills（逗号分隔 ID）</label>
+                              <input
+                                className="wb-input wb-mono"
+                                placeholder="如 clean-guide, security-check"
+                                value={draft.skillsText}
+                                onChange={(e) => patchRoleDraft(r.id, { skillsText: e.target.value })}
+                              />
+                            </div>
+                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                              <label>引用受信任 MCP（末尾加 ! 为必需）</label>
+                              <input
+                                className="wb-input wb-mono"
+                                placeholder="如 docs-ro!, github-mcp"
+                                value={draft.mcpsText}
+                                onChange={(e) => patchRoleDraft(r.id, { mcpsText: e.target.value })}
+                              />
+                            </div>
+                          </div>
+                          <div className="wb-f-grid2">
+                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                              <label>备选模型链（driver/model[/effort]）</label>
+                              <input
+                                className="wb-input wb-mono"
+                                placeholder="如 claude-code/claude-sonnet-4-6/high"
+                                value={draft.fallbacksText}
+                                onChange={(e) => patchRoleDraft(r.id, { fallbacksText: e.target.value })}
+                              />
+                            </div>
+                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                              <label>容灾成本倍数上限</label>
+                              <input
+                                className="wb-input"
+                                type="number"
+                                step="0.5"
+                                min={1}
+                                max={10}
+                                value={draft.maxCostMultiplier}
+                                onChange={(e) =>
+                                  patchRoleDraft(r.id, {
+                                    maxCostMultiplier: Number(e.target.value) || 2.0,
+                                  })
+                                }
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      </details>
+
                       <div className="wb-f-grp">
                         <label htmlFor={`role-prompt-${r.id}`}>角色 Prompt</label>
                         <textarea
@@ -962,6 +1141,7 @@ export function SettingsView({
           {/* ── Tab 3: Agents & Context Preferences ── */}
           {tab === 'agents' ? (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+              <CircuitBreakerBanner onNotify={onNotify} />
               <div className="wb-card">
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
                   <div>
@@ -1124,6 +1304,14 @@ export function SettingsView({
                 </label>
               </div>
             </div>
+          ) : null}
+
+          {/* ── Tab 4: L1 Tools & Escape Hatch ── */}
+          {tab === 'tools' ? <ToolsSettingsPanel onNotify={onNotify} /> : null}
+
+          {/* ── Tab 5: Scoped Tokens ── */}
+          {tab === 'tokens' ? (
+            <TokensSettingsPanel projects={projects} onNotify={onNotify} />
           ) : null}
         </div>
       </div>

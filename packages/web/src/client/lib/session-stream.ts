@@ -1,4 +1,5 @@
 import type { PresentedEvent } from '@tekon/core';
+import { getRpcProjectId } from './rpc-client.js';
 
 /**
  * Phase 3 3a: SSE client for the session event stream.
@@ -242,6 +243,10 @@ export function openSessionStream(options: OpenSessionStreamOptions): {
     const headers: Record<string, string> = { Accept: 'text/event-stream' };
     if (options.token) {
       headers['x-session-token'] = options.token;
+    }
+    const projectId = getRpcProjectId();
+    if (projectId) {
+      headers['x-project-id'] = projectId;
     }
     if (maxSeq > 0) {
       headers['Last-Event-ID'] = String(maxSeq);

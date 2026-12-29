@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -34,9 +35,80 @@ import { truncateHandoffBrief } from '../runtime/general-output.js';
 import type { TekonDatabase } from '../db/connection.js';
 import { createRepositories, type TekonRepositories } from '../db/repositories.js';
 import type { WriteQueue } from '../db/write-queue.js';
-import { loadRole } from '../role/loader.js';
+import { assertAllProjectRolesSafe, loadRole } from '../role/loader.js';
 import { assertSafeProviderOverrideValue } from '../role/override-safety.js';
 import { listRolesDetailed } from '../role/role-store.js';
+import {
+  resolveAndFreezeRoleSkills,
+  type InjectedSkillEntry,
+} from '../tools/skill-registry.js';
+import {
+  resolveRoleMcpPlan,
+  type RoleMcpRef,
+  type TrustedMcpEntry,
+} from '../tools/mcp-registry.js';
+import { ModelCircuitBreaker } from '../runtime/circuit-breaker.js';
+import {
+  buildSanitizedProbeCatalog,
+  supportsDynamicMcp,
+  supportsReadOnlySandbox,
+} from '../runtime/probe-projection.js';
+import {
+  DEFAULT_HUB_SETTINGS,
+  type HubSettings,
+} from '../hub/hub-settings.js';
+import {
+  buildRemoteEscapeLinks,
+  computeWorktreeContentDigest,
+  launchHostEscapeApp,
+  type EscapeLinksResult,
+  type EscapeTargetApp,
+} from '../runtime/escape-hatch.js';
+import {
+  computeGitDiffFileDetail,
+  computeGitDiffSummary,
+  type DiffFileDetailResult,
+  type DiffScopeKind,
+  type DiffSummaryResult,
+} from '../review/git-diff.js';
+import {
+  commitDiffReviewBatch,
+  createDiffCommentDraft,
+  deleteDiffCommentDraft,
+  listDiffComments,
+  listDiffReviewBatches,
+  markDiffReviewBatchReworkApplied,
+  migrateDiffCommentsAfterRework,
+  resolveDiffComment,
+  rollbackDiffReviewBatch,
+  updateDiffCommentDraft,
+  type DiffCommentSide,
+  type DiffReviewBatchRecord,
+  type DiffReviewCommentRecord,
+} from '../review/diff-review-store.js';
+import {
+  checkWriteScopeCompliance,
+  validateWorkflowDag,
+} from './write-scope.js';
+import {
+  resolveNodeAgentBinding,
+  type NodeRecommendation,
+} from './agent-binding.js';
+import {
+  classifyAvailabilityDiagnostic,
+  evaluateFallbackCandidates,
+  getFailoverAction,
+  parseRetryAfterMs,
+  sleepCancelable,
+  type FallbackCandidate,
+  type FallbackPolicy,
+} from './failover-executor.js';
+import {
+  resumeFanInMergeAfterResolution,
+  startFanInMerge,
+  type FanInBranchInput,
+  type PersistedMergeState,
+} from './merge-coordinator.js';
 import type {
   AgentRunInput,
   AgentRunResult,
@@ -56,6 +128,7 @@ import {
 } from '../runtime/command-gateway.js';
 import type { ProviderAdapterResolver } from '../runtime/provider-resolver.js';
 import {
+  archiveAndResetDirtyWorktree,
   createWorktreeManager,
   isGitRepository,
   type WorktreeManager,
@@ -114,6 +187,13 @@ export interface FrozenRoleSnapshot {
   isolated: boolean;
   executionTarget?: NodeExecutionTarget;
   capabilities?: string[];
+  skills?: InjectedSkillEntry[];
+  mcps?: RoleMcpRef[];
+  frozenMcpFingerprints?: Record<string, string>;
+  fallbacks?: FallbackCandidate[];
+  fallbackPolicy?: FallbackPolicy;
+  fallbackOnAuthError?: boolean;
+  maxCostMultiplier?: number;
 }
 
 export const dynamicBlueprintNodeSchema = z.object({
@@ -124,11 +204,26 @@ export const dynamicBlueprintNodeSchema = z.object({
   expectedDoc: z.string().max(120).optional(),
   reason: z.string().max(300).optional(),
   confirmAfter: z.boolean().optional(),
+  overrideDriver: z.string().max(64).optional(),
   overrideModel: z.string().max(128).optional(),
   overrideEffort: z.string().max(32).optional(),
   contextMode: nodeContextModeSchema.optional(),
   executionTarget: nodeExecutionTargetSchema.optional(),
   requires: z.array(z.string().min(1).max(64)).optional(),
+  dependsOn: z.array(z.string().min(1)).optional(),
+  writeScope: z.array(z.string().min(1).max(256)).optional(),
+  merge: z.boolean().optional(),
+  fallbackPolicy: z
+    .enum(['cross_provider', 'same_provider', 'pin', 'ask'])
+    .optional(),
+  recommendation: z
+    .object({
+      driver: z.string().max(64).optional(),
+      model: z.string().max(128).optional(),
+      effort: z.string().max(32).optional(),
+      reason: z.string().max(300).optional(),
+    })
+    .optional(),
 });
 
 export const dynamicBlueprintSchema = z.object({
@@ -284,6 +379,12 @@ export interface TaskNodeView {
   errorMessage: string | null;
   reuseAnchorOrder: number | null;
   reuseMode: 'new' | 'isolated' | 'reuse' | 'reset';
+  dependencies?: string[];
+  writeScope?: string[];
+  isMergeNode?: boolean;
+  branchName?: string | null;
+  commitSha?: string | null;
+  fallbackState?: Record<string, unknown> | null;
 }
 
 export interface TaskDetailView {
@@ -300,6 +401,8 @@ export interface TaskDetailView {
   pauseReason: WorkflowPauseReason | null;
   decisionVersion: number;
   sourceCommit: string | null;
+  mergeConflict?: PersistedMergeState | null;
+  activeWorktreePath?: string | null;
   blueprintStatus: BlueprintStatus | null;
   blueprint: DynamicBlueprint | null;
   currentNodeId: string | null;
@@ -343,11 +446,16 @@ export interface CreateWorkbenchRuntimeOptions {
   contextManager?: ContextManager;
   sessionStore?: SessionEventStore;
   auditLogger?: AuditLogger;
+  circuitBreaker?: ModelCircuitBreaker;
+  getHubSettings?: () => HubSettings;
+  /** Override failover backoff base delay in ms (useful for fast deterministic tests). */
+  failoverBackoffBaseMs?: number;
 }
 
 export interface WorkbenchRuntime {
   contextManager: ContextManager;
   discovery: AgentDiscoveryRegistry;
+  circuitBreaker: ModelCircuitBreaker;
   getAgentsSnapshot(options?: { forceRefresh?: boolean }): Promise<AgentDiscoverySnapshot>;
   refreshAgents(): Promise<AgentDiscoverySnapshot>;
   getWorkspaceInfo(): { name: string; path: string };
@@ -418,6 +526,84 @@ export interface WorkbenchRuntime {
     runId: string,
     input: { id?: string; name: string; description?: string },
   ): Promise<{ id: string; name: string }>;
+  // M1a D4: Code Diff review & line-level rework comments + IDE/Terminal escape hatch
+  getCodeDiffSummary(input: {
+    runId: string;
+    scopeKind?: DiffScopeKind;
+    nodeId?: string;
+    ignoreWhitespace?: boolean;
+  }): DiffSummaryResult;
+  getCodeDiffFile(input: {
+    runId: string;
+    filePath: string;
+    scopeKind?: DiffScopeKind;
+    nodeId?: string;
+    contextLines?: number;
+    ignoreWhitespace?: boolean;
+    maxLines?: number;
+  }): DiffFileDetailResult;
+  listDiffComments(input: {
+    runId: string;
+    viewerPrincipalId?: string | null;
+    filePath?: string;
+    status?: 'draft' | 'open' | 'resolved' | 'migrated' | 'outdated';
+  }): DiffReviewCommentRecord[];
+  createDiffComment(input: {
+    runId: string;
+    principalId?: string | null;
+    scopeKind: DiffScopeKind;
+    nodeId?: string | null;
+    baseSha: string;
+    headSha: string;
+    liveDigest?: string | null;
+    filePath: string;
+    side: DiffCommentSide;
+    startLine: number;
+    endLine: number;
+    snippet: string;
+    body: string;
+  }): DiffReviewCommentRecord;
+  updateDiffComment(input: {
+    commentId: string;
+    body: string;
+    principalId?: string | null;
+  }): DiffReviewCommentRecord;
+  deleteDiffComment(input: {
+    commentId: string;
+    principalId?: string | null;
+  }): boolean;
+  resolveDiffComment(commentId: string, principalId?: string | null): DiffReviewCommentRecord;
+  listDiffReviewBatches(runId: string): DiffReviewBatchRecord[];
+  submitDiffReview(input: {
+    runId: string;
+    targetNodeId: string;
+    scopeKind: DiffScopeKind;
+    baseSha: string;
+    headSha: string;
+    liveDigest?: string | null;
+    action: 'rework' | 'record';
+    summaryNote?: string;
+    idempotencyKey?: string;
+    principalId?: string | null;
+    expectedDecisionVersion?: number;
+    commentIds?: string[];
+  }): Promise<{
+    batch: DiffReviewBatchRecord;
+    comments: DiffReviewCommentRecord[];
+    replayed: boolean;
+    task: TaskDetailView;
+  }>;
+  getEscapeLinks(runId: string, nodeId?: string): EscapeLinksResult;
+  openEscapeHatch(input: {
+    runId: string;
+    nodeId?: string;
+    target: EscapeTargetApp;
+  }): Promise<{ command: string; args: string[]; worktreePath: string }>;
+  // M1a D5: Fan-in merge conflict resolution
+  resolveMergeConflict(
+    runId: string,
+    expectedDecisionVersion?: number,
+  ): Promise<TaskDetailView>;
   waitForIdle(runId?: string): Promise<void>;
   shutdown(): Promise<void>;
 }
@@ -501,6 +687,9 @@ export function createWorkbenchRuntime(
     writeQueue,
     repoPath,
   });
+  const circuitBreaker = options.circuitBreaker ?? new ModelCircuitBreaker();
+  const getHubSettings = options.getHubSettings ?? (() => DEFAULT_HUB_SETTINGS);
+  const failoverBackoffBaseMs = options.failoverBackoffBaseMs ?? 2000;
 
   const activeRuns = new Map<string, ActiveRunControl>();
   const liveNodeTraces = new Map<string, string[]>();
@@ -559,6 +748,8 @@ export function createWorkbenchRuntime(
     blueprint: DynamicBlueprint;
     note?: string;
     attemptId?: string;
+    probeCatalogSha256?: string;
+    probeCatalogJson?: string;
   }): Promise<number> {
     let version = 1;
     await writeQueue.enqueue(() => {
@@ -570,8 +761,9 @@ export function createWorkbenchRuntime(
       version = (row?.max_v ?? 0) + 1;
       db.prepare(
         `insert into blueprint_versions (
-           id, run_id, version, source, blueprint_json, summary, note, attempt_id, created_at
-         ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           id, run_id, version, source, blueprint_json, summary, note, attempt_id,
+           probe_catalog_sha256, probe_catalog_json, created_at
+         ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).run(
         `bpv_${randomUUID()}`,
         input.runId,
@@ -581,10 +773,131 @@ export function createWorkbenchRuntime(
         input.blueprint.summary ?? null,
         input.note ?? null,
         input.attemptId ?? null,
+        input.probeCatalogSha256 ?? null,
+        input.probeCatalogJson ?? null,
         new Date().toISOString(),
       );
     });
     return version;
+  }
+
+  function resolveDiffEndpoints(
+    runId: string,
+    scopeKind: DiffScopeKind,
+    nodeId?: string,
+  ): { baseSha: string; headSha: string; worktreePath?: string } {
+    const task = getTaskDetail(runId);
+    const activeLease = (
+      nodeId
+        ? db
+            .prepare(
+              `select worktree_path, base_head from worktree_leases
+               where run_id = ? and node_id = ? and released_at is null
+               order by created_at desc limit 1`,
+            )
+            .get(runId, nodeId)
+        : db
+            .prepare(
+              `select worktree_path, base_head from worktree_leases
+               where run_id = ? and released_at is null
+               order by created_at desc limit 1`,
+            )
+            .get(runId)
+    ) as { worktree_path: string; base_head: string | null } | undefined;
+
+    const anyLease = db
+      .prepare(
+        `select worktree_path, base_head from worktree_leases
+         where run_id = ? order by created_at asc limit 1`,
+      )
+      .get(runId) as { worktree_path: string; base_head: string | null } | undefined;
+
+    const resolveHead = (): string => {
+      try {
+        return execFileSync('git', ['rev-parse', 'HEAD'], {
+          cwd: repoPath,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
+      } catch {
+        return 'HEAD';
+      }
+    };
+
+    if (scopeKind === 'live') {
+      const wt = activeLease?.worktree_path ?? anyLease?.worktree_path;
+      if (!wt || !existsSync(wt)) {
+        throw new Error('NO_ACTIVE_WORKTREE: 当前任务没有可审查的活动 worktree。');
+      }
+      const base = activeLease?.base_head ?? anyLease?.base_head ?? resolveHead();
+      const head = (() => {
+        try {
+          return execFileSync('git', ['rev-parse', 'HEAD'], {
+            cwd: wt,
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe'],
+          }).trim();
+        } catch {
+          return base;
+        }
+      })();
+      return { baseSha: base, headSha: head, worktreePath: wt };
+    }
+
+    if (scopeKind === 'node') {
+      if (!nodeId) {
+        throw new Error('NODE_ID_REQUIRED: node 范围 Diff 必须指定 nodeId。');
+      }
+      const node = task.nodes.find((n) => n.id === nodeId);
+      if (!node) {
+        throw new Error(`NODE_NOT_FOUND: 节点 '${nodeId}' 不存在。`);
+      }
+      const leaseRow = db
+        .prepare(
+          `select base_head from worktree_leases
+           where run_id = ? and node_id = ? order by created_at desc limit 1`,
+        )
+        .get(runId, nodeId) as { base_head: string | null } | undefined;
+      const headSha = node.commitSha ?? task.sourceCommit ?? resolveHead();
+      const baseSha = leaseRow?.base_head ?? `${headSha}~1`;
+      return { baseSha, headSha };
+    }
+
+    // Default: run scope
+    const headSha = task.sourceCommit ?? resolveHead();
+    const baseSha = anyLease?.base_head ?? resolveHead();
+    return { baseSha, headSha };
+  }
+
+  function resolveActiveWorktreeForEscape(
+    runId: string,
+    nodeId?: string,
+  ): string {
+    const task = getTaskDetail(runId);
+    if (task.mergeConflict?.worktreePath && existsSync(task.mergeConflict.worktreePath)) {
+      return task.mergeConflict.worktreePath;
+    }
+    const row = (
+      nodeId
+        ? db
+            .prepare(
+              `select worktree_path from worktree_leases
+               where run_id = ? and node_id = ? and released_at is null
+               order by created_at desc limit 1`,
+            )
+            .get(runId, nodeId)
+        : db
+            .prepare(
+              `select worktree_path from worktree_leases
+               where run_id = ? and released_at is null
+               order by created_at desc limit 1`,
+            )
+            .get(runId)
+    ) as { worktree_path: string } | undefined;
+    if (row?.worktree_path && existsSync(row.worktree_path)) {
+      return row.worktree_path;
+    }
+    throw new Error('NO_ACTIVE_WORKTREE: 当前任务没有可接管的活动 worktree。');
   }
 
   function listExecutionAttempts(runId: string): ExecutionAttemptRecord[] {
@@ -881,9 +1194,13 @@ export function createWorkbenchRuntime(
   async function resolveRoleExecutionSpec(
     roleId: string,
     overrides?: {
+      driver?: string;
       model?: string;
       effort?: string;
       executionTarget?: NodeExecutionTarget;
+      workspace?: NodeWorkspace;
+      fallbackPolicy?: FallbackPolicy;
+      recommendation?: NodeRecommendation;
       /** When true (e.g. dynamic planning), external/human targets are NOT exempted and fail closed. */
       requireLocal?: boolean;
     },
@@ -891,8 +1208,8 @@ export function createWorkbenchRuntime(
     | { ok: true; snapshot: FrozenRoleSnapshot }
     | { ok: false; blocker: Omit<PreflightBlocker, 'nodeId' | 'nodeName'> }
   > {
-    const discoverySnap = await getAgentsSnapshot();
-    const readyAgents = discoverySnap.agents.filter((a) => isAgentExecutable(a));
+    // I-03: Validate project roles BEFORE any agent discovery subprocess is spawned!
+    assertAllProjectRolesSafe(repoPath);
 
     let loaded;
     try {
@@ -902,7 +1219,11 @@ export function createWorkbenchRuntime(
         builtInRolesDir,
         userHome,
       });
-    } catch {
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      if (errMsg.includes('PROJECT_EXEC_INJECTION_DENIED')) {
+        throw err;
+      }
       return {
         ok: false,
         blocker: {
@@ -914,7 +1235,12 @@ export function createWorkbenchRuntime(
       };
     }
 
-    const declaredDriver = loaded.agent.driver?.trim();
+    const discoverySnap = await getAgentsSnapshot();
+    const readyAgents = discoverySnap.agents.filter((a) => isAgentExecutable(a));
+    const probeCatalog = buildSanitizedProbeCatalog(discoverySnap);
+
+    const declaredDriver =
+      overrides?.driver?.trim() || loaded.agent.driver?.trim();
     const effectiveTarget =
       overrides?.executionTarget ?? loaded.agent.executionTarget ?? 'local';
     const isExternalTarget =
@@ -932,8 +1258,36 @@ export function createWorkbenchRuntime(
       };
     }
 
+    const isReadOnlyWs =
+      (overrides?.workspace ?? (roleId === 'coder' ? 'worktree' : 'none')) ===
+      'none';
+    const hasRequiredMcp = Boolean(loaded.agent.mcps?.some((m) => m.required));
+
+    const binding = resolveNodeAgentBinding({
+      nodeExplicit: {
+        driver: overrides?.driver,
+        model: overrides?.model,
+        effort: overrides?.effort,
+      },
+      roleDefault: {
+        driver: loaded.agent.driver,
+        model: loaded.agent.model,
+        effort: loaded.agent.effort,
+      },
+      recommendation: overrides?.recommendation,
+      systemDefault: {
+        driver:
+          readyAgents[0]?.id ||
+          (isExternalTarget ? 'external' : resolver.defaultDriver),
+      },
+      catalog: probeCatalog,
+      readOnlyWorkspace: isReadOnlyWs,
+      requiresDynamicMcp: hasRequiredMcp,
+    });
+
     const driver =
       declaredDriver ||
+      binding.driver ||
       readyAgents[0]?.id ||
       (isExternalTarget ? 'external' : resolver.defaultDriver);
     const agent = discoverySnap.agents.find((a) => a.id === driver);
@@ -982,11 +1336,13 @@ export function createWorkbenchRuntime(
     const model =
       overrides?.model?.trim() ||
       loaded.agent.model?.trim() ||
+      binding.model ||
       agent?.models[0] ||
       'default';
     const effort =
       overrides?.effort?.trim() ||
       loaded.agent.effort?.trim() ||
+      binding.effort ||
       agent?.efforts[0] ||
       'default';
 
@@ -995,6 +1351,26 @@ export function createWorkbenchRuntime(
     }
     if (effort && effort !== 'default') {
       assertSafeProviderOverrideValue('effort', effort);
+    }
+
+    // D2: Freeze global Skills & verify trusted MCPs at admission time
+    const frozenSkills = loaded.agent.skills?.length
+      ? resolveAndFreezeRoleSkills(loaded.agent.skills, { userHome }).skills
+      : undefined;
+
+    let frozenMcpFingerprints: Record<string, string> | undefined;
+    if (loaded.agent.mcps?.length && !isExternalTarget) {
+      const mcpPlan = resolveRoleMcpPlan({
+        refs: loaded.agent.mcps,
+        readOnlyWorkspace: isReadOnlyWs,
+        driverSupportsDynamicMcp: supportsDynamicMcp(driver),
+        driverName: driver,
+        userHome,
+      });
+      // MF-07: Always freeze the exact admission-allowed MCP set (even if empty `{}` so failover never expands it!)
+      frozenMcpFingerprints = Object.fromEntries(
+        mcpPlan.mounted.map((m) => [m.id, m.configSha256]),
+      );
     }
 
     return {
@@ -1012,6 +1388,26 @@ export function createWorkbenchRuntime(
           : {}),
         ...(loaded.agent.capabilities?.length
           ? { capabilities: [...loaded.agent.capabilities] }
+          : {}),
+        ...(frozenSkills?.length ? { skills: frozenSkills } : {}),
+        ...(loaded.agent.mcps?.length
+          ? { mcps: loaded.agent.mcps.map((m) => ({ ...m })) }
+          : {}),
+        ...(frozenMcpFingerprints ? { frozenMcpFingerprints } : {}),
+        ...(loaded.agent.fallbacks?.length
+          ? { fallbacks: loaded.agent.fallbacks.map((f) => ({ ...f })) }
+          : {}),
+        ...(overrides?.fallbackPolicy ?? loaded.agent.fallbackPolicy
+          ? {
+              fallbackPolicy:
+                overrides?.fallbackPolicy ?? loaded.agent.fallbackPolicy,
+            }
+          : {}),
+        ...(loaded.agent.fallbackOnAuthError !== undefined
+          ? { fallbackOnAuthError: loaded.agent.fallbackOnAuthError }
+          : {}),
+        ...(loaded.agent.maxCostMultiplier !== undefined
+          ? { maxCostMultiplier: loaded.agent.maxCostMultiplier }
           : {}),
       },
     };
@@ -1156,6 +1552,7 @@ export function createWorkbenchRuntime(
                 wi.pause_reason as pause_reason,
                 wi.decision_version as decision_version,
                 wi.source_commit as source_commit,
+                wi.merge_conflict_json as merge_conflict_json,
                 wi.blueprint_json as blueprint_json,
                 wi.blueprint_status as blueprint_status,
                 wi.current_node_id as current_node_id,
@@ -1179,6 +1576,7 @@ export function createWorkbenchRuntime(
           pause_reason: WorkflowPauseReason | null;
           decision_version: number | null;
           source_commit: string | null;
+          merge_conflict_json: string | null;
           blueprint_json: string | null;
           blueprint_status: BlueprintStatus | null;
           current_node_id: string | null;
@@ -1231,7 +1629,9 @@ export function createWorkbenchRuntime(
                 resolved_effort, frozen_role_json, context_mode, doc_key, expected_doc,
                 confirm_after, attempt_generation, rework_count, duration_ms,
                 token_input, token_cached, token_cache_write, token_output,
-                cache_reuse_percent, cost_usd, execution_target, requires_capabilities
+                cache_reuse_percent, cost_usd, execution_target, requires_capabilities,
+                dependencies, write_scope_json, is_merge_node, branch_name, commit_sha,
+                fallback_state_json
          from nodes
          where run_id = ?
          order by node_order asc, id asc`,
@@ -1261,6 +1661,12 @@ export function createWorkbenchRuntime(
       cost_usd: number | null;
       execution_target: NodeExecutionTarget | null;
       requires_capabilities: string | null;
+      dependencies: string | null;
+      write_scope_json: string | null;
+      is_merge_node: number | null;
+      branch_name: string | null;
+      commit_sha: string | null;
+      fallback_state_json: string | null;
     }>;
 
     const generalEntries = contextManager.listGeneralEntries(runId);
@@ -1433,8 +1839,51 @@ export function createWorkbenchRuntime(
         errorMessage: liveNodeErrors.get(`${runId}:${n.id}`) ?? null,
         reuseAnchorOrder,
         reuseMode,
+        dependencies: (() => {
+          try {
+            const p = JSON.parse(n.dependencies ?? '[]');
+            return Array.isArray(p) ? p.filter((x): x is string => typeof x === 'string') : [];
+          } catch {
+            return [];
+          }
+        })(),
+        writeScope: (() => {
+          try {
+            const p = JSON.parse(n.write_scope_json ?? '[]');
+            return Array.isArray(p) ? p.filter((x): x is string => typeof x === 'string') : [];
+          } catch {
+            return [];
+          }
+        })(),
+        isMergeNode: Boolean(n.is_merge_node),
+        branchName: n.branch_name ?? null,
+        commitSha: n.commit_sha ?? null,
+        fallbackState: (() => {
+          if (!n.fallback_state_json) return null;
+          try {
+            return JSON.parse(n.fallback_state_json) as Record<string, unknown>;
+          } catch {
+            return null;
+          }
+        })(),
       };
     });
+
+    let mergeConflict: PersistedMergeState | null = null;
+    if (row.merge_conflict_json) {
+      try {
+        mergeConflict = JSON.parse(row.merge_conflict_json) as PersistedMergeState;
+      } catch {
+        mergeConflict = null;
+      }
+    }
+    const activeLeaseRow = db
+      .prepare(
+        `select worktree_path from worktree_leases
+         where run_id = ? and released_at is null
+         order by created_at desc limit 1`,
+      )
+      .get(runId) as { worktree_path: string } | undefined;
 
     return {
       runId: row.run_id,
@@ -1450,6 +1899,8 @@ export function createWorkbenchRuntime(
       pauseReason: row.pause_reason,
       decisionVersion: row.decision_version ?? 0,
       sourceCommit: row.source_commit ?? null,
+      mergeConflict,
+      activeWorktreePath: activeLeaseRow?.worktree_path ?? null,
       blueprintStatus: row.blueprint_status,
       blueprint,
       currentNodeId: row.current_node_id,
@@ -1523,6 +1974,32 @@ export function createWorkbenchRuntime(
     activeRuns.set(runId, control);
   }
 
+  type ExecutableNodeRow = {
+    id: string;
+    name: string | null;
+    role: Role;
+    status: NodeStatus;
+    workspace: NodeWorkspace;
+    prompt: string | null;
+    resolved_driver: string | null;
+    resolved_model: string | null;
+    resolved_effort: string | null;
+    frozen_role_json: string | null;
+    context_mode: NodeContextMode | null;
+    doc_key: string | null;
+    expected_doc: string | null;
+    confirm_after: number | null;
+    attempt_generation: number | null;
+    node_order: number;
+    execution_target: NodeExecutionTarget | null;
+    requires_capabilities: string | null;
+    dependencies: string | null;
+    write_scope_json: string | null;
+    is_merge_node: number | null;
+    branch_name: string | null;
+    commit_sha: string | null;
+  };
+
   async function executeSequentialNodes(
     runId: string,
     signal: AbortSignal,
@@ -1545,43 +2022,49 @@ export function createWorkbenchRuntime(
       return;
     }
 
-    const nodeRows = db
-      .prepare(
-        `select id, name, role, status, workspace, prompt, resolved_driver, resolved_model,
-                resolved_effort, frozen_role_json, context_mode, doc_key, expected_doc,
-                confirm_after, attempt_generation, node_order,
-                execution_target, requires_capabilities
-         from nodes
-         where run_id = ?
-         order by node_order asc, id asc`,
-      )
-      .all(runId) as Array<{
-      id: string;
-      name: string | null;
-      role: Role;
-      status: NodeStatus;
-      workspace: NodeWorkspace;
-      prompt: string | null;
-      resolved_driver: string | null;
-      resolved_model: string | null;
-      resolved_effort: string | null;
-      frozen_role_json: string | null;
-      context_mode: NodeContextMode | null;
-      doc_key: string | null;
-      expected_doc: string | null;
-      confirm_after: number | null;
-      attempt_generation: number | null;
-      node_order: number;
-      execution_target: NodeExecutionTarget | null;
-      requires_capabilities: string | null;
-    }>;
+    const loadNodes = (): ExecutableNodeRow[] =>
+      db
+        .prepare(
+          `select id, name, role, status, workspace, prompt, resolved_driver, resolved_model,
+                  resolved_effort, frozen_role_json, context_mode, doc_key, expected_doc,
+                  confirm_after, attempt_generation, node_order,
+                  execution_target, requires_capabilities,
+                  dependencies, write_scope_json, is_merge_node, branch_name, commit_sha
+           from nodes
+           where run_id = ?
+           order by node_order asc, id asc`,
+        )
+        .all(runId) as ExecutableNodeRow[];
 
-    for (const node of nodeRows) {
-      if (node.status === 'passed' || node.status === 'skipped') {
-        continue;
+    const parseDeps = (raw: string | null): string[] => {
+      if (!raw) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed)
+          ? parsed.filter((x): x is string => typeof x === 'string')
+          : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const maxParallel = Math.max(
+      1,
+      Math.min(8, getHubSettings().maxHubConcurrency ?? 3),
+    );
+
+    while (true) {
+      const nodeRows = loadNodes();
+      const doneSet = new Set(
+        nodeRows
+          .filter((n) => n.status === 'passed' || n.status === 'skipped')
+          .map((n) => n.id),
+      );
+      const remaining = nodeRows.filter((n) => !doneSet.has(n.id));
+      if (remaining.length === 0) {
+        break;
       }
 
-      // Check abort before starting node
       if (signal.aborted) {
         const isPause =
           signal.reason === JOB_ABORT_REASON_PAUSE ||
@@ -1602,6 +2085,365 @@ export function createWorkbenchRuntime(
         return;
       }
 
+      const hasExplicitDag = nodeRows.some((n, idx) => {
+        const deps = parseDeps(n.dependencies);
+        if (n.is_merge_node) return true;
+        if (idx === 0) return deps.length > 0;
+        const linearPrev = nodeRows[idx - 1]!.id;
+        return deps.length !== 1 || deps[0] !== linearPrev;
+      });
+
+      const readyNodes = hasExplicitDag
+        ? remaining.filter((n) => parseDeps(n.dependencies).every((d) => doneSet.has(d)))
+        : [remaining[0]!];
+
+      if (readyNodes.length === 0) {
+        return;
+      }
+
+      // Build wave: merge nodes and in-place nodes always run alone; otherwise up to maxParallel
+      let wave: ExecutableNodeRow[];
+      if (!hasExplicitDag || readyNodes[0]!.is_merge_node || readyNodes[0]!.workspace === 'in-place') {
+        wave = [readyNodes[0]!];
+      } else {
+        wave = readyNodes
+          .filter((n) => !n.is_merge_node && n.workspace !== 'in-place')
+          .slice(0, maxParallel);
+        if (wave.length === 0) {
+          wave = [readyNodes[0]!];
+        }
+      }
+
+      // D5 / MF-15: Fan-in merge collects ALL unpromoted ancestor writable branches
+      // (runs for explicit merge nodes AND any fan-in node with >= 2 upstream dependencies!)
+      if (
+        wave.length === 1 &&
+        (wave[0]!.is_merge_node || parseDeps(wave[0]!.dependencies).length >= 2)
+      ) {
+        const mergeNode = wave[0]!;
+        const byId = new Map(nodeRows.map((r) => [r.id, r]));
+        const ancestorIds = new Set<string>();
+        const queue = [...parseDeps(mergeNode.dependencies)];
+        while (queue.length > 0) {
+          const cur = queue.shift()!;
+          if (ancestorIds.has(cur)) continue;
+          ancestorIds.add(cur);
+          const rec = byId.get(cur);
+          if (rec && !rec.is_merge_node) {
+            for (const p of parseDeps(rec.dependencies)) queue.push(p);
+          }
+        }
+        const upstreamBranches = nodeRows
+          .filter((r) => ancestorIds.has(r.id) && r.branch_name && r.commit_sha)
+          .map((r) => ({
+            nodeId: r.id,
+            branchName: r.branch_name!,
+            commitSha: r.commit_sha!,
+          }));
+
+        if (upstreamBranches.length >= 1 && (await isGitRepository(commandGateway, repoPath))) {
+          const deliveryRef = await worktreeManager.ensureRunBranch({
+            repoPath,
+            runId,
+            baseRef: 'HEAD',
+          });
+          const deliveryFullRef = deliveryRef.startsWith('refs/')
+            ? deliveryRef
+            : `refs/heads/${deliveryRef}`;
+          const wfCur = db
+            .prepare('select source_commit, decision_version from workflow_instances where id = ?')
+            .get(runId) as { source_commit: string | null; decision_version: number | null } | undefined;
+          const baseSha =
+            wfCur?.source_commit ??
+            execFileSync('git', ['rev-parse', deliveryFullRef], {
+              cwd: repoPath,
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }).trim();
+
+          // Filter out branches already merged into baseSha OR superseded by a descendant branch in the same fan-in set (MF-15)
+          const notInBase = upstreamBranches.filter((b) => {
+            try {
+              execFileSync('git', ['merge-base', '--is-ancestor', b.commitSha, baseSha], {
+                cwd: repoPath,
+                stdio: 'ignore',
+              });
+              return false;
+            } catch {
+              return true;
+            }
+          });
+          const unmergedBranches = notInBase.filter((b) =>
+            !notInBase.some((other) => {
+              if (other.nodeId === b.nodeId || other.commitSha === b.commitSha) return false;
+              try {
+                execFileSync('git', ['merge-base', '--is-ancestor', b.commitSha, other.commitSha], {
+                  cwd: repoPath,
+                  stdio: 'ignore',
+                });
+                return true;
+              } catch {
+                return false;
+              }
+            }),
+          );
+
+          if (unmergedBranches.length > 0) {
+            const mergeOutcome = startFanInMerge({
+              repoPath,
+              runId,
+              mergeNodeId: mergeNode.id,
+              deliveryRef: deliveryFullRef,
+              baseSha,
+              branches: unmergedBranches,
+              decisionVersion: (wfCur?.decision_version ?? 0) + 1,
+            });
+            const mergedAt = nowIso();
+            if (mergeOutcome.status === 'conflict') {
+              await writeQueue.enqueue(() => {
+                db.prepare(
+                  `update workflow_instances
+                   set status = 'paused',
+                       pause_reason = 'merge_conflict',
+                       merge_conflict_json = ?,
+                       decision_version = decision_version + 1,
+                       current_node_id = ?,
+                       paused_at = ?,
+                       updated_at = ?
+                   where id = ?`,
+                ).run(
+                  JSON.stringify(mergeOutcome.state),
+                  mergeNode.id,
+                  mergedAt,
+                  mergedAt,
+                  runId,
+                );
+              });
+              await recordAudit(runId, 'dag.fanin.conflict', {
+                mergeNodeId: mergeNode.id,
+                conflictingBranch: mergeOutcome.state.conflictingBranch?.branchName,
+                conflictFiles: mergeOutcome.state.conflictFiles,
+              });
+              await emitEvent(sessionId, 'workflow/status', {
+                runId,
+                status: 'paused',
+                pauseReason: 'merge_conflict',
+              });
+              return;
+            }
+
+            await writeQueue.enqueue(() => {
+              db.prepare(
+                `update workflow_instances
+                 set source_commit = ?, merge_conflict_json = null, updated_at = ?
+                 where id = ?`,
+              ).run(mergeOutcome.finalSha, mergedAt, runId);
+            });
+            await recordAudit(runId, 'dag.fanin.merged', {
+              mergeNodeId: mergeNode.id,
+              finalSha: mergeOutcome.finalSha,
+              deliveryRef: mergeOutcome.deliveryRef,
+              branches: mergeOutcome.completedBranches.map((b) => b.branchName),
+            });
+            await worktreeManager.cleanupRun(runId, repoPath).catch(() => {});
+          }
+        }
+      }
+
+      // MF-15: Only defer branch promotion when >= 2 writable worktree nodes run in the same wave!
+      const writableWaveCount = wave.filter((n) => n.workspace === 'worktree').length;
+      const deferBranchPromotion = writableWaveCount > 1;
+      if (
+        writableWaveCount > 0 &&
+        (await isGitRepository(commandGateway, repoPath))
+      ) {
+        await worktreeManager.ensureRunBranch({
+          repoPath,
+          runId,
+          baseRef: 'HEAD',
+        });
+      }
+      // MF-18: Use Promise.allSettled so sibling parallel nodes settle cleanly,
+      // then reconcile workflow_instances state ONCE deterministically!
+      const isParallelWave = wave.length > 1;
+      const settled = await Promise.allSettled(
+        wave.map((node) =>
+          executeSingleNode(runId, node, sessionId, signal, deferBranchPromotion, isParallelWave),
+        ),
+      );
+      const outcomes = settled.map((s, i) =>
+        s.status === 'fulfilled'
+          ? { outcome: s.value, node: wave[i]! }
+          : { outcome: 'failed' as const, node: wave[i]! },
+      );
+
+      // Reconcile parallel confirm_checkpoint cleanly so multiple confirmAfter nodes never clobber each other
+      const confirmTarget = outcomes.find((o) => o.outcome === 'confirm_checkpoint');
+      if (confirmTarget && isParallelWave) {
+        const pausedAt = nowIso();
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update workflow_instances
+             set status = 'paused',
+                 pause_reason = 'confirm_checkpoint',
+                 decision_version = decision_version + 1,
+                 current_node_id = ?,
+                 paused_at = ?,
+                 updated_at = ?
+             where id = ?`,
+          ).run(confirmTarget.node.id, pausedAt, pausedAt, runId);
+        });
+        await emitEvent(sessionId, 'checkpoint/waiting', {
+          runId,
+          nodeId: confirmTarget.node.id,
+          nodeName: confirmTarget.node.name ?? confirmTarget.node.id,
+        });
+        return;
+      }
+
+      if (outcomes.some((o) => o.outcome !== 'passed')) {
+        return;
+      }
+    }
+
+    // MF-15: Before marking run passed, verify every committed node branch is in delivery ref history
+    if (await isGitRepository(commandGateway, repoPath)) {
+      const finalNodes = loadNodes();
+      const committedNodes = finalNodes.filter((n) => n.branch_name && n.commit_sha);
+      if (committedNodes.length > 0) {
+        const deliveryRef = await worktreeManager.ensureRunBranch({
+          repoPath,
+          runId,
+          baseRef: 'HEAD',
+        });
+        const deliveryFullRef = deliveryRef.startsWith('refs/')
+          ? deliveryRef
+          : `refs/heads/${deliveryRef}`;
+        const deliveryHead = execFileSync('git', ['rev-parse', deliveryFullRef], {
+          cwd: repoPath,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
+        const unmerged = committedNodes.filter((n) => {
+          try {
+            execFileSync('git', ['merge-base', '--is-ancestor', n.commit_sha!, deliveryHead], {
+              cwd: repoPath,
+              stdio: 'ignore',
+            });
+            return false;
+          } catch {
+            return true;
+          }
+        });
+        if (unmerged.length > 0) {
+          const wfCurFinal = db
+            .prepare('select decision_version from workflow_instances where id = ?')
+            .get(runId) as { decision_version: number | null } | undefined;
+          const outcome = startFanInMerge({
+            repoPath,
+            runId,
+            mergeNodeId: 'final-delivery-sync',
+            deliveryRef: deliveryFullRef,
+            baseSha: deliveryHead,
+            branches: unmerged.map((n) => ({
+              nodeId: n.id,
+              branchName: n.branch_name!,
+              commitSha: n.commit_sha!,
+            })),
+            decisionVersion: (wfCurFinal?.decision_version ?? 0) + 1,
+          });
+          if (outcome.status === 'conflict') {
+            // MF-15: Final delivery merge conflict MUST pause for human resolution — NEVER mark passed!
+            const pausedAt = nowIso();
+            await writeQueue.enqueue(() => {
+              db.prepare(
+                `update workflow_instances
+                 set status = 'paused',
+                     pause_reason = 'merge_conflict',
+                     merge_conflict_json = ?,
+                     decision_version = decision_version + 1,
+                     paused_at = ?,
+                     updated_at = ?
+                 where id = ?`,
+              ).run(JSON.stringify(outcome.state), pausedAt, pausedAt, runId);
+            });
+            await recordAudit(runId, 'dag.fanin.conflict', {
+              mergeNodeId: 'final-delivery-sync',
+              conflictingBranch: outcome.state.conflictingBranch?.branchName,
+              conflictFiles: outcome.state.conflictFiles,
+            });
+            await emitEvent(sessionId, 'workflow/status', {
+              runId,
+              status: 'paused',
+              pauseReason: 'merge_conflict',
+            });
+            return;
+          }
+          await writeQueue.enqueue(() => {
+            db.prepare(
+              `update workflow_instances set source_commit = ?, merge_conflict_json = null, updated_at = ? where id = ?`,
+            ).run(outcome.finalSha, nowIso(), runId);
+          });
+          await worktreeManager.cleanupRun(runId, repoPath).catch(() => {});
+        }
+        // MF-15: Re-verify ALL committed node branches are ancestors of deliveryFullRef before marking passed!
+        const verifiedDeliveryHead = execFileSync('git', ['rev-parse', deliveryFullRef], {
+          cwd: repoPath,
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }).trim();
+        const stillMissing = committedNodes.filter((n) => {
+          try {
+            execFileSync('git', ['merge-base', '--is-ancestor', n.commit_sha!, verifiedDeliveryHead], {
+              cwd: repoPath,
+              stdio: 'ignore',
+            });
+            return false;
+          } catch {
+            return true;
+          }
+        });
+        if (stillMissing.length > 0) {
+          const failAt = nowIso();
+          await writeQueue.enqueue(() => {
+            db.prepare(
+              `update workflow_instances set status = 'failed', updated_at = ? where id = ?`,
+            ).run(failAt, runId);
+          });
+          await recordAudit(runId, 'dag.delivery.incomplete', {
+            missingNodes: stillMissing.map((n) => n.id),
+          });
+          return;
+        }
+      }
+    }
+
+    // All nodes passed!
+    const doneAt = nowIso();
+    await writeQueue.enqueue(() => {
+      db.prepare(
+        `update workflow_instances
+         set status = 'passed', pause_reason = null, current_node_id = null, updated_at = ?
+         where id = ?`,
+      ).run(doneAt, runId);
+    });
+    await recordAudit(runId, 'workbench.run.completed', { runId });
+    await emitEvent(sessionId, 'node/status', {
+      runId,
+      status: 'passed',
+    });
+  }
+
+  async function executeSingleNode(
+    runId: string,
+    node: ExecutableNodeRow,
+    sessionId: string | null,
+    signal: AbortSignal,
+    isParallelWave: boolean,
+    reconcileAtWave = false,
+  ): Promise<'passed' | 'paused' | 'confirm_checkpoint' | 'failed' | 'cancelled'> {
+    const nowIso = () => new Date().toISOString();
+    {
       // Activate queued user constraints & check auto-compaction at node start boundary (T9)
       await contextManager.activateQueuedConstraints(runId);
       await contextManager.maybeAutoCompact(runId);
@@ -1637,11 +2479,27 @@ export function createWorkbenchRuntime(
       const startedAt = nowIso();
       const startMs = Date.now();
 
-      // Read current run-level sourceCommit (if an upstream worktree node promoted commits)
+      // MF-15: Prefer direct upstream dependency commit_sha when present (multi-layer DAG fidelity),
+      // falling back to run-level source_commit!
       const wfMeta = db
         .prepare(`select source_commit from workflow_instances where id = ?`)
         .get(runId) as { source_commit: string | null } | undefined;
       let effectiveSourceCommit = wfMeta?.source_commit ?? null;
+      if (node.dependencies) {
+        try {
+          const directDeps = JSON.parse(node.dependencies) as string[];
+          if (Array.isArray(directDeps) && directDeps.length === 1) {
+            const depRow = db
+              .prepare(`select commit_sha from nodes where id = ? and run_id = ?`)
+              .get(directDeps[0], runId) as { commit_sha: string | null } | undefined;
+            if (depRow?.commit_sha) {
+              effectiveSourceCommit = depRow.commit_sha;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
 
       await writeQueue.enqueue(() => {
         db.prepare(
@@ -1668,7 +2526,10 @@ export function createWorkbenchRuntime(
       });
 
       // Single Source of Truth context package (identical to context.inspectNode!)
-      const pkg = contextManager.inspectNodeContext({ runId, nodeId: node.id });
+      const rawPkg = contextManager.inspectNodeContext({ runId, nodeId: node.id });
+      const pkg = frozenRole.skills?.length
+        ? { ...rawPkg, injectedSkills: frozenRole.skills }
+        : rawPkg;
       const basePrompt = renderNodeContextPrompt({
         pkg,
         systemPrompt: frozenRole.systemPrompt,
@@ -1817,7 +2678,7 @@ export function createWorkbenchRuntime(
           targetAgent: offer.task.targetAgent,
           requiredCapabilities: offer.task.requiredCapabilities,
         });
-        return;
+        return 'paused';
       }
 
       // Persist redacted prompt & context manifest outside outputDir (preserves Codex 4-segment invariant!)
@@ -1923,6 +2784,7 @@ export function createWorkbenchRuntime(
       const { adapter } = resolver.resolve(driver);
       let realLease: WorktreeLease | null = null;
       let readOnlySnapshot: { worktreePath: string; release: () => Promise<void> } | null = null;
+      let activeAttemptId = attemptId;
       const failNode = async (errMsg: string, durMs: number) => {
         const finished = nowIso();
         liveNodeErrors.set(`${runId}:${node.id}`, errMsg);
@@ -1937,14 +2799,14 @@ export function createWorkbenchRuntime(
             `update execution_attempts
              set status = 'failed', duration_ms = ?, error_message = ?, completed_at = ?
              where id = ?`,
-          ).run(durMs, errMsg, finished, attemptId);
+          ).run(durMs, errMsg, finished, activeAttemptId);
           db.prepare(
             `update workflow_instances set status = 'failed', updated_at = ? where id = ?`,
           ).run(finished, runId);
         });
         await recordAudit(runId, 'workbench.node.failed', {
           nodeId: node.id,
-          attemptId,
+          attemptId: activeAttemptId,
           durationMs: durMs,
           error: errMsg,
         });
@@ -1964,7 +2826,7 @@ export function createWorkbenchRuntime(
             "工作区隔离模式 'worktree' 需要 Git 仓库，当前目录不是有效的 Git 仓库。",
             Date.now() - startMs,
           );
-          return;
+          return 'failed';
         }
         try {
           const runBranch = await worktreeManager.ensureRunBranch({
@@ -1972,12 +2834,13 @@ export function createWorkbenchRuntime(
             runId,
             baseRef: 'HEAD',
           });
+          // MF-15: Base writable worktree on direct upstream commit_sha when present (multi-layer DAG fidelity)!
           realLease = await worktreeManager.createLease({
             repoPath,
             runId,
             nodeId: node.id,
             role: node.role,
-            baseRef: runBranch,
+            baseRef: effectiveSourceCommit ?? runBranch,
             allowDirtyBase: true,
           });
           effectiveLease = realLease;
@@ -1987,7 +2850,7 @@ export function createWorkbenchRuntime(
             `创建隔离 worktree 失败：${msg}`,
             Date.now() - startMs,
           );
-          return;
+          return 'failed';
         }
       } else {
         // P0-B: When workspace='none' and upstream promoted a sourceCommit, mount a
@@ -2014,7 +2877,7 @@ export function createWorkbenchRuntime(
               `创建只读代码快照（${effectiveSourceCommit}）失败：${msg}`,
               Date.now() - startMs,
             );
-            return;
+            return 'failed';
           }
         }
         effectiveLease = {
@@ -2060,7 +2923,32 @@ export function createWorkbenchRuntime(
             ? `${fallbackBasePrompt}\n\n---\n\n> 代码快照绑定：当前只读工作区已检出上游提交 \`${effectiveSourceCommit}\`，请基于该提交审查源码。`
             : fallbackBasePrompt
           : undefined;
-      const runInput: AgentRunInput = {
+      let activeDriver = driver;
+      let activeModel = model;
+      let activeEffort = effort;
+      let activeAdapter = adapter;
+
+      const resolveActiveMcps = (drv: string): TrustedMcpEntry[] | undefined => {
+        if (!frozenRole.mcps?.length) return undefined;
+        // MF-07: Restrict failover mounting strictly to admission-frozen MCP IDs!
+        const allowedIds = frozenRole.frozenMcpFingerprints
+          ? Object.keys(frozenRole.frozenMcpFingerprints)
+          : undefined;
+        const plan = resolveRoleMcpPlan({
+          refs: frozenRole.mcps,
+          readOnlyWorkspace: isReadOnlyWorkspace,
+          driverSupportsDynamicMcp: supportsDynamicMcp(drv),
+          driverName: drv,
+          frozenFingerprints: frozenRole.frozenMcpFingerprints,
+          allowedIds,
+          userHome,
+        });
+        return plan.mounted.length > 0 ? plan.mounted : undefined;
+      };
+
+      let activeMountedMcps = resolveActiveMcps(activeDriver);
+
+      let runInput: AgentRunInput = {
         roleConfig: { role: node.role, name: frozenRole.name },
         prompt,
         worktreeLease: effectiveLease,
@@ -2079,149 +2967,613 @@ export function createWorkbenchRuntime(
         ...(normalizedOverrides ? { providerOverrides: normalizedOverrides } : {}),
         ...(resumeThreadId ? { resumeThreadId } : {}),
         ...(fallbackPrompt ? { fallbackPrompt } : {}),
+        ...(activeMountedMcps ? { mountedMcps: activeMountedMcps } : {}),
         onOutputLine,
         allowGeneralFallback: true,
         readOnlyWorkspace: isReadOnlyWorkspace,
       };
 
-      let result: AgentRunResult;
-      try {
-        try {
-          result = await adapter.runAgent(runInput);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          result = {
-            provider: 'custom' as const,
-            exitCode: 1,
-            durationMs: Date.now() - startMs,
-            outputFiles: [],
-            diagnostic: { code: 'unclassified' as const, message },
-          };
-        }
+      let result!: AgentRunResult;
+      let nodeCompletedNormally = false;
+      const triedKeys = new Set<string>([`${activeDriver}::${activeModel}`]);
+      const failoverHistory: Array<Record<string, unknown>> = [];
 
-        const durationMs = result.durationMs ?? Date.now() - startMs;
-        const finishedAt = nowIso();
-        const u = result.tokenUsage;
-        const invInput = u?.inputTokens ?? null;
-        const invCached = u?.cachedInputTokens ?? null;
-        const invCacheWrite = u?.cacheWriteTokens ?? null;
-        const invOutput = u?.outputTokens ?? null;
-        const invTotalInput =
-          u?.totalInputTokens ??
-          (invCacheWrite != null
-            ? (invInput ?? 0) + (invCached ?? 0) + invCacheWrite
-            : invInput);
-        const invCachePct =
-          u?.cacheReusePercent ??
-          (invTotalInput && invTotalInput > 0 && invCached != null
-            ? Math.min(100, Math.round((invCached / invTotalInput) * 100))
-            : null);
-        const invCostUsd = u?.costUsd ?? null;
-
-        // Record provider invocation ledger row (dual table for full retrospective)
-        await writeQueue.enqueue(() => {
-          db.prepare(
-            `insert into provider_invocations (
-               id, attempt_id, run_id, node_id, driver, model, effort,
-               resume_thread_id, returned_thread_id, resume_fallback,
-               exit_code, timed_out, cancelled, stdout_path, stderr_path,
-               input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
-               total_input_tokens, cache_reuse_percent, cost_usd, duration_ms, created_at
-             ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-          ).run(
-            `inv_${randomUUID()}`,
-            attemptId,
-            runId,
-            node.id,
-            driver,
-            model,
-            effort,
-            resumeThreadId ?? null,
-            result.providerThreadId ?? null,
-            result.sessionResumeFallback ? 1 : 0,
-            result.exitCode ?? null,
-            result.timedOut ? 1 : 0,
-            result.cancelled || signal.aborted ? 1 : 0,
-            result.outputFiles?.[0] ?? null,
-            result.outputFiles?.[1] ?? null,
-            invInput,
-            invCached,
-            invCacheWrite,
-            invOutput,
-            invTotalInput,
-            invCachePct,
-            invCostUsd,
-            durationMs,
-            finishedAt,
-          );
-        });
-
-        // Distinguish Pause abort vs Cancel abort!
-        if (signal.aborted || result.cancelled) {
-          const isPause =
-            signal.reason === JOB_ABORT_REASON_PAUSE ||
-            activeRuns.get(runId)?.reason === 'pause';
-          await writeQueue.enqueue(() => {
-            db.prepare(
-              `update nodes set status = ?, duration_ms = ?, updated_at = ? where id = ?`,
-            ).run(isPause ? 'paused' : 'interrupted', durationMs, finishedAt, node.id);
-            db.prepare(
-              `update role_runs set status = ?, interrupted_at = ? where id = ?`,
-            ).run(isPause ? 'paused' : 'interrupted', finishedAt, roleRunId);
-            db.prepare(
-              `update execution_attempts
-               set status = ?, duration_ms = ?, completed_at = ?
-               where id = ?`,
-            ).run(isPause ? 'paused' : 'cancelled', durationMs, finishedAt, attemptId);
-            db.prepare(
-              `update workflow_instances
-               set status = ?, pause_reason = ?, paused_at = ?, updated_at = ?
-               where id = ?`,
-            ).run(
-              isPause ? 'paused' : 'cancelled',
-              isPause ? 'user_pause' : null,
-              isPause ? finishedAt : null,
-              finishedAt,
-              runId,
-            );
-          });
-          await recordAudit(
-            runId,
-            isPause ? 'workbench.node.paused' : 'workbench.node.cancelled',
-            { nodeId: node.id, attemptId, durationMs },
-          );
-          await emitEvent(sessionId, 'node/status', {
-            runId,
-            nodeId: node.id,
-            status: isPause ? 'paused' : 'interrupted',
-          });
+      const safeResetDirtyBeforeReplay = async (
+        failedAttId: string,
+      ): Promise<void> => {
+        if (!realLease || node.workspace !== 'worktree' || !realLease.baseHead) {
           return;
         }
+        const leaseMeta = db
+          .prepare(
+            `select opened_tree_digest, human_touched from worktree_leases where id = ?`,
+          )
+          .get(realLease.id) as
+          | { opened_tree_digest: string | null; human_touched: number | null }
+          | undefined;
+        const archivePath = resolveSafeTekonPath(
+          repoPath,
+          `.tekon/runs/${runId}/attempts/${failedAttId}/failure-diff.redacted.patch`,
+        );
+        const resetRes = archiveAndResetDirtyWorktree({
+          repoPath,
+          worktreePath: realLease.worktreePath,
+          baseHead: realLease.baseHead,
+          archiveOutputPath: archivePath,
+          openedTreeDigest: leaseMeta?.opened_tree_digest,
+          humanTouched: Boolean(leaseMeta?.human_touched),
+          computeDigest: computeWorktreeContentDigest,
+          redact: (t) => redactSecrets(t).content,
+          writeAtomic: writeFileAtomically,
+          sha256: (t) => createHash('sha256').update(t, 'utf8').digest('hex'),
+          execGit: (cwd, args) =>
+            execFileSync('git', args, {
+              cwd,
+              encoding: 'utf8',
+              maxBuffer: 32 * 1024 * 1024,
+              stdio: ['ignore', 'pipe', 'pipe'],
+            }),
+          readFileBuf: (absPath) => readFileSync(absPath),
+        });
+        if (resetRes.wasDirty && resetRes.archivedDiffPath) {
+          await writeQueue.enqueue(() => {
+            db.prepare(
+              `update execution_attempts
+               set failure_diff_path = ?, failure_diff_sha256 = ?
+               where id = ?`,
+            ).run(
+              resetRes.archivedDiffPath,
+              resetRes.archivedDiffSha256 ?? null,
+              failedAttId,
+            );
+          });
+        }
+      };
 
-        if (result.exitCode !== 0 || result.timedOut) {
+      try {
+        let backoffAttempts = 0;
+        const maxBackoffAttempts = 2;
+
+        while (true) {
+          // MF-09: Uniform final read-only sandbox capability guard before ANY adapter invocation
+          // (covers initial execution, manual retry, and automatic failover)!
+          if (
+            isReadOnlyWorkspace &&
+            activeDriver !== 'mock' &&
+            !supportsReadOnlySandbox(activeDriver)
+          ) {
+            await failNode(
+              `READONLY_SANDBOX_UNSUPPORTED: 驱动 '${activeDriver}' 不支持只读沙箱隔离，已拒绝在只读节点执行。`,
+              Date.now() - startMs,
+            );
+            return 'failed';
+          }
+          try {
+            result = await activeAdapter.runAgent(runInput);
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            result = {
+              provider: 'custom' as const,
+              exitCode: 1,
+              durationMs: Date.now() - startMs,
+              outputFiles: [],
+              diagnostic: { code: 'unclassified' as const, message },
+            };
+          }
+
+          const durationMs = result.durationMs ?? Date.now() - startMs;
+          const finishedAt = nowIso();
+          const u = result.tokenUsage;
+          const invInput = u?.inputTokens ?? null;
+          const invCached = u?.cachedInputTokens ?? null;
+          const invCacheWrite = u?.cacheWriteTokens ?? null;
+          const invOutput = u?.outputTokens ?? null;
+          const invTotalInput =
+            u?.totalInputTokens ??
+            (invCacheWrite != null
+              ? (invInput ?? 0) + (invCached ?? 0) + invCacheWrite
+              : invInput);
+          const invCachePct =
+            u?.cacheReusePercent ??
+            (invTotalInput && invTotalInput > 0 && invCached != null
+              ? Math.min(100, Math.round((invCached / invTotalInput) * 100))
+              : null);
+          const invCostUsd = u?.costUsd ?? null;
+
+          // Record provider invocation ledger row (dual table for full retrospective)
+          await writeQueue.enqueue(() => {
+            db.prepare(
+              `insert into provider_invocations (
+                 id, attempt_id, run_id, node_id, driver, model, effort,
+                 resume_thread_id, returned_thread_id, resume_fallback,
+                 exit_code, timed_out, cancelled, stdout_path, stderr_path,
+                 input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
+                 total_input_tokens, cache_reuse_percent, cost_usd, duration_ms, created_at
+               ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            ).run(
+              `inv_${randomUUID()}`,
+              activeAttemptId,
+              runId,
+              node.id,
+              activeDriver,
+              activeModel,
+              activeEffort,
+              runInput.resumeThreadId ?? null,
+              result.providerThreadId ?? null,
+              result.sessionResumeFallback ? 1 : 0,
+              result.exitCode ?? null,
+              result.timedOut ? 1 : 0,
+              result.cancelled || signal.aborted ? 1 : 0,
+              result.outputFiles?.[0] ?? null,
+              result.outputFiles?.[1] ?? null,
+              invInput,
+              invCached,
+              invCacheWrite,
+              invOutput,
+              invTotalInput,
+              invCachePct,
+              invCostUsd,
+              durationMs,
+              finishedAt,
+            );
+          });
+
+          // Distinguish Pause abort vs Cancel abort!
+          if (signal.aborted || result.cancelled) {
+            const isPause =
+              signal.reason === JOB_ABORT_REASON_PAUSE ||
+              activeRuns.get(runId)?.reason === 'pause';
+            await writeQueue.enqueue(() => {
+              db.prepare(
+                `update nodes set status = ?, duration_ms = ?, updated_at = ? where id = ?`,
+              ).run(isPause ? 'paused' : 'interrupted', durationMs, finishedAt, node.id);
+              db.prepare(
+                `update role_runs set status = ?, interrupted_at = ? where id = ?`,
+              ).run(isPause ? 'paused' : 'interrupted', finishedAt, roleRunId);
+              db.prepare(
+                `update execution_attempts
+                 set status = ?, duration_ms = ?, completed_at = ?
+                 where id = ?`,
+              ).run(isPause ? 'paused' : 'cancelled', durationMs, finishedAt, activeAttemptId);
+              db.prepare(
+                `update workflow_instances
+                 set status = ?, pause_reason = ?, paused_at = ?, updated_at = ?
+                 where id = ?`,
+              ).run(
+                isPause ? 'paused' : 'cancelled',
+                isPause ? 'user_pause' : null,
+                isPause ? finishedAt : null,
+                finishedAt,
+                runId,
+              );
+            });
+            await recordAudit(
+              runId,
+              isPause ? 'workbench.node.paused' : 'workbench.node.cancelled',
+              { nodeId: node.id, attemptId: activeAttemptId, durationMs },
+            );
+            await emitEvent(sessionId, 'node/status', {
+              runId,
+              nodeId: node.id,
+              status: isPause ? 'paused' : 'interrupted',
+            });
+            return isPause ? 'paused' : 'cancelled';
+          }
+
+          if (result.exitCode === 0 && !result.timedOut) {
+            break;
+          }
+
+          // M1a D3: Availability Failover Engine
+          const diagMsg = result.diagnostic?.message ?? '';
+          const stderrPath = result.outputFiles?.[1];
+          let stderrTail = '';
+          if (stderrPath && existsSync(stderrPath)) {
+            try {
+              stderrTail = readFileSync(stderrPath, 'utf8').slice(-16_384);
+            } catch {
+              stderrTail = '';
+            }
+          }
+          const availCode = classifyAvailabilityDiagnostic({
+            protocolError: diagMsg,
+            stderrTail,
+            exitCode: result.exitCode,
+            timedOut: result.timedOut,
+            cancelled: result.cancelled,
+          });
+          const action = getFailoverAction(availCode, {
+            fallbackOnAuthError: frozenRole.fallbackOnAuthError ?? true,
+          });
+          const fallbackPolicy: FallbackPolicy =
+            frozenRole.fallbackPolicy ?? 'cross_provider';
+          const configuredFallbacks = frozenRole.fallbacks ?? [];
+
+          if (
+            action === 'backoff-then-switch' &&
+            backoffAttempts < maxBackoffAttempts &&
+            configuredFallbacks.length > 0 &&
+            fallbackPolicy !== 'pin'
+          ) {
+            backoffAttempts += 1;
+            const retryAfter = parseRetryAfterMs(`${diagMsg}\n${stderrTail}`);
+            const waitMs =
+              retryAfter ??
+              failoverBackoffBaseMs * Math.pow(2, backoffAttempts - 1);
+            failoverHistory.push({
+              event: 'backoff',
+              driver: activeDriver,
+              model: activeModel,
+              reason: availCode,
+              attempt: backoffAttempts,
+              waitMs,
+            });
+            await recordAudit(runId, 'workbench.failover.backoff', {
+              nodeId: node.id,
+              attemptId: activeAttemptId,
+              driver: activeDriver,
+              model: activeModel,
+              reason: availCode,
+              backoffAttempt: backoffAttempts,
+              waitMs,
+            });
+            try {
+              await safeResetDirtyBeforeReplay(activeAttemptId);
+            } catch (resetErr) {
+              await failNode(
+                resetErr instanceof Error ? resetErr.message : String(resetErr),
+                durationMs,
+              );
+              return 'failed';
+            }
+            const waited = await sleepCancelable(waitMs, signal);
+            if (!waited) {
+              // MF-14: Persist paused/cancelled state cleanly when aborted during backoff sleep!
+              const isPause =
+                signal.reason === JOB_ABORT_REASON_PAUSE ||
+                activeRuns.get(runId)?.reason === 'pause';
+              const abortedAt = nowIso();
+              await writeQueue.enqueue(() => {
+                db.prepare(
+                  `update nodes set status = ?, duration_ms = ?, updated_at = ? where id = ?`,
+                ).run(isPause ? 'paused' : 'interrupted', Date.now() - startMs, abortedAt, node.id);
+                db.prepare(
+                  `update role_runs set status = ?, interrupted_at = ? where id = ?`,
+                ).run(isPause ? 'paused' : 'interrupted', abortedAt, roleRunId);
+                db.prepare(
+                  `update execution_attempts set status = ?, duration_ms = ?, completed_at = ? where id = ?`,
+                ).run(isPause ? 'paused' : 'cancelled', Date.now() - startMs, abortedAt, activeAttemptId);
+                db.prepare(
+                  `update workflow_instances set status = ?, pause_reason = ?, paused_at = ?, updated_at = ? where id = ?`,
+                ).run(
+                  isPause ? 'paused' : 'cancelled',
+                  isPause ? 'user_pause' : null,
+                  isPause ? abortedAt : null,
+                  abortedAt,
+                  runId,
+                );
+              });
+              return isPause ? 'paused' : 'cancelled';
+            }
+            continue;
+          }
+
+          if (
+            action !== 'none' &&
+            configuredFallbacks.length > 0 &&
+            fallbackPolicy === 'ask'
+          ) {
+            // MF-14: Explicit pause with fallback_choice when policy === 'ask'
+            const pausedAt = nowIso();
+            await writeQueue.enqueue(() => {
+              db.prepare(
+                `update nodes set status = 'paused', fallback_state_json = ?, updated_at = ? where id = ?`,
+              ).run(
+                JSON.stringify({ history: [...failoverHistory, { event: 'awaiting_human_choice', reason: availCode }] }),
+                pausedAt,
+                node.id,
+              );
+              db.prepare(
+                `update workflow_instances
+                 set status = 'paused', pause_reason = 'fallback_choice',
+                     decision_version = decision_version + 1, current_node_id = ?,
+                     paused_at = ?, updated_at = ?
+                 where id = ?`,
+              ).run(node.id, pausedAt, pausedAt, runId);
+            });
+            await recordAudit(runId, 'workbench.failover.awaiting_choice', {
+              nodeId: node.id,
+              attemptId: activeAttemptId,
+              reason: availCode,
+            });
+            return 'paused';
+          }
+
+          if (
+            action !== 'none' &&
+            configuredFallbacks.length > 0 &&
+            fallbackPolicy !== 'pin'
+          ) {
+            circuitBreaker.trip({
+              driver: activeDriver,
+              model: activeModel,
+              reason: availCode ?? 'unavailable',
+              runId,
+              nodeId: node.id,
+            });
+
+            const discoverySnap = await getAgentsSnapshot();
+            const probeCatalog = buildSanitizedProbeCatalog(discoverySnap);
+            const evaluations = evaluateFallbackCandidates({
+              primary: { driver, model, effort },
+              candidates: configuredFallbacks,
+              policy: fallbackPolicy,
+              maxCostMultiplier: frozenRole.maxCostMultiplier ?? 2.0,
+              readOnlyWorkspace: isReadOnlyWorkspace,
+              requiresDynamicMcp: Boolean(
+                frozenRole.mcps?.some((m) => m.required),
+              ),
+              requiredCapabilities: [
+                ...new Set([...requiredCapabilities, ...(frozenRole.capabilities ?? [])]),
+              ],
+              catalog: probeCatalog,
+              circuitBreaker,
+              alreadyTriedKeys: triedKeys,
+            });
+            const chosen = evaluations.find(
+              (e) => e.eligible && resolver.has(e.candidate.driver),
+            );
+
+            if (chosen) {
+              try {
+                await safeResetDirtyBeforeReplay(activeAttemptId);
+              } catch (resetErr) {
+                await failNode(
+                  resetErr instanceof Error ? resetErr.message : String(resetErr),
+                  durationMs,
+                );
+                return 'failed';
+              }
+
+              const prevAttemptId = activeAttemptId;
+              const prevDriver = activeDriver;
+              const prevModel = activeModel;
+              activeDriver = chosen.candidate.driver;
+              activeModel = chosen.candidate.model;
+              activeEffort = chosen.candidate.effort ?? 'default';
+              triedKeys.add(`${activeDriver}::${activeModel}`);
+              activeAdapter = resolver.resolve(activeDriver).adapter;
+              activeMountedMcps = resolveActiveMcps(activeDriver);
+              activeAttemptId = `att_${randomUUID()}`;
+              backoffAttempts = 0;
+
+              const statelessReplayPrompt = fallbackPrompt ?? prompt;
+              const nextOverrides = normalizeProviderOverrides(
+                activeModel,
+                activeEffort,
+              );
+              runInput = {
+                ...runInput,
+                prompt: statelessReplayPrompt,
+                resumeThreadId: undefined,
+                fallbackPrompt: undefined,
+                providerOverrides: nextOverrides,
+                mountedMcps: activeMountedMcps,
+              };
+
+              failoverHistory.push({
+                event: 'switched',
+                from: `${prevDriver}/${prevModel}`,
+                to: `${activeDriver}/${activeModel}`,
+                reason: availCode,
+                costRatio: chosen.costRatio,
+              });
+
+              await writeQueue.enqueue(() => {
+                db.prepare(
+                  `update execution_attempts
+                   set status = 'failed', diagnostic_code = ?, error_message = ?, completed_at = ?
+                   where id = ?`,
+                ).run(availCode, diagMsg || 'provider unavailable', finishedAt, prevAttemptId);
+                db.prepare(
+                  `insert into execution_attempts (
+                     id, run_id, node_id, kind, role_id, attempt_generation, status,
+                     driver, model, effort, source_commit, fallback_of_attempt_id, fallback_reason, started_at
+                   ) values (?, ?, ?, 'node', ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
+                ).run(
+                  activeAttemptId,
+                  runId,
+                  node.id,
+                  node.role,
+                  attemptGen,
+                  activeDriver,
+                  activeModel,
+                  activeEffort,
+                  effectiveSourceCommit,
+                  prevAttemptId,
+                  availCode,
+                  nowIso(),
+                );
+                db.prepare(
+                  `update nodes
+                   set resolved_driver = ?, resolved_model = ?, resolved_effort = ?,
+                       fallback_state_json = ?, updated_at = ?
+                   where id = ?`,
+                ).run(
+                  activeDriver,
+                  activeModel,
+                  activeEffort,
+                  JSON.stringify({ history: failoverHistory, evaluations }),
+                  nowIso(),
+                  node.id,
+                );
+              });
+
+              await recordAudit(runId, 'workbench.failover.switched', {
+                nodeId: node.id,
+                fromAttemptId: prevAttemptId,
+                toAttemptId: activeAttemptId,
+                from: `${prevDriver}/${prevModel}`,
+                to: `${activeDriver}/${activeModel}`,
+                reason: availCode,
+                costRatio: chosen.costRatio,
+              });
+              await emitEvent(sessionId, 'node/status', {
+                runId,
+                nodeId: node.id,
+                status: 'running',
+                driver: activeDriver,
+                model: activeModel,
+                effort: activeEffort,
+              });
+              continue;
+            }
+
+            // Exhausted all fallback candidates
+            failoverHistory.push({
+              event: 'exhausted',
+              reason: availCode,
+              skipped: evaluations.map((e) => ({
+                driver: e.candidate.driver,
+                model: e.candidate.model,
+                skipReason: e.skipReason,
+              })),
+            });
+            await writeQueue.enqueue(() => {
+              db.prepare(
+                `update nodes set fallback_state_json = ?, updated_at = ? where id = ?`,
+              ).run(
+                JSON.stringify({ history: failoverHistory, evaluations }),
+                nowIso(),
+                node.id,
+              );
+            });
+            await recordAudit(runId, 'workbench.failover.exhausted', {
+              nodeId: node.id,
+              attemptId: activeAttemptId,
+              reason: availCode,
+              evaluations,
+            });
+          }
+
           const errMsg =
             result.diagnostic?.message ||
             (result.timedOut ? '节点执行超时' : `退出码 ${result.exitCode ?? 1}`);
           await failNode(errMsg, durationMs);
-          return;
+          return 'failed';
         }
 
         if (realLease) {
           try {
+            const declaredScope: string[] = (() => {
+              const rowWs = db
+                .prepare('select write_scope_json from nodes where id = ?')
+                .get(node.id) as { write_scope_json: string | null } | undefined;
+              try {
+                const parsed = JSON.parse(rowWs?.write_scope_json ?? '[]');
+                return Array.isArray(parsed)
+                  ? parsed.filter((x): x is string => typeof x === 'string')
+                  : [];
+              } catch {
+                return [];
+              }
+            })();
+
             const committed = await worktreeManager.commitLeaseChanges(
               realLease.id,
               { message: `tekon(${runId}): ${node.name ?? node.id}` },
             );
             const currentHead = await worktreeManager.getLeaseHead(realLease.id);
             if (committed || (realLease.baseHead && currentHead !== realLease.baseHead)) {
-              await worktreeManager.promoteLeaseToRunBranch({
-                leaseId: realLease.id,
-              });
-              effectiveSourceCommit = currentHead;
+              if (declaredScope.length > 0 && realLease.baseHead) {
+                // MF-16: Use NUL-delimited -z output so spaces/special filenames & renames parse reliably!
+                const rawZ = execFileSync(
+                  'git',
+                  ['diff', '--name-status', '-M', '-z', `${realLease.baseHead}..${currentHead}`],
+                  { cwd: repoPath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+                );
+                const tokensZ = rawZ.split('\0');
+                const touchedPaths: string[] = [];
+                for (let ti = 0; ti < tokensZ.length; ) {
+                  const st = tokensZ[ti++];
+                  if (!st) break;
+                  if (st.startsWith('R') || st.startsWith('C')) {
+                    const oldP = tokensZ[ti++];
+                    const newP = tokensZ[ti++];
+                    if (oldP) touchedPaths.push(oldP);
+                    if (newP) touchedPaths.push(newP);
+                  } else {
+                    const fp = tokensZ[ti++];
+                    if (fp) touchedPaths.push(fp);
+                  }
+                }
+                const scopeCheck = checkWriteScopeCompliance(touchedPaths, declaredScope);
+                if (!scopeCheck.ok) {
+                  await failNode(
+                    `WRITE_SCOPE_VIOLATION: 节点越界修改了写域外文件：${scopeCheck.violations.join(', ')}`,
+                    Date.now() - startMs,
+                  );
+                  return 'failed';
+                }
+              }
+
+              // MF-15: Only immediately promote to deliveryRef when this lease was based on the
+              // current deliveryRef HEAD (never fail CAS for a multi-layer DAG branch descendant
+              // like A -> C -> Merge whose upstream A is still pending fan-in merge!).
+              let shouldPromoteNow = !isParallelWave;
+              if (shouldPromoteNow) {
+                try {
+                  const deliveryRef = await worktreeManager.ensureRunBranch({
+                    repoPath,
+                    runId,
+                    baseRef: 'HEAD',
+                  });
+                  const deliveryFullRef = deliveryRef.startsWith('refs/')
+                    ? deliveryRef
+                    : `refs/heads/${deliveryRef}`;
+                  const deliveryHead = execFileSync('git', ['rev-parse', deliveryFullRef], {
+                    cwd: repoPath,
+                    encoding: 'utf8',
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                  }).trim();
+                  if (realLease.baseHead !== deliveryHead) {
+                    shouldPromoteNow = false;
+                  }
+                } catch {
+                  shouldPromoteNow = false;
+                }
+              }
+              if (shouldPromoteNow) {
+                await worktreeManager.promoteLeaseToRunBranch({
+                  leaseId: realLease.id,
+                });
+                effectiveSourceCommit = currentHead;
+              }
               await writeQueue.enqueue(() => {
                 db.prepare(
-                  `update workflow_instances set source_commit = ?, updated_at = ? where id = ?`,
-                ).run(currentHead, nowIso(), runId);
+                  `update nodes set branch_name = ?, commit_sha = ?, updated_at = ? where id = ?`,
+                ).run(realLease!.branchName, currentHead, nowIso(), node.id);
+                if (shouldPromoteNow) {
+                  db.prepare(
+                    `update workflow_instances set source_commit = ?, updated_at = ? where id = ?`,
+                  ).run(currentHead, nowIso(), runId);
+                }
+              });
+
+              migrateDiffCommentsAfterRework(db, {
+                runId,
+                targetNodeId: node.id,
+                readNewFileContent: (fp) => {
+                  try {
+                    return execFileSync('git', ['show', `${currentHead}:${fp}`], {
+                      cwd: repoPath,
+                      encoding: 'utf8',
+                      stdio: ['ignore', 'pipe', 'ignore'],
+                    });
+                  } catch {
+                    return null;
+                  }
+                },
               });
             }
           } catch (err) {
@@ -2234,16 +3586,19 @@ export function createWorkbenchRuntime(
               `提交并提升 worktree 改动失败：${msg}${hint}`,
               Date.now() - startMs,
             );
-            return;
+            return 'failed';
           }
         }
+        nodeCompletedNormally = true;
       } finally {
         if (readOnlySnapshot) {
           await readOnlySnapshot.release().catch(() => {});
         }
-        if (realLease) {
+        if (realLease && nodeCompletedNormally) {
           await worktreeManager.releaseLease(realLease.id).catch(() => {});
-          await worktreeManager.cleanupRun(runId, repoPath).catch(() => {});
+          if (!isParallelWave) {
+            await worktreeManager.cleanupRun(runId, repoPath).catch(() => {});
+          }
         }
       }
 
@@ -2299,9 +3654,9 @@ export function createWorkbenchRuntime(
       if (!frozenRole.isolated && node.context_mode !== 'isolated') {
         const prevSession = contextManager.getRoleSession(runId, node.role);
         const matchKey = computeSessionMatchKey({
-          driver,
-          model,
-          effort,
+          driver: activeDriver,
+          model: activeModel,
+          effort: activeEffort,
           systemPromptHash: hashSystemPrompt(frozenRole.systemPrompt),
           workspaceMode: node.workspace,
         });
@@ -2312,7 +3667,7 @@ export function createWorkbenchRuntime(
         await contextManager.upsertRoleSession({
           runId,
           roleId: node.role,
-          driver,
+          driver: activeDriver,
           providerThreadId: result.sessionResumeFallback
             ? (result.providerThreadId ?? null)
             : (result.providerThreadId ?? prevSession?.providerThreadId ?? null),
@@ -2344,9 +3699,14 @@ export function createWorkbenchRuntime(
       }
 
       await writeQueue.enqueue(() => {
+        // MF-18: Keep confirmAfter nodes in 'paused' with explicit pause_reason='confirm_checkpoint'
+        // until human explicitly approves (never mark 'passed' before approval, never confuse with awaiting_external!)
+        const nextNodeStatus = node.confirm_after ? 'paused' : 'passed';
+        const nextNodePauseReason = node.confirm_after ? 'confirm_checkpoint' : null;
         db.prepare(
           `update nodes
-           set status = 'passed',
+           set status = ?,
+               pause_reason = ?,
                duration_ms = ?,
                token_input = ?,
                token_cached = ?,
@@ -2357,6 +3717,8 @@ export function createWorkbenchRuntime(
                updated_at = ?
            where id = ?`,
         ).run(
+          nextNodeStatus,
+          nextNodePauseReason,
           durationMs,
           inputTokens,
           cachedTokens,
@@ -2395,13 +3757,16 @@ export function createWorkbenchRuntime(
           costUsd,
           durationMs,
           finishedAt,
-          attemptId,
+          activeAttemptId,
         );
       });
 
       await recordAudit(runId, 'workbench.node.completed', {
         nodeId: node.id,
-        attemptId,
+        attemptId: activeAttemptId,
+        driver: activeDriver,
+        model: activeModel,
+        effort: activeEffort,
         durationMs,
         sourceCommit: effectiveSourceCommit,
         totalInputTokens,
@@ -2420,6 +3785,20 @@ export function createWorkbenchRuntime(
 
       // Human confirmation checkpoint after node (bump decision_version for CAS)
       if (node.confirm_after) {
+        if (reconcileAtWave) {
+          // MF-18: Inside a parallel wave, keep node paused for individual confirmation
+          // so sibling confirmAfter checkpoints never overwrite each other!
+          await writeQueue.enqueue(() => {
+            db.prepare(
+              `update nodes set status = 'paused', updated_at = ? where id = ?`,
+            ).run(finishedAt, node.id);
+          });
+          await recordAudit(runId, 'workbench.checkpoint.waiting', {
+            nodeId: node.id,
+            attemptId: activeAttemptId,
+          });
+          return 'confirm_checkpoint';
+        }
         await writeQueue.enqueue(() => {
           db.prepare(
             `update workflow_instances
@@ -2434,31 +3813,17 @@ export function createWorkbenchRuntime(
         });
         await recordAudit(runId, 'workbench.checkpoint.waiting', {
           nodeId: node.id,
-          attemptId,
+          attemptId: activeAttemptId,
         });
         await emitEvent(sessionId, 'checkpoint/waiting', {
           runId,
           nodeId: node.id,
           nodeName: node.name ?? node.id,
         });
-        return;
+        return 'paused';
       }
+      return 'passed';
     }
-
-    // All nodes passed!
-    const doneAt = nowIso();
-    await writeQueue.enqueue(() => {
-      db.prepare(
-        `update workflow_instances
-         set status = 'passed', pause_reason = null, current_node_id = null, updated_at = ?
-         where id = ?`,
-      ).run(doneAt, runId);
-    });
-    await recordAudit(runId, 'workbench.run.completed', { runId });
-    await emitEvent(sessionId, 'node/status', {
-      runId,
-      status: 'passed',
-    });
   }
 
   async function runDynamicPlanning(
@@ -2534,16 +3899,35 @@ export function createWorkbenchRuntime(
             .join('\n\n---\n\n')}`
         : '';
 
+    const discoverySnapForPlan = await getAgentsSnapshot();
+    const probeCatalog = buildSanitizedProbeCatalog(discoverySnapForPlan);
+    const probeCatalogJson = JSON.stringify(probeCatalog);
+    // SF-08: Use semantic timestamp-free catalogSha256 from buildSanitizedProbeCatalog!
+    const probeCatalogSha256 = probeCatalog.catalogSha256;
+    const probeCatalogPromptText =
+      probeCatalog.drivers.length > 0
+        ? probeCatalog.drivers
+            .map(
+              (d) =>
+                `- ${d.driver}: models=[${d.models
+                  .map((m) => `${m.id}(${m.costTier}, efforts:${m.efforts.join('/')})`)
+                  .join(', ')}], readOnlySandbox=${d.supportsReadOnlySandbox}, dynamicMcp=${d.supportsDynamicMcp}`,
+            )
+            .join('\n')
+        : '（暂无就绪驱动，沿用角色默认配置）';
+
     const basePrompt = [
       resolved.snapshot.systemPrompt,
       `# 可用角色库\n${roleCatalogText}`,
+      `# 当前本机就绪 Agent 与模型目录（脱敏投影）\n${probeCatalogPromptText}`,
       `# 用户需求\n${prompt}`,
       ...(attachmentsSection ? [attachmentsSection] : []),
       ...(extraInstruction ? [`# 补充调整要求\n${extraInstruction}`] : []),
       [
         '# 输出格式要求',
-        '请仅输出一个合法的 JSON 对象，包含 `summary` 和 `nodes`（2~5 个有序节点），每个节点含：',
-        '`{"name":"节点名","roleId":"可用角色id","docKey":"kebab-case","expectedDoc":"预期文档名","reason":"推荐理由","confirmAfter":false}`。',
+        '请仅输出一个合法的 JSON 对象，包含 `summary` 和 `nodes`（2~6 个节点），每个节点含：',
+        '`{"id":"n1","name":"节点名","roleId":"可用角色id","docKey":"kebab-case","expectedDoc":"预期文档名","reason":"推荐理由","confirmAfter":false,"dependsOn":[],"writeScope":[],"merge":false,"recommendation":{"driver":"可选","model":"可选","effort":"可选","reason":"可选"}}`。',
+        '如需并行编码，请为并行节点指定互斥的 `writeScope`（文件路径前缀），并在下游汇聚节点设置 `merge: true` 与 `dependsOn`；推荐的 driver/model/effort 必须来自上方就绪目录。',
       ].join('\n'),
     ].join('\n\n---\n\n');
 
@@ -2774,6 +4158,8 @@ export function createWorkbenchRuntime(
           blueprint: bp,
           note: extraInstruction,
           attemptId: planAttemptId,
+          probeCatalogSha256,
+          probeCatalogJson,
         });
         let reviewUpdated = false;
         await writeQueue.enqueue(() => {
@@ -2864,11 +4250,17 @@ export function createWorkbenchRuntime(
     docKey?: string;
     expectedDoc?: string;
     confirmAfter?: boolean;
+    overrideDriver?: string;
     overrideModel?: string;
     overrideEffort?: string;
     overridePrompt?: string;
     executionTarget?: NodeExecutionTarget;
     requires?: string[];
+    dependsOn?: string[];
+    writeScope?: string[];
+    merge?: boolean;
+    fallbackPolicy?: FallbackPolicy;
+    recommendation?: NodeRecommendation;
   };
 
   type PreparedNodeSpec = {
@@ -2879,14 +4271,46 @@ export function createWorkbenchRuntime(
   async function resolveNodesForRun(
     nodesInput: MaterializableNodeInput[],
   ): Promise<{ blockers: PreflightBlocker[]; prepared: PreparedNodeSpec[] }> {
+    assertAllProjectRolesSafe(repoPath);
     const blockers: PreflightBlocker[] = [];
     const prepared: PreparedNodeSpec[] = [];
 
+    const hasExplicitDag = nodesInput.some(
+      (n) => n.dependsOn !== undefined || n.writeScope?.length || n.merge,
+    );
+    if (hasExplicitDag) {
+      const dagDescriptors = nodesInput.map((n, idx) => ({
+        id: n.id,
+        workspace: (n.workspace ?? (n.roleId === 'coder' ? 'worktree' : 'none')) as
+          | 'worktree'
+          | 'in-place'
+          | 'none',
+        dependencies:
+          n.dependsOn !== undefined
+            ? n.dependsOn
+            : idx > 0
+              ? [nodesInput[idx - 1]!.id]
+              : [],
+        writeScope: n.writeScope,
+        merge: n.merge,
+      }));
+      const dagCheck = validateWorkflowDag(dagDescriptors);
+      if (!dagCheck.valid) {
+        throw new Error(
+          `DAG_INVALID: ${dagCheck.errors.map((e) => `${e.code}: ${e.message}`).join('；')}`,
+        );
+      }
+    }
+
     for (const n of nodesInput) {
       const res = await resolveRoleExecutionSpec(n.roleId, {
+        driver: n.overrideDriver,
         model: n.overrideModel,
         effort: n.overrideEffort,
         executionTarget: n.executionTarget,
+        workspace: n.workspace,
+        fallbackPolicy: n.fallbackPolicy,
+        recommendation: n.recommendation,
       });
       if (!res.ok) {
         blockers.push({
@@ -2915,18 +4339,27 @@ export function createWorkbenchRuntime(
          gates, dependencies, node_order, name, resolved_driver, resolved_model,
          resolved_effort, frozen_role_json, context_mode, doc_key, expected_doc,
          confirm_after, attempt_generation, rework_count,
-         execution_target, requires_capabilities, created_at, updated_at
+         execution_target, requires_capabilities,
+         write_scope_json, is_merge_node, override_driver, fallback_policy,
+         created_at, updated_at
        ) values (
          ?, ?, ?, ?, 'pending', ?, ?, '[]', '[]',
          '[]', ?, ?, ?, ?, ?,
          ?, ?, ?, ?, ?,
          ?, 1, 0,
-         ?, ?, ?, ?
+         ?, ?,
+         ?, ?, ?, ?,
+         ?, ?
        )`,
     );
     for (let i = 0; i < prepared.length; i += 1) {
       const { node, frozen } = prepared[i]!;
-      const deps = i > 0 ? [prepared[i - 1]!.node.id] : [];
+      const deps =
+        node.dependsOn !== undefined
+          ? node.dependsOn
+          : i > 0
+            ? [prepared[i - 1]!.node.id]
+            : [];
       const ws: NodeWorkspace =
         node.workspace ?? (node.roleId === 'coder' ? 'worktree' : 'none');
       const execTarget: NodeExecutionTarget =
@@ -2951,6 +4384,10 @@ export function createWorkbenchRuntime(
         node.confirmAfter ? 1 : 0,
         execTarget,
         JSON.stringify(node.requires ?? []),
+        JSON.stringify(node.writeScope ?? []),
+        node.merge ? 1 : 0,
+        node.overrideDriver ?? null,
+        node.fallbackPolicy ?? frozen.fallbackPolicy ?? null,
         now,
         now,
       );
@@ -2966,6 +4403,182 @@ export function createWorkbenchRuntime(
     await writeQueue.enqueue(() => {
       insertPreparedNodesSync(runId, phaseId, prepared, now);
     });
+  }
+
+  const inFlightReviewBatches = new Map<string, Promise<ReturnType<typeof getTaskDetail>>>();
+
+  async function executeReworkFromNode(
+    runId: string,
+    targetNodeId: string,
+    note: string,
+    reviewBatchId?: string,
+  ): Promise<ReturnType<typeof getTaskDetail>> {
+    // MF-20: Synchronous single-flight gate per reviewBatchId BEFORE any `await` so concurrent
+    // same-key requests on an unclaimed batch share one execution (zero duplicate feedback/archive/reset)!
+    if (reviewBatchId) {
+      const existingFlight = inFlightReviewBatches.get(reviewBatchId);
+      if (existingFlight) {
+        return existingFlight;
+      }
+      const alreadyApplied = db
+        .prepare(
+          'select triggered_attempt_generation from diff_review_batches where id = ?',
+        )
+        .get(reviewBatchId) as { triggered_attempt_generation: number | null } | undefined;
+      if (alreadyApplied && alreadyApplied.triggered_attempt_generation !== null) {
+        return getTaskDetail(runId);
+      }
+    }
+
+    const runPromise = (async () => {
+      assertNotActivelyRunning(runId);
+      const feedback = note.trim();
+      if (!feedback) {
+        throw new Error('REWORK_NOTE_REQUIRED: 请填写打回修改意见。');
+      }
+      const task = getTaskDetail(runId);
+      assertWorkbenchOwnedTask(task);
+      if (task.status === 'cancelled' || task.status === 'passed') {
+        throw new Error(`TASK_TERMINAL: 任务处于终态 '${task.status}'，不可发起返工。`);
+      }
+      const targetIdx = task.nodes.findIndex((n) => n.id === targetNodeId);
+      if (targetIdx < 0) {
+        throw new Error(`NODE_NOT_FOUND: 打回目标节点 '${targetNodeId}' 不存在。`);
+      }
+      // MF-17: Never allow reworkFromNode to bypass an active merge_conflict (protects human conflict resolution worktree!)
+      if (task.status === 'paused' && task.pauseReason === 'merge_conflict') {
+        throw new Error(
+          'MERGE_CONFLICT_PENDING: 当前任务存在待处理的合并冲突，禁止通过返工绕过冲突恢复流程。',
+        );
+      }
+      // MF-18: Prevent reworkFromNode from bypassing an unapproved confirm_checkpoint!
+      if (task.status === 'paused' && task.pauseReason === 'confirm_checkpoint') {
+        const curIdx = task.nodes.findIndex((n) => n.id === task.currentNodeId);
+        if (curIdx >= 0 && targetIdx > curIdx) {
+          throw new Error(
+            'CHECKPOINT_APPROVAL_REQUIRED: 当前存在未审批的人工确认点，禁止跳过确认点直接返工下游节点。',
+          );
+        }
+      }
+
+      // Archive existing docs before rework so old versions stay inspectable
+      for (const doc of task.documents) {
+        if (doc.source === 'artifact') {
+          try {
+            const { content } = contextManager.getDocumentContent(runId, doc.id);
+            await contextManager.recordArchive({
+              runId,
+              nodeId: doc.nodeId,
+              kind: 'doc_snapshot',
+              title: `${doc.title} v${doc.version} 快照`,
+              summary: `返工前归档 · ${doc.summary}`,
+              content,
+            });
+          } catch {
+            // ignore missing doc file
+          }
+        }
+      }
+
+      await contextManager.appendGeneralEntry({
+        runId,
+        nodeId: targetNodeId,
+        kind: 'rework_feedback',
+        content: `打回目标「${task.nodes[targetIdx]!.name}」：${feedback}`,
+      });
+
+      const now = new Date().toISOString();
+      const downstreamIds = new Set<string>([targetNodeId]);
+      let grew = true;
+      while (grew) {
+        grew = false;
+        for (const n of task.nodes) {
+          if (downstreamIds.has(n.id)) continue;
+          const deps = n.dependencies ?? [];
+          if (deps.some((d) => downstreamIds.has(d))) {
+            downstreamIds.add(n.id);
+            grew = true;
+          }
+        }
+      }
+      const nodesToRework =
+        task.nodes.some((n) => (n.dependencies?.length ?? 0) > 0)
+          ? task.nodes.filter((n) => downstreamIds.has(n.id))
+          : task.nodes.slice(targetIdx);
+      await handoffManager.cancelActiveOffers(runId);
+      // T12: Supersede stale handoffs from reworked/downstream nodes & reset their role sessions
+      const supersededCount = await contextManager.supersedeEntriesForNodes(
+        runId,
+        nodesToRework.map((n) => n.id),
+      );
+      const resetRoles = [...new Set(nodesToRework.map((n) => n.role))];
+      await contextManager.resetRoleSessions(runId, resetRoles);
+
+      let applied = true;
+      await writeQueue.enqueue(() => {
+        db.transaction(() => {
+          // MF-20: Conditionally claim THAT EXACT batch BEFORE mutating node generations or decision_version!
+          if (reviewBatchId) {
+            const curTargetRow = db
+              .prepare(`select attempt_generation from nodes where id = ?`)
+              .get(targetNodeId) as { attempt_generation: number } | undefined;
+            const nextGen = (curTargetRow?.attempt_generation ?? 1) + 1;
+            const claimed = markDiffReviewBatchReworkApplied(db, reviewBatchId, nextGen);
+            if (!claimed) {
+              applied = false;
+              return;
+            }
+          }
+          for (const n of nodesToRework) {
+            const nextStatus: NodeStatus =
+              n.status === 'pending' ? 'pending' : 'needs-revision';
+            db.prepare(
+              `update nodes
+               set status = ?,
+                   pause_reason = null,
+                   attempt_generation = attempt_generation + 1,
+                   rework_count = rework_count + ?,
+                   updated_at = ?
+               where id = ?`,
+            ).run(nextStatus, n.id === targetNodeId ? 1 : 0, now, n.id);
+          }
+          db.prepare(
+            `update workflow_instances
+             set status = 'running',
+                 pause_reason = null,
+                 paused_at = null,
+                 decision_version = decision_version + 1,
+                 updated_at = ?
+             where id = ?`,
+          ).run(now, runId);
+        })();
+      });
+
+      if (!applied) {
+        return getTaskDetail(runId);
+      }
+
+      await recordAudit(runId, 'workbench.rework.triggered', {
+        targetNodeId,
+        note: feedback,
+        supersededCount,
+        resetRoles,
+        ...(reviewBatchId ? { reviewBatchId } : {}),
+      });
+
+      launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
+      return getTaskDetail(runId);
+    })();
+
+    if (reviewBatchId) {
+      inFlightReviewBatches.set(reviewBatchId, runPromise);
+      try {
+        return await runPromise;
+      } finally {
+        inFlightReviewBatches.delete(reviewBatchId);
+      }
+    }
+    return runPromise;
   }
 
   return {
@@ -2991,10 +4604,6 @@ export function createWorkbenchRuntime(
       const task = getTaskDetail(runId);
       assertWorkbenchOwnedTask(task);
       const submitted = await handoffManager.submitHandoff(runId, input);
-      if (submitted.idempotentReplay) {
-        return getTaskDetail(runId);
-      }
-
       const extTask = submitted.task;
       const nodeRow = db
         .prepare(
@@ -3016,49 +4625,180 @@ export function createWorkbenchRuntime(
         throw new Error(`NODE_NOT_FOUND: 节点 '${extTask.nodeId}' 不存在。`);
       }
 
-      const summary = input.summary.trim();
-      const docBody = input.documentContent?.trim() || summary;
-      if (nodeRow.doc_key && docBody) {
-        await artifactStore.writeArtifact({
+      // MF-18: On idempotent replay, ONLY recover a crashed transition if ALL bindings match:
+      // 1) workflow is still paused on `awaiting_external`
+      // 2) workflow `current_node_id` matches THIS handoff's exact `nodeId`
+      // 3) the handoff's `attemptId` is the latest attempt for this node (matches current `attempt_generation`)
+      // This prevents a historical Node A replay from ever overwriting Node B or a newer reworked attempt!
+      if (submitted.idempotentReplay) {
+        const wfNow = db
+          .prepare('select pause_reason, current_node_id from workflow_instances where id = ?')
+          .get(runId) as { pause_reason: string | null; current_node_id: string | null } | undefined;
+        const attRow = db
+          .prepare(
+            'select attempt_generation from execution_attempts where id = ? and run_id = ? and node_id = ?',
+          )
+          .get(extTask.attemptId, runId, extTask.nodeId) as
+          | { attempt_generation: number | null }
+          | undefined;
+        const isCurrentWaitingHandoff =
+          wfNow?.pause_reason === 'awaiting_external' &&
+          wfNow.current_node_id === extTask.nodeId &&
+          attRow !== undefined &&
+          (attRow.attempt_generation ?? 1) === (nodeRow.attempt_generation ?? 1);
+        if (!isCurrentWaitingHandoff) {
+          return getTaskDetail(runId);
+        }
+      }
+
+      // MF-18: Bind artifact idempotency strictly to THIS external task (`__verifiedArtifactId`)
+      // and distinguish explicit document vs summary-only delivery!
+      const verifiedSummary = submitted.idempotentReplay
+        ? (extTask.summary ?? '').trim()
+        : input.summary.trim();
+      const hadExplicitDoc = extTask.result?.__verifiedHasDocumentContent === true;
+      const persistedDoc =
+        typeof extTask.result?.__verifiedDocumentContent === 'string'
+          ? extTask.result.__verifiedDocumentContent.trim()
+          : '';
+      if (submitted.idempotentReplay && hadExplicitDoc && !persistedDoc) {
+        throw new Error(
+          'HANDOFF_RECOVERY_INCOMPLETE: 外部交接原始独立文档正文缺失，禁止降级为摘要或推进状态。',
+        );
+      }
+      const verifiedDocBody = submitted.idempotentReplay
+        ? hadExplicitDoc
+          ? persistedDoc
+          : verifiedSummary
+        : input.documentContent?.trim() || verifiedSummary;
+      const attemptGen = nodeRow.attempt_generation ?? 1;
+
+      if (nodeRow.doc_key) {
+        // MF-18: Use the pre-allocated deterministic task-scoped artifact ID (`artifact_ext_<extTask.id>`)!
+        // Immune to system clock rollback, same-millisecond identical V1/V2 content, and two-step write-back crashes!
+        const expectedArtId =
+          typeof extTask.result?.__verifiedArtifactId === 'string' &&
+          extTask.result.__verifiedArtifactId.trim()
+            ? extTask.result.__verifiedArtifactId.trim()
+            : `artifact_ext_${extTask.id}`;
+        const alreadyWrittenForThisTask = db
+          .prepare(`select id from artifacts where id = ? and run_id = ?`)
+          .get(expectedArtId, runId) as { id: string } | undefined;
+        if (!alreadyWrittenForThisTask) {
+          if (!verifiedDocBody) {
+            throw new Error(
+              'HANDOFF_RECOVERY_INCOMPLETE: 外部交接崩溃恢复缺少已校验的文档正文，无法推进状态。',
+            );
+          }
+          await artifactStore.writeArtifact({
+            id: expectedArtId,
+            runId,
+            nodeId: nodeRow.id,
+            type: nodeRow.doc_key,
+            docKey: nodeRow.doc_key,
+            title: nodeRow.expected_doc ?? nodeRow.name ?? nodeRow.doc_key,
+            summary: verifiedSummary.slice(0, 200),
+            content: verifiedDocBody,
+          });
+          await emitEvent(task.sessionId, 'doc/created', {
+            runId,
+            nodeId: nodeRow.id,
+            count: 1,
+          });
+        }
+      }
+
+      const existingHandoffEntry = db
+        .prepare(
+          `select id from task_context_entries
+           where run_id = ? and node_id = ? and kind = 'handoff' and attempt_generation = ?
+           limit 1`,
+        )
+        .get(runId, nodeRow.id, attemptGen) as { id: string } | undefined;
+      if (!existingHandoffEntry) {
+        const evidenceSummary =
+          submitted.evidenceItems.length > 0
+            ? `\n\n已归档证据 (${submitted.evidenceItems.length})：${submitted.evidenceItems.map((e) => `${e.title} (${e.kind}, ${e.filePath})`).join('；')}`
+            : '';
+        await contextManager.appendGeneralEntry({
           runId,
           nodeId: nodeRow.id,
-          type: nodeRow.doc_key,
-          docKey: nodeRow.doc_key,
-          title: nodeRow.expected_doc ?? nodeRow.name ?? nodeRow.doc_key,
-          summary: summary.slice(0, 200),
-          content: docBody,
-        });
-        await emitEvent(task.sessionId, 'doc/created', {
-          runId,
-          nodeId: nodeRow.id,
-          count: 1,
+          kind: 'handoff',
+          content: truncateHandoffBrief(`${verifiedSummary || '外部交接已完成'}${evidenceSummary}`).text,
+          attemptGeneration: attemptGen,
         });
       }
 
-      const evidenceSummary =
-        submitted.evidenceItems.length > 0
-          ? `\n\n已归档证据 (${submitted.evidenceItems.length})：${submitted.evidenceItems.map((e) => `${e.title} (${e.kind}, ${e.filePath})`).join('；')}`
-          : '';
-      await contextManager.appendGeneralEntry({
-        runId,
-        nodeId: nodeRow.id,
-        kind: 'handoff',
-        content: truncateHandoffBrief(`${summary}${evidenceSummary}`).text,
-        attemptGeneration: nodeRow.attempt_generation ?? 1,
-      });
-
       const finishedAt = new Date().toISOString();
+      // MF-18: Write node status, pause_reason, attempt/role_run completion AND checkpoint/resume
+      // atomically in ONE transaction, re-verifying pause_reason, current_node_id AND attempt_generation!
+      let transitioned = false;
       await writeQueue.enqueue(() => {
-        db.prepare(
-          `update nodes set status = 'passed', updated_at = ? where id = ?`,
-        ).run(finishedAt, nodeRow.id);
-        db.prepare(
-          `update execution_attempts set status = 'passed', completed_at = ? where id = ?`,
-        ).run(finishedAt, extTask.attemptId);
-        db.prepare(
-          `update role_runs set status = 'passed', completed_at = ? where run_id = ? and node_id = ? and status = 'paused'`,
-        ).run(finishedAt, runId, nodeRow.id);
+        db.transaction(() => {
+          const wfGuard = db
+            .prepare(
+              `select pause_reason, current_node_id from workflow_instances where id = ?`,
+            )
+            .get(runId) as { pause_reason: string | null; current_node_id: string | null } | undefined;
+          const nodeGuard = db
+            .prepare(`select attempt_generation from nodes where id = ? and run_id = ?`)
+            .get(nodeRow.id, runId) as { attempt_generation: number | null } | undefined;
+          const attGuard = db
+            .prepare(
+              `select attempt_generation from execution_attempts where id = ? and run_id = ? and node_id = ?`,
+            )
+            .get(extTask.attemptId, runId, nodeRow.id) as { attempt_generation: number | null } | undefined;
+          if (
+            wfGuard?.pause_reason !== 'awaiting_external' ||
+            wfGuard.current_node_id !== nodeRow.id ||
+            !nodeGuard ||
+            !attGuard ||
+            (attGuard.attempt_generation ?? 1) !== (nodeGuard.attempt_generation ?? 1)
+          ) {
+            return;
+          }
+          db.prepare(
+            `update nodes set status = ?, pause_reason = ?, updated_at = ? where id = ?`,
+          ).run(
+            nodeRow.confirm_after ? 'paused' : 'passed',
+            nodeRow.confirm_after ? 'confirm_checkpoint' : null,
+            finishedAt,
+            nodeRow.id,
+          );
+          db.prepare(
+            `update execution_attempts set status = 'passed', completed_at = ? where id = ?`,
+          ).run(finishedAt, extTask.attemptId);
+          db.prepare(
+            `update role_runs set status = 'passed', completed_at = ? where run_id = ? and node_id = ? and status = 'paused'`,
+          ).run(finishedAt, runId, nodeRow.id);
+          if (nodeRow.confirm_after) {
+            db.prepare(
+              `update workflow_instances
+               set status = 'paused',
+                   pause_reason = 'confirm_checkpoint',
+                   decision_version = decision_version + 1,
+                   current_node_id = ?,
+                   paused_at = ?,
+                   updated_at = ?
+               where id = ? and pause_reason = 'awaiting_external' and current_node_id = ?`,
+            ).run(nodeRow.id, finishedAt, finishedAt, runId, nodeRow.id);
+          } else {
+            db.prepare(
+              `update workflow_instances
+               set status = 'running',
+                   pause_reason = null,
+                   paused_at = null,
+                   decision_version = decision_version + 1,
+                   updated_at = ?
+               where id = ? and pause_reason = 'awaiting_external' and current_node_id = ?`,
+            ).run(finishedAt, runId, nodeRow.id);
+          }
+          transitioned = true;
+        })();
       });
+      if (!transitioned) {
+        return getTaskDetail(runId);
+      }
 
       await recordAudit(runId, 'workbench.handoff.submitted', {
         nodeId: nodeRow.id,
@@ -3081,22 +4821,10 @@ export function createWorkbenchRuntime(
       await emitEvent(task.sessionId, 'node/status', {
         runId,
         nodeId: nodeRow.id,
-        status: 'passed',
+        status: nodeRow.confirm_after ? 'paused' : 'passed',
       });
 
       if (nodeRow.confirm_after) {
-        await writeQueue.enqueue(() => {
-          db.prepare(
-            `update workflow_instances
-             set status = 'paused',
-                 pause_reason = 'confirm_checkpoint',
-                 decision_version = decision_version + 1,
-                 current_node_id = ?,
-                 paused_at = ?,
-                 updated_at = ?
-             where id = ?`,
-          ).run(nodeRow.id, finishedAt, finishedAt, runId);
-        });
         await emitEvent(task.sessionId, 'checkpoint/waiting', {
           runId,
           nodeId: nodeRow.id,
@@ -3105,17 +4833,6 @@ export function createWorkbenchRuntime(
         return getTaskDetail(runId);
       }
 
-      await writeQueue.enqueue(() => {
-        db.prepare(
-          `update workflow_instances
-           set status = 'running',
-               pause_reason = null,
-               paused_at = null,
-               decision_version = decision_version + 1,
-               updated_at = ?
-           where id = ?`,
-        ).run(finishedAt, runId);
-      });
       launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
       return getTaskDetail(runId);
     },
@@ -3188,6 +4905,9 @@ export function createWorkbenchRuntime(
         );
 
         // Single-pass preflight & role snapshot freeze BEFORE creating any DB rows (eliminates TOCTOU)
+        const idMap = new Map(
+          wf.nodes.map((n, idx) => [n.id || `n${idx + 1}`, `${runId}_${n.id || `n${idx + 1}`}`]),
+        );
         const { blockers, prepared } = await resolveNodesForRun(
           wf.nodes.map((n, idx) => ({
             id: `${runId}_${n.id || `n${idx + 1}`}`,
@@ -3198,11 +4918,20 @@ export function createWorkbenchRuntime(
             docKey: n.docKey,
             expectedDoc: n.expectedDoc,
             confirmAfter: n.confirmAfter,
+            overrideDriver: n.overrideDriver,
             overrideModel: n.overrideModel,
             overrideEffort: n.overrideEffort,
             overridePrompt: n.overridePrompt,
             executionTarget: n.executionTarget,
             requires: n.requires,
+            ...(n.dependsOn !== undefined
+              ? {
+                  dependsOn: n.dependsOn.map((d) => idMap.get(d) ?? `${runId}_${d}`),
+                }
+              : {}),
+            ...(n.writeScope?.length ? { writeScope: n.writeScope } : {}),
+            ...(n.merge !== undefined ? { merge: n.merge } : {}),
+            ...(n.fallbackPolicy ? { fallbackPolicy: n.fallbackPolicy } : {}),
           })),
         );
         if (blockers.length > 0) {
@@ -3496,21 +5225,64 @@ export function createWorkbenchRuntime(
         }
       }
       let updatedRows = 0;
+      let nextPendingConfirmNodeId: string | null = null;
       await writeQueue.enqueue(() => {
-        const info = db
-          .prepare(
-            `update workflow_instances
-             set status = 'running',
-                 pause_reason = null,
-                 decision_version = decision_version + 1,
-                 updated_at = ?
-             where id = ?
-               and status = 'paused'
-               and pause_reason = 'confirm_checkpoint'
-               and decision_version = ?`,
-          )
-          .run(new Date().toISOString(), runId, task.decisionVersion);
-        updatedRows = info.changes;
+        // MF-18: Execute workflow CAS + node status promotion inside a SINGLE atomic transaction!
+        // Match other pending confirm nodes strictly via `pause_reason = 'confirm_checkpoint'`
+        // so nodes waiting on external handoff are NEVER confused with pending checkpoints.
+        db.transaction(() => {
+          const nowTs = new Date().toISOString();
+          const otherConfirm = db
+            .prepare(
+              `select id from nodes
+               where run_id = ? and status = 'paused' and pause_reason = 'confirm_checkpoint' and id != ?
+               order by node_order asc limit 1`,
+            )
+            .get(runId, task.currentNodeId ?? '') as { id: string } | undefined;
+          if (otherConfirm) {
+            const info = db
+              .prepare(
+                `update workflow_instances
+                 set current_node_id = ?,
+                     decision_version = decision_version + 1,
+                     updated_at = ?
+                 where id = ?
+                   and status = 'paused'
+                   and pause_reason = 'confirm_checkpoint'
+                   and decision_version = ?`,
+              )
+              .run(otherConfirm.id, nowTs, runId, task.decisionVersion);
+            updatedRows = info.changes;
+            if (updatedRows === 1) {
+              nextPendingConfirmNodeId = otherConfirm.id;
+              if (task.currentNodeId) {
+                db.prepare(
+                  `update nodes set status = 'passed', pause_reason = null, updated_at = ? where id = ? and status = 'paused'`,
+                ).run(nowTs, task.currentNodeId);
+              }
+            }
+          } else {
+            const info = db
+              .prepare(
+                `update workflow_instances
+                 set status = 'running',
+                     pause_reason = null,
+                     decision_version = decision_version + 1,
+                     updated_at = ?
+                 where id = ?
+                   and status = 'paused'
+                   and pause_reason = 'confirm_checkpoint'
+                   and decision_version = ?`,
+              )
+              .run(nowTs, runId, task.decisionVersion);
+            updatedRows = info.changes;
+            if (updatedRows === 1 && task.currentNodeId) {
+              db.prepare(
+                `update nodes set status = 'passed', pause_reason = null, updated_at = ? where id = ? and status = 'paused'`,
+              ).run(nowTs, task.currentNodeId);
+            }
+          }
+        })();
       });
       if (updatedRows !== 1) {
         throw new Error('CHECKPOINT_STALE: 任务状态已并发变更，无法确认并继续执行。');
@@ -3519,96 +5291,14 @@ export function createWorkbenchRuntime(
         nodeId: task.currentNodeId,
         decisionVersion: task.decisionVersion + 1,
       });
-      launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
+      if (!nextPendingConfirmNodeId) {
+        launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
+      }
       return getTaskDetail(runId);
     },
 
     async reworkFromNode(runId, targetNodeId, note) {
-      assertNotActivelyRunning(runId);
-      const feedback = note.trim();
-      if (!feedback) {
-        throw new Error('REWORK_NOTE_REQUIRED: 请填写打回修改意见。');
-      }
-      const task = getTaskDetail(runId);
-      assertWorkbenchOwnedTask(task);
-      if (task.status === 'cancelled' || task.status === 'passed') {
-        throw new Error(`TASK_TERMINAL: 任务处于终态 '${task.status}'，不可发起返工。`);
-      }
-      const targetIdx = task.nodes.findIndex((n) => n.id === targetNodeId);
-      if (targetIdx < 0) {
-        throw new Error(`NODE_NOT_FOUND: 打回目标节点 '${targetNodeId}' 不存在。`);
-      }
-
-      // Archive existing docs before rework so old versions stay inspectable
-      for (const doc of task.documents) {
-        if (doc.source === 'artifact') {
-          try {
-            const { content } = contextManager.getDocumentContent(runId, doc.id);
-            await contextManager.recordArchive({
-              runId,
-              nodeId: doc.nodeId,
-              kind: 'doc_snapshot',
-              title: `${doc.title} v${doc.version} 快照`,
-              summary: `返工前归档 · ${doc.summary}`,
-              content,
-            });
-          } catch {
-            // ignore missing doc file
-          }
-        }
-      }
-
-      await contextManager.appendGeneralEntry({
-        runId,
-        nodeId: targetNodeId,
-        kind: 'rework_feedback',
-        content: `打回目标「${task.nodes[targetIdx]!.name}」：${feedback}`,
-      });
-
-      const now = new Date().toISOString();
-      const nodesToRework = task.nodes.slice(targetIdx);
-      await handoffManager.cancelActiveOffers(runId);
-      // T12: Supersede stale handoffs from reworked/downstream nodes & reset their role sessions
-      const supersededCount = await contextManager.supersedeEntriesForNodes(
-        runId,
-        nodesToRework.map((n) => n.id),
-      );
-      const resetRoles = [...new Set(nodesToRework.map((n) => n.role))];
-      await contextManager.resetRoleSessions(runId, resetRoles);
-
-      await writeQueue.enqueue(() => {
-        for (const n of nodesToRework) {
-          const nextStatus: NodeStatus =
-            n.status === 'pending' ? 'pending' : 'needs-revision';
-          db.prepare(
-            `update nodes
-             set status = ?,
-                 attempt_generation = attempt_generation + 1,
-                 rework_count = rework_count + ?,
-                 updated_at = ?
-             where id = ?`,
-          ).run(nextStatus, n.id === targetNodeId ? 1 : 0, now, n.id);
-        }
-        db.prepare(
-          `update workflow_instances
-           set status = 'running',
-               pause_reason = null,
-               paused_at = null,
-               decision_version = decision_version + 1,
-               updated_at = ?
-           where id = ?`,
-        ).run(now, runId);
-      });
-
-      await recordAudit(runId, 'workbench.rework.triggered', {
-        targetNodeId,
-        note: feedback,
-        supersededCount,
-        resetRoles,
-      });
-
-      launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
-      return getTaskDetail(runId);
+      return executeReworkFromNode(runId, targetNodeId, note);
     },
 
     async retryNode(runId, nodeId, override) {
@@ -3621,6 +5311,32 @@ export function createWorkbenchRuntime(
       const target = task.nodes.find((n) => n.id === nodeId);
       if (!target) {
         throw new Error(`NODE_NOT_FOUND: 节点 '${nodeId}' 不存在。`);
+      }
+      // MF-17: Never allow retryNode to bypass an active merge_conflict (protects human conflict worktree!)
+      if (task.status === 'paused' && task.pauseReason === 'merge_conflict') {
+        throw new Error(
+          'MERGE_CONFLICT_PENDING: 当前任务存在待处理的合并冲突，禁止通过重试节点绕过冲突恢复流程。',
+        );
+      }
+      // MF-18: Prevent retryNode (operate-scoped) from bypassing an unapproved confirm_checkpoint!
+      if (task.status === 'paused' && task.pauseReason === 'confirm_checkpoint') {
+        if (nodeId !== task.currentNodeId) {
+          throw new Error(
+            'CHECKPOINT_APPROVAL_REQUIRED: 任务正等待人工确认点审批，禁止通过重试其他节点跳过审批。',
+          );
+        }
+      }
+      const unapprovedConfirmNode = db
+        .prepare(
+          `select id from nodes
+           where run_id = ? and id != ? and status = 'paused' and pause_reason = 'confirm_checkpoint'
+           limit 1`,
+        )
+        .get(runId, nodeId) as { id: string } | undefined;
+      if (unapprovedConfirmNode) {
+        throw new Error(
+          `CHECKPOINT_APPROVAL_REQUIRED: 节点 '${unapprovedConfirmNode.id}' 尚未通过人工确认，禁止绕过审批继续执行。`,
+        );
       }
 
       if (override?.driver) {
@@ -4129,6 +5845,12 @@ export function createWorkbenchRuntime(
         throw new Error('BLUEPRINT_NOT_READY: 仅等待蓝图确认的暂停任务可确认并启动执行。');
       }
       const phaseId = `phase_${runId}_main`;
+      const bpIdMap = new Map(
+        task.blueprint.nodes.map((n, idx) => [
+          n.id || `n${idx + 1}`,
+          `${runId}_${n.id || `n${idx + 1}`}`,
+        ]),
+      );
       const { blockers, prepared } = await resolveNodesForRun(
         task.blueprint.nodes.map((n, idx) => ({
           id: `${runId}_${n.id || `n${idx + 1}`}`,
@@ -4138,10 +5860,22 @@ export function createWorkbenchRuntime(
           docKey: n.docKey,
           expectedDoc: n.expectedDoc,
           confirmAfter: n.confirmAfter,
+          overrideDriver: n.overrideDriver,
           overrideModel: n.overrideModel,
           overrideEffort: n.overrideEffort,
           executionTarget: n.executionTarget,
           requires: n.requires,
+          ...(n.dependsOn !== undefined
+            ? {
+                dependsOn: n.dependsOn.map(
+                  (d) => bpIdMap.get(d) ?? `${runId}_${d}`,
+                ),
+              }
+            : {}),
+          ...(n.writeScope?.length ? { writeScope: n.writeScope } : {}),
+          ...(n.merge !== undefined ? { merge: n.merge } : {}),
+          ...(n.fallbackPolicy ? { fallbackPolicy: n.fallbackPolicy } : {}),
+          ...(n.recommendation ? { recommendation: n.recommendation } : {}),
         })),
       );
       if (blockers.length > 0) {
@@ -4195,11 +5929,16 @@ export function createWorkbenchRuntime(
               docKey: n.docKey,
               expectedDoc: n.expectedDoc,
               confirmAfter: n.confirmAfter,
+              overrideDriver: n.overrideDriver,
               overrideModel: n.overrideModel,
               overrideEffort: n.overrideEffort,
               contextMode: n.contextMode ?? 'auto',
               executionTarget: n.executionTarget,
               requires: n.requires,
+              ...(n.dependsOn !== undefined ? { dependsOn: n.dependsOn } : {}),
+              ...(n.writeScope?.length ? { writeScope: n.writeScope } : {}),
+              ...(n.merge !== undefined ? { merge: n.merge } : {}),
+              ...(n.fallbackPolicy ? { fallbackPolicy: n.fallbackPolicy } : {}),
             }))
           : task.nodes.map((n, idx) => ({
               id: `n${idx + 1}`,
@@ -4211,6 +5950,8 @@ export function createWorkbenchRuntime(
               contextMode: n.contextMode,
               executionTarget: n.executionTarget,
               requires: n.requiresCapabilities.length > 0 ? n.requiresCapabilities : undefined,
+              ...(n.writeScope?.length ? { writeScope: n.writeScope } : {}),
+              ...(n.isMergeNode ? { merge: true } : {}),
             }));
 
       const templateId = input.id?.trim() || slugifyId(input.name, 'tpl');
@@ -4224,6 +5965,283 @@ export function createWorkbenchRuntime(
         },
       );
       return { id: saved.id, name: saved.name };
+    },
+
+    circuitBreaker,
+
+    getCodeDiffSummary(input) {
+      const scopeKind = input.scopeKind ?? 'run';
+      const { baseSha, headSha, worktreePath } = resolveDiffEndpoints(
+        input.runId,
+        scopeKind,
+        input.nodeId,
+      );
+      return computeGitDiffSummary({
+        repoPath,
+        scopeKind,
+        baseSha,
+        headSha,
+        worktreePath,
+        ignoreWhitespace: input.ignoreWhitespace,
+      });
+    },
+
+    getCodeDiffFile(input) {
+      const scopeKind = input.scopeKind ?? 'run';
+      const { baseSha, headSha, worktreePath } = resolveDiffEndpoints(
+        input.runId,
+        scopeKind,
+        input.nodeId,
+      );
+      return computeGitDiffFileDetail({
+        repoPath,
+        scopeKind,
+        baseSha,
+        headSha,
+        filePath: input.filePath,
+        worktreePath,
+        contextLines: input.contextLines,
+        ignoreWhitespace: input.ignoreWhitespace,
+        maxLines: input.maxLines,
+      });
+    },
+
+    listDiffComments(input) {
+      return listDiffComments(db, input);
+    },
+
+    createDiffComment(input) {
+      return createDiffCommentDraft(db, input);
+    },
+
+    updateDiffComment(input) {
+      return updateDiffCommentDraft(db, input);
+    },
+
+    deleteDiffComment(input) {
+      return deleteDiffCommentDraft(db, input);
+    },
+
+    resolveDiffComment(commentId, principalId) {
+      return resolveDiffComment(db, commentId, principalId);
+    },
+
+    listDiffReviewBatches(runId) {
+      return listDiffReviewBatches(db, runId);
+    },
+
+    async submitDiffReview(input) {
+      const task = getTaskDetail(input.runId);
+      assertWorkbenchOwnedTask(task);
+      // MF-20: If an idempotent batch already exists and completed its rework (or is record-only),
+      // return the idempotent replay cleanly even if decision_version already advanced!
+      if (input.idempotencyKey) {
+        const preExisting = db
+          .prepare(
+            `select action, triggered_attempt_generation from diff_review_batches
+             where run_id = ? and idempotency_key = ?`,
+          )
+          .get(input.runId, input.idempotencyKey) as
+          | { action: string; triggered_attempt_generation: number | null }
+          | undefined;
+        if (
+          preExisting &&
+          (preExisting.action === 'record' || preExisting.triggered_attempt_generation !== null)
+        ) {
+          const replayed = commitDiffReviewBatch(db, {
+            ...input,
+            liveDigest: input.liveDigest ?? null,
+          });
+          return { ...replayed, task };
+        }
+      }
+      if (
+        input.expectedDecisionVersion !== undefined &&
+        task.decisionVersion !== input.expectedDecisionVersion
+      ) {
+        throw new Error(
+          `CHECKPOINT_STALE: 决策版本已过期（预期 ${input.expectedDecisionVersion}，当前 ${task.decisionVersion}）。`,
+        );
+      }
+      // MF-20: Validate rework eligibility BEFORE committing the batch so terminal/running tasks never orphan batches!
+      if (input.action === 'rework') {
+        assertNotActivelyRunning(input.runId);
+        if (task.status === 'cancelled' || task.status === 'passed') {
+          throw new Error(`TASK_TERMINAL: 任务处于终态 '${task.status}'，不可打回返工。`);
+        }
+        if (!task.nodes.some((n) => n.id === input.targetNodeId)) {
+          throw new Error(`NODE_NOT_FOUND: 打回目标节点 '${input.targetNodeId}' 不存在。`);
+        }
+      }
+      // MF-20: Recompute live worktree digest server-side when scopeKind === 'live'
+      let verifiedLiveDigest = input.liveDigest ?? null;
+      if (input.scopeKind === 'live') {
+        const { worktreePath } = resolveDiffEndpoints(input.runId, 'live');
+        if (worktreePath) {
+          const currentDigest = computeWorktreeContentDigest(worktreePath);
+          if (input.liveDigest && input.liveDigest !== currentDigest) {
+            throw new Error(
+              'DIFF_LIVE_DIGEST_CHANGED: 实时工作区在提交前已发生变化，请刷新 Diff 后再提交。',
+            );
+          }
+          verifiedLiveDigest = currentDigest;
+        }
+      }
+
+      const committed = commitDiffReviewBatch(db, {
+        ...input,
+        liveDigest: verifiedLiveDigest,
+      });
+      await recordAudit(input.runId, 'diff.review.submitted', {
+        batchId: committed.batch.id,
+        targetNodeId: input.targetNodeId,
+        action: input.action,
+        commentCount: committed.comments.length,
+        contentSha256: committed.batch.contentSha256,
+        principalId: input.principalId ?? null,
+        replayed: committed.replayed,
+      });
+
+      // MF-20: Pass exact `committed.batch.id` into `executeReworkFromNode` so the single SQLite
+      // transaction conditionally claims `where id = ? and triggered_attempt_generation is null`
+      // (preventing wrong-batch marking, manual rework interference, and concurrent duplicate rework!).
+      const needsRework =
+        input.action === 'rework' &&
+        (!committed.replayed || committed.batch.triggeredAttemptGeneration === null);
+      if (needsRework) {
+        try {
+          const updated = await executeReworkFromNode(
+            input.runId,
+            input.targetNodeId,
+            committed.formattedFeedback,
+            committed.batch.id,
+          );
+          const freshBatchRow = db
+            .prepare(`select triggered_attempt_generation from diff_review_batches where id = ?`)
+            .get(committed.batch.id) as { triggered_attempt_generation: number | null } | undefined;
+          committed.batch.triggeredAttemptGeneration =
+            freshBatchRow?.triggered_attempt_generation ?? committed.batch.triggeredAttemptGeneration;
+          return { ...committed, task: updated };
+        } catch (err) {
+          // MF-20: Roll back batch and restore comments to draft if fresh rework transition fails!
+          if (!committed.replayed) {
+            rollbackDiffReviewBatch(db, committed.batch.id);
+          }
+          throw err;
+        }
+      }
+      return { ...committed, task: getTaskDetail(input.runId) };
+    },
+
+    getEscapeLinks(runId, nodeId) {
+      const wtPath = resolveActiveWorktreeForEscape(runId, nodeId);
+      return buildRemoteEscapeLinks(wtPath, getHubSettings());
+    },
+
+    async openEscapeHatch(input) {
+      const wtPath = resolveActiveWorktreeForEscape(input.runId, input.nodeId);
+      // MF-11: Await async launchHostEscapeApp so spawn errors return clean RPC errors
+      const launched = await launchHostEscapeApp({
+        repoPath,
+        worktreePath: wtPath,
+        target: input.target,
+        settings: getHubSettings(),
+      });
+      // MF-13: Preserve the FIRST baseline opened_tree_digest via coalesce() so repeated opens never overwrite human edits!
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `update worktree_leases
+           set opened_at = coalesce(opened_at, ?),
+               opened_tree_digest = coalesce(opened_tree_digest, ?)
+           where run_id = ? and worktree_path = ? and released_at is null`,
+        ).run(new Date().toISOString(), launched.digest, input.runId, wtPath);
+      });
+      await recordAudit(input.runId, 'worktree.escape.opened', {
+        target: input.target,
+        worktreePath: launched.worktreePath,
+        command: launched.command,
+      });
+      return {
+        command: launched.command,
+        args: launched.args,
+        worktreePath: launched.worktreePath,
+      };
+    },
+
+    async resolveMergeConflict(runId, expectedDecisionVersion) {
+      assertNotActivelyRunning(runId);
+      const task = getTaskDetail(runId);
+      assertWorkbenchOwnedTask(task);
+      if (task.pauseReason !== 'merge_conflict' || !task.mergeConflict) {
+        throw new Error('NO_MERGE_CONFLICT: 当前任务不存在待裁决的合并冲突。');
+      }
+      const targetVersion = expectedDecisionVersion ?? task.decisionVersion;
+      if (targetVersion !== task.decisionVersion) {
+        throw new Error(
+          `CHECKPOINT_STALE: 合并决策版本已过期（预期 ${targetVersion}，当前 ${task.decisionVersion}）。`,
+        );
+      }
+
+      // MF-17: Claim decision_version atomically via CAS BEFORE mutating git state!
+      let claimed = false;
+      const claimNow = new Date().toISOString();
+      await writeQueue.enqueue(() => {
+        const info = db
+          .prepare(
+            `update workflow_instances
+             set decision_version = decision_version + 1, updated_at = ?
+             where id = ? and pause_reason = 'merge_conflict' and decision_version = ?`,
+          )
+          .run(claimNow, runId, targetVersion);
+        claimed = info.changes === 1;
+      });
+      if (!claimed) {
+        throw new Error('CHECKPOINT_STALE: 合并冲突决策已被并发处理，请刷新页面。');
+      }
+
+      let outcome: ReturnType<typeof resumeFanInMergeAfterResolution>;
+      try {
+        outcome = resumeFanInMergeAfterResolution({
+          repoPath,
+          state: task.mergeConflict,
+        });
+      } catch (err) {
+        throw err;
+      }
+
+      const now = new Date().toISOString();
+      if (outcome.status === 'conflict') {
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `update workflow_instances
+             set merge_conflict_json = ?, updated_at = ?
+             where id = ?`,
+          ).run(JSON.stringify(outcome.state), now, runId);
+        });
+        await recordAudit(runId, 'dag.fanin.conflict', {
+          mergeNodeId: outcome.state.mergeNodeId,
+          conflictingBranch: outcome.state.conflictingBranch?.branchName,
+          conflictFiles: outcome.state.conflictFiles,
+        });
+        return getTaskDetail(runId);
+      }
+
+      await writeQueue.enqueue(() => {
+        db.prepare(
+          `update workflow_instances
+           set source_commit = ?, merge_conflict_json = null, status = 'running',
+               pause_reason = null, updated_at = ?
+           where id = ?`,
+        ).run(outcome.finalSha, now, runId);
+      });
+      await recordAudit(runId, 'dag.fanin.merged', {
+        finalSha: outcome.finalSha,
+        deliveryRef: outcome.deliveryRef,
+        branches: outcome.completedBranches.map((b) => b.branchName),
+      });
+      await worktreeManager.cleanupRun(runId, repoPath).catch(() => {});
+      launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
+      return getTaskDetail(runId);
     },
 
     async waitForIdle(runId) {

@@ -13,21 +13,31 @@ import {
 import { dirname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import type {
-  AgentDiscoveryRegistry,
-  ProviderAdapterResolver,
+import {
+  TEKON_CORE_VERSION,
+  type AgentDiscoveryRegistry,
+  type ProviderAdapterResolver,
 } from '@tekon/core';
 import {
-  createApiCaller,
   dispatchApiCall,
-  type ApiCaller,
 } from './api/root.js';
 import { ApiError } from './api/errors.js';
-import { assertSessionTokenFromFile } from './api/common.js';
 import { webProjectScope } from './api/queries.js';
 import { procedureSpecs, type ProcedureName } from '../shared/rpc-contract.js';
 import { resolveProjectRoot } from './project-context.js';
 import { handleSessionEventsSse, handleWorkspaceSummarySse } from './sse.js';
+import {
+  assertNoQueryStringToken,
+  authenticateRequestPrincipal,
+  authorizePrincipalForProcedure,
+  extractHeaderToken,
+  isRequestPrincipalStillActive,
+} from './hub-auth.js';
+import {
+  createHubManager,
+  isHubLevelProcedure,
+  type HubManager,
+} from './hub-manager.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -42,10 +52,13 @@ export interface CreateWebServerOptions {
   /** Optional workbench discovery/resolver injection (tests & E2E). */
   workbenchDiscovery?: AgentDiscoveryRegistry;
   workbenchResolver?: ProviderAdapterResolver;
+  /** Optional isolated ~/.tekon home override for Hub DB (tests & E2E). */
+  userHome?: string;
 }
 
 export interface RunningWebServer {
   readonly url: string;
+  readonly hub: HubManager;
   listen(): Promise<void>;
   close(): Promise<void>;
 }
@@ -54,9 +67,10 @@ export async function createWebServer(
   options: CreateWebServerOptions,
 ): Promise<RunningWebServer> {
   const projectRoot = resolveProjectRoot(options);
-  const api = await createApiCaller({
-    projectRoot,
+  const hub = await createHubManager({
+    defaultProjectRoot: projectRoot,
     env: options.env,
+    userHome: options.userHome,
     workbenchDiscovery: options.workbenchDiscovery,
     workbenchResolver: options.workbenchResolver,
   });
@@ -76,14 +90,36 @@ export async function createWebServer(
       return;
     }
 
-    // SSE: GET /api/sessions/:sessionId/events (design §3.1). Placed after
-    // setSecurityHeaders and before /api/rpc. Reuses the RPC origin/Sec-Fetch
-    // guard and the file-backed session token check; token/origin failures
-    // return a JSON error WITHOUT opening the stream.
+    // C-01: Reject any authentication token in URL query string on all API routes!
+    if (request.url?.startsWith('/api/')) {
+      try {
+        assertNoQueryStringToken(request.url);
+      } catch (err) {
+        writeJson(response, 400, {
+          error: {
+            code: 'BAD_REQUEST',
+            message: err instanceof Error ? err.message : String(err),
+          },
+        });
+        return;
+      }
+    }
+
+    // Health check endpoint for Hub single-instance lock verification
+    if (request.method === 'GET' && request.url?.split('?')[0] === '/api/hub/ping') {
+      writeJson(response, 200, {
+        ok: true,
+        version: TEKON_CORE_VERSION,
+        pid: process.pid,
+      });
+      return;
+    }
+
+    // SSE: GET /api/sessions/:sessionId/events (design §3.1).
     const sseSessionId = matchSessionEventsPath(request.url);
     if (sseSessionId !== null) {
       await handleSseRoute({
-        api,
+        hub,
         request,
         response,
         sessionPath,
@@ -95,7 +131,7 @@ export async function createWebServer(
     const sseWorkspaceId = matchWorkspaceSummaryEventsPath(request.url);
     if (sseWorkspaceId !== null) {
       await handleWorkspaceSummarySseRoute({
-        api,
+        hub,
         request,
         response,
         sessionPath,
@@ -105,7 +141,7 @@ export async function createWebServer(
     }
 
     if (request.url?.startsWith('/api/rpc')) {
-      await handleRpc({ api, request, response, sessionPath });
+      await handleRpc({ hub, request, response, sessionPath });
       return;
     }
 
@@ -214,6 +250,7 @@ export async function createWebServer(
     get url() {
       return url;
     },
+    hub,
 
     async listen() {
       await new Promise<void>((resolveListen, reject) => {
@@ -230,7 +267,7 @@ export async function createWebServer(
     },
 
     async close() {
-      await api.close();
+      await hub.close();
       await vite?.close();
       await closeServer(server);
     },
@@ -238,7 +275,7 @@ export async function createWebServer(
 }
 
 async function handleRpc(input: {
-  api: ApiCaller;
+  hub: HubManager;
   request: IncomingMessage;
   response: ServerResponse;
   sessionPath: string;
@@ -251,21 +288,26 @@ async function handleRpc(input: {
   }
 
   try {
-    // MF-3: Unauthenticated requests stay strictly capped at 1 MB; authenticated local
-    // session requests allow up to 20 MB so Web handoff.submit can upload screenshots/logs.
-    const tokenHeader = input.request.headers['x-session-token'];
+    // MF-3: Unauthenticated requests stay strictly capped at 1 MB; authenticated
+    // requests allow up to 20 MB so Web handoff.submit can upload screenshots/logs.
+    let preAuthedPrincipal: ReturnType<typeof authenticateRequestPrincipal> | null = null;
     let bodyLimit = MAX_BODY_SIZE;
-    if (typeof tokenHeader === 'string' && tokenHeader.length > 0) {
-      try {
-        assertSessionTokenFromFile(input.sessionPath, tokenHeader);
-        bodyLimit = MAX_AUTHENTICATED_BODY_SIZE;
-      } catch {
-        // Keep strict 1 MB cap for invalid tokens
-      }
+    try {
+      preAuthedPrincipal = authenticateRequestPrincipal({
+        request: input.request,
+        hubDb: input.hub.hubDb,
+        legacySessionPath: input.sessionPath,
+        defaultProjectId: input.hub.defaultProjectId,
+      });
+      bodyLimit = MAX_AUTHENTICATED_BODY_SIZE;
+    } catch {
+      // Keep strict 1 MB cap for unauthenticated / invalid tokens
     }
+
     const body = (await readJson(input.request, bodyLimit)) as {
       path?: unknown;
       input?: unknown;
+      projectId?: unknown;
     };
     if (typeof body.path !== 'string') {
       throw new ApiError('BAD_REQUEST', 'RPC path is required');
@@ -275,26 +317,151 @@ async function handleRpc(input: {
     const spec = procedureSpecs[body.path as ProcedureName];
     assertRequestAllowed(input.request);
 
-    // Session token verification for read (session-auth) procedures
+    const headerProjectId =
+      typeof input.request.headers['x-project-id'] === 'string'
+        ? input.request.headers['x-project-id'].trim()
+        : '';
+    const requestedProjectId =
+      (typeof body.projectId === 'string' && body.projectId.trim()) ||
+      headerProjectId ||
+      input.hub.defaultProjectId;
+
+    // MF-04: Explicit minimal public-status whitelist for anonymous loopback default-project calls ONLY.
+    // All project data endpoints (project.list/overview/detail, role.list/get, workbench/diff/hub/token/tool RPCs) require a valid Principal.
+    const ANONYMOUS_LOOPBACK_WHITELIST = new Set<string>([
+      'project.health',
+      'workflow.list',
+      'workflow.plan',
+    ]);
+
+    // Session/Bearer principal authentication & authorization (C-01 / MF-01..04)
+    let principal = preAuthedPrincipal;
     if (spec && spec.auth === 'session') {
-      const token = input.request.headers['x-session-token'];
-      assertSessionTokenFromFile(input.sessionPath, typeof token === 'string' ? token : '');
+      principal =
+        principal ??
+        authenticateRequestPrincipal({
+          request: input.request,
+          hubDb: input.hub.hubDb,
+          legacySessionPath: input.sessionPath,
+          defaultProjectId: input.hub.defaultProjectId,
+        });
+      authorizePrincipalForProcedure({
+        principal,
+        path: body.path,
+        projectId: requestedProjectId,
+        rawInput: body.input,
+      });
+    } else if (principal) {
+      authorizePrincipalForProcedure({
+        principal,
+        path: body.path,
+        projectId: requestedProjectId,
+        rawInput: body.input,
+      });
+    } else if (spec && spec.auth === 'token') {
+      // MF-04: Normalize legacy token-in-body into a verified Principal and run unified Hub authorization!
+      if (requestedProjectId !== input.hub.defaultProjectId) {
+        throw new ApiError(
+          'UNAUTHORIZED',
+          '跨项目访问旧版 RPC 必须携带有效的 Authorization Bearer 或 X-Session-Token 请求头。',
+        );
+      }
+      const bodyToken =
+        body.input &&
+        typeof body.input === 'object' &&
+        typeof (body.input as Record<string, unknown>).token === 'string'
+          ? ((body.input as Record<string, unknown>).token as string).trim()
+          : '';
+      if (!bodyToken) {
+        throw new ApiError('UNAUTHORIZED', '缺少有效的认证令牌。');
+      }
+      const synthReq = {
+        headers: { 'x-session-token': bodyToken },
+      } as unknown as IncomingMessage;
+      principal = authenticateRequestPrincipal({
+        request: synthReq,
+        hubDb: input.hub.hubDb,
+        legacySessionPath: input.sessionPath,
+        defaultProjectId: input.hub.defaultProjectId,
+      });
+      authorizePrincipalForProcedure({
+        principal,
+        path: body.path,
+        projectId: requestedProjectId,
+        rawInput: body.input,
+      });
+    } else if (spec && spec.auth === 'none') {
+      // MF-04: Deny any non-whitelisted anonymous read, any cross-project read, or non-loopback anonymous read!
+      if (
+        !ANONYMOUS_LOOPBACK_WHITELIST.has(body.path) ||
+        requestedProjectId !== input.hub.defaultProjectId
+      ) {
+        throw new ApiError(
+          'UNAUTHORIZED',
+          '读取项目数据必须携带有效的认证令牌。',
+        );
+      }
     }
 
-    const result = await dispatchApiCall(input.api, body.path, body.input);
+    // Route Hub-level procedures (hub.*, token.*, tool.*, failover.*) directly to HubManager
+    if (isHubLevelProcedure(body.path)) {
+      if (!spec) {
+        throw new ApiError('NOT_FOUND', `Unknown API procedure: ${body.path}`);
+      }
+      const parsed = spec.input.safeParse(body.input);
+      if (!parsed.success) {
+        throw new ApiError(
+          'BAD_REQUEST',
+          `Invalid input for ${body.path}: ${parsed.error.message}`,
+        );
+      }
+      if (!principal) {
+        throw new ApiError('UNAUTHORIZED', 'Hub 操作需要有效的认证令牌。');
+      }
+      const result = await input.hub.dispatchHubProcedure({
+        path: body.path,
+        rawInput: parsed.data,
+        principal,
+      });
+      writeJson(input.response, 200, { result: spec.output.parse(result) });
+      return;
+    }
+
+    const projectApi = await input.hub.getProjectApi(requestedProjectId);
+    // MF-20: Inject server-authenticated principalId into Diff review mutations/reads (never trust client principalId!)
+    let rpcInput = body.input;
+    if (
+      principal &&
+      (body.path === 'diff.listComments' ||
+        body.path === 'diff.createComment' ||
+        body.path === 'diff.updateComment' ||
+        body.path === 'diff.deleteComment' ||
+        body.path === 'diff.resolveComment' ||
+        body.path === 'diff.submitReview') &&
+      rpcInput &&
+      typeof rpcInput === 'object'
+    ) {
+      rpcInput = {
+        ...(rpcInput as Record<string, unknown>),
+        principalId: principal.id,
+      };
+    }
+    const result = await dispatchApiCall(projectApi, body.path, rpcInput);
     writeJson(input.response, 200, { result });
   } catch (error) {
     const code = error instanceof ApiError ? error.code : 'BAD_REQUEST';
     const status =
       code === 'UNAUTHORIZED'
         ? 401
-        : code === 'NOT_FOUND'
-          ? 404
-          : code === 'CONFLICT'
-            ? 409
-            : code === 'INTERNAL_ERROR'
-              ? 500
-              : 400;
+        : code === 'FORBIDDEN'
+          ? 403
+          : code === 'NOT_FOUND'
+            ? 404
+            : code === 'CONFLICT'
+              ? 409
+              : code === 'INTERNAL_ERROR'
+                ? 500
+                : 400;
     writeJson(input.response, status, {
       error: {
         code,
@@ -328,33 +495,74 @@ function matchSessionEventsPath(rawUrl: string | undefined): string | null {
   }
 }
 
+function attachSseLifecycleWatch(input: {
+  hub: HubManager;
+  principal: ReturnType<typeof authenticateRequestPrincipal>;
+  projectId: string;
+  sessionPath: string;
+  rawToken: string;
+  response: ServerResponse;
+}): () => void {
+  const initialFingerprint = input.hub.getProjectFingerprint(input.projectId);
+  const unregister = input.hub.registerSseStream(input.principal.id, input.response);
+  const revocationWatch = setInterval(() => {
+    const principalOk = isRequestPrincipalStillActive(
+      input.hub.hubDb,
+      input.principal,
+      input.sessionPath,
+      input.rawToken,
+    );
+    const projectOk = input.hub.isProjectStillValid(input.projectId, initialFingerprint);
+    if (!principalOk || !projectOk) {
+      input.hub.closePrincipalStreams(input.principal.id);
+    }
+  }, 5000);
+  if (typeof revocationWatch.unref === 'function') revocationWatch.unref();
+  const cleanup = () => {
+    clearInterval(revocationWatch);
+    unregister();
+  };
+  input.response.once('close', cleanup);
+  return cleanup;
+}
+
 async function handleSseRoute(input: {
-  api: ApiCaller;
+  hub: HubManager;
   request: IncomingMessage;
   response: ServerResponse;
   sessionPath: string;
   sessionId: string;
 }): Promise<void> {
-  // Only GET establishes a stream.
   if (input.request.method !== 'GET') {
     writeJson(input.response, 405, {
       error: { code: 'BAD_REQUEST', message: 'Only GET is supported' },
     });
     return;
   }
-  // Auth BEFORE opening the stream (design §3.1 step 1): same origin/Sec-Fetch
-  // guard as mutations, then the file-backed session token. Failures return a
-  // JSON error and never switch to text/event-stream.
+  const requestedProjectId =
+    (typeof input.request.headers['x-project-id'] === 'string' &&
+      input.request.headers['x-project-id'].trim()) ||
+    new URL(input.request.url ?? '', 'http://localhost').searchParams.get('projectId')?.trim() ||
+    input.hub.defaultProjectId;
+
+  const rawToken = extractHeaderToken(input.request);
+  let principal: ReturnType<typeof authenticateRequestPrincipal>;
   try {
     assertRequestAllowed(input.request);
-    const token = input.request.headers['x-session-token'];
-    assertSessionTokenFromFile(
-      input.sessionPath,
-      typeof token === 'string' ? token : '',
-    );
+    principal = authenticateRequestPrincipal({
+      request: input.request,
+      hubDb: input.hub.hubDb,
+      legacySessionPath: input.sessionPath,
+      defaultProjectId: input.hub.defaultProjectId,
+    });
+    authorizePrincipalForProcedure({
+      principal,
+      path: 'session.events',
+      projectId: requestedProjectId,
+    });
   } catch (error) {
     const code = error instanceof ApiError ? error.code : 'BAD_REQUEST';
-    const status = code === 'UNAUTHORIZED' ? 401 : 400;
+    const status = code === 'UNAUTHORIZED' ? 401 : code === 'FORBIDDEN' ? 403 : 400;
     writeJson(input.response, status, {
       error: {
         code,
@@ -364,23 +572,27 @@ async function handleSseRoute(input: {
     return;
   }
 
-  // Defense-in-depth (B1): handleSessionEventsSse cleans up and returns on
-  // replay errors rather than throwing, but the createServer callback is async
-  // and Node does not handle a rejected callback promise — a stray throw would
-  // become an unhandled rejection and crash the server. Guard it here too.
+  const cleanupWatch = attachSseLifecycleWatch({
+    hub: input.hub,
+    principal,
+    projectId: requestedProjectId,
+    sessionPath: input.sessionPath,
+    rawToken,
+    response: input.response,
+  });
+
   try {
+    const projectApi = await input.hub.getProjectApi(requestedProjectId);
     await handleSessionEventsSse({
       request: input.request,
       response: input.response,
       sessionId: input.sessionId,
-      sessions: input.api.sessions,
-      bus: input.api.bus,
-      scope: input.api[webProjectScope],
+      sessions: projectApi.sessions,
+      bus: projectApi.bus,
+      scope: projectApi[webProjectScope],
     });
   } catch (error) {
-    // Headers may already be sent (stream opened); just end the response. If
-    // the failure happened before the stream opened (e.g. getSession threw on a
-    // db error), surface a 500 rather than a misleading empty 200.
+    cleanupWatch();
     if (!input.response.headersSent) {
       if (error instanceof ApiError && error.code === 'NOT_FOUND') {
         writeJson(input.response, 404, { error: { code: error.code, message: error.message } });
@@ -416,7 +628,7 @@ function matchWorkspaceSummaryEventsPath(rawUrl: string | undefined): string | n
 }
 
 async function handleWorkspaceSummarySseRoute(input: {
-  api: ApiCaller;
+  hub: HubManager;
   request: IncomingMessage;
   response: ServerResponse;
   sessionPath: string;
@@ -429,16 +641,30 @@ async function handleWorkspaceSummarySseRoute(input: {
     return;
   }
 
+  const requestedProjectId =
+    (typeof input.request.headers['x-project-id'] === 'string' &&
+      input.request.headers['x-project-id'].trim()) ||
+    new URL(input.request.url ?? '', 'http://localhost').searchParams.get('projectId')?.trim() ||
+    input.hub.defaultProjectId;
+
+  const rawToken = extractHeaderToken(input.request);
+  let principal: ReturnType<typeof authenticateRequestPrincipal>;
   try {
     assertRequestAllowed(input.request);
-    const token = input.request.headers["x-session-token"];
-    assertSessionTokenFromFile(
-      input.sessionPath,
-      typeof token === "string" ? token : "",
-    );
+    principal = authenticateRequestPrincipal({
+      request: input.request,
+      hubDb: input.hub.hubDb,
+      legacySessionPath: input.sessionPath,
+      defaultProjectId: input.hub.defaultProjectId,
+    });
+    authorizePrincipalForProcedure({
+      principal,
+      path: 'session.list',
+      projectId: requestedProjectId,
+    });
   } catch (error) {
     const code = error instanceof ApiError ? error.code : "BAD_REQUEST";
-    const status = code === "UNAUTHORIZED" ? 401 : 400;
+    const status = code === "UNAUTHORIZED" ? 401 : code === "FORBIDDEN" ? 403 : 400;
     writeJson(input.response, status, {
       error: {
         code,
@@ -448,16 +674,27 @@ async function handleWorkspaceSummarySseRoute(input: {
     return;
   }
 
+  const cleanupWatch = attachSseLifecycleWatch({
+    hub: input.hub,
+    principal,
+    projectId: requestedProjectId,
+    sessionPath: input.sessionPath,
+    rawToken,
+    response: input.response,
+  });
+
   try {
+    const projectApi = await input.hub.getProjectApi(requestedProjectId);
     await handleWorkspaceSummarySse({
       request: input.request,
       response: input.response,
       workspaceId: input.workspaceId,
-      sessions: input.api.sessions,
-      bus: input.api.bus,
-      scope: input.api[webProjectScope],
+      sessions: projectApi.sessions,
+      bus: projectApi.bus,
+      scope: projectApi[webProjectScope],
     });
   } catch (error) {
+    cleanupWatch();
     if (!input.response.headersSent) {
       if (error instanceof ApiError && error.code === 'NOT_FOUND') {
         writeJson(input.response, 404, { error: { code: error.code, message: error.message } });

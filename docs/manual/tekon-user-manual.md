@@ -1280,3 +1280,31 @@ WantedBy=default.target
    - `workspace: none` 节点强制只读沙箱（Codex `--sandbox read-only`，Claude 禁用 `Edit/Write/NotebookEdit`）；上游 `worktree` 节点提升提交后，下游只读节点（如 `quick-dev` 评审）自动挂载 `sourceCommit` 的独立 detached 只读快照，不受主工作区未提交脏改动干扰。
 3. **执行回溯与审计链**：
    - 节点、动态规划、追问与外部交接的每次尝试均落盘脱敏 Prompt（`prompt.redacted.md`）与 `context-manifest.json`，并在 SQLite Schema v9 的 `execution_attempts` / `provider_invocations` / `blueprint_versions` 与 `audit_events` 哈希链中留档；Web 右侧上下文抽屉支持直接查看每次尝试的缓存命中率、费用、脱敏 Prompt 与审计链覆盖状态。
+
+### 13.8 M1a ADE 核心闭环：多项目 Hub、统一工具链、自动容灾、Code Diff 与并行 DAG（v0.44.0）
+
+1. **多项目 Hub 与作用域令牌（CLI + Web）**：
+   - 启动 `tekon ui` 即启用单进程本地 Hub（元数据库 `~/.tekon/hub/hub.sqlite`）。可通过 Web 左下角项目切换器或 CLI 管理纳管仓库与作用域令牌：
+     ```bash
+     tekon project list
+     tekon project add /path/to/repo --name my-app
+     tekon project remove <projectId>
+     tekon token list
+     tekon token create --label ci-reader --scopes read,operate --projects <projectId> --ttl-days 30
+     tekon token revoke <principalId>
+     ```
+   - 令牌吊销立即返回 `401` 并切断关联 SSE；逃生舱与高危设置固定要求 `ownerSessionOnly`。
+2. **统一 L1 工具链（Skills/MCP）与角色 Persona**：
+   - 全局工具锁文件位于 `~/.tekon/tools/tools.lock.json`，可通过 Web「设置 → 工具」或 CLI 统一维护：
+     ```bash
+     tekon skill list | add <path-or-url> | update <id> | remove <id>
+     tekon mcp list | add <id> --command <bin> [--arg=<val>] | remove <id>
+     tekon role save <id> --global
+     ```
+   - 角色 Persona 支持绑定专属 Skills/MCP 与备选模型链（`fallbacks`、`fallbackPolicy`、`maxCostMultiplier`）；内置 `architect` 角色与 `devflow` 模板开箱可用。
+3. **自动容灾与无损脏工作树重置**：
+   - 当主模型返回 429/503/限额或不可用时，熔断器按策略自动切换符合只读与成本约束的备选模型（Web 顶栏显示熔断状态横幅并支持手动重置）。
+   - 切换前自动执行脏工作树字节级严格 UTF-8 校验（保留 BOM 与 POSIX 权限位，遇二进制/软链/非 UTF-8 路径或人工接管改动 fail-closed 保留现场），脱敏归档后写入 `0o600` 本地无损恢复快照（`.recovery.local.json`）再安全重置。
+4. **Code Diff 行级批注打回、IDE/终端逃生舱与并行 DAG**：
+   - 在任务详情页可展开结构化 Code Diff 审阅器，对任意行添加草稿批注并原子提交返工（返工后行号自动迁移）；支持一键在本机 IDE/终端或 SSH 远程打开当前 worktree（人工修改受 `releaseLease`、`cleanupRun` 与 `tekon clean` 默认保护，显式覆写需 `--force`）。
+   - 模板节点支持通过 `dependsOn`、`writeScope` 与 `merge: true` 编排并行 `worktree` 波次与隔离 detached Fan-in 合并；发生冲突时暂停并保留人工解决现场，解决提交后在 Web 恢复合并。

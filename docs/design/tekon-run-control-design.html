@@ -1,9 +1,8 @@
 <!DOCTYPE html>
-
-<html lang="zh-CN"><head><meta charset="utf-8"/><meta content="width=device-width,initial-scale=1" name="viewport"/><title>Tekon Web 发起与运行控制设计</title><style>body{margin:0;background:#f5f4ef;color:#202b33;font:17px/1.8 system-ui,sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px 80px}h1,h2,h3{line-height:1.35}h1{border-bottom:3px solid #26756d;padding-bottom:20px}h2{margin-top:2.4em}a{color:#17635c;overflow-wrap:anywhere}code{background:#e8eae4;padding:2px 5px;font-size:.88em;overflow-wrap:anywhere}pre{overflow:auto;padding:16px;background:#e8eae4}table{border-collapse:collapse;display:block;overflow:auto}td,th{border:1px solid #bdc9c4;padding:10px;text-align:left;min-width:100px}blockquote{border-left:4px solid #26756d;margin:24px 0;padding:0 20px;color:#465b57}@media(max-width:480px){main{padding:24px 16px}body{font-size:16px}}@media print{body{background:white}main{max-width:none;padding:0}}footer{overflow-wrap:anywhere}</style></head><body><main><h1>Tekon Web 发起与运行控制设计</h1>
-<p>2026-12-29 · 适用 <code>v0.43.0</code>（当前版本以根 <code>package.json</code> 为准）· <a href="../README.md">文档总索引</a> · <a href="../product/tekon-current-product-scope.md">现行产品范围</a> · <a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a> · <a href="../technical/tekon-runtime-contract.md">运行时合同</a> · <a href="../manual/tekon-user-manual.md">操作手册</a></p>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="source-md" content="tekon-run-control-design.md"/><meta name="source-sha256" content="f5ab5f04b190315518d7127225a446e88381807b7899f45f2eb8247d1912f89a"/><title>Tekon Web 发起与运行控制设计</title><style>body{margin:0;background:#f5f4ef;color:#202b33;font:17px/1.8 system-ui,-apple-system,"Noto Sans CJK SC",sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px 80px}h1,h2,h3{line-height:1.35}h1{border-bottom:3px solid #26756d;padding-bottom:20px}h2{margin-top:2.4em}a{color:#17635c;overflow-wrap:anywhere}code{background:#e8eae4;padding:2px 5px;border-radius:4px;font-size:.88em;overflow-wrap:anywhere}pre{overflow:auto;padding:16px;background:#e8eae4;border-radius:8px}pre code{background:none;padding:0}table{border-collapse:collapse;display:block;overflow:auto;margin:16px 0}td,th{border:1px solid #bdc9c4;padding:10px;text-align:left;min-width:100px}th{background:#e9f1ee}blockquote{border-left:4px solid #26756d;margin:24px 0;padding:0 20px;color:#465b57}footer{margin-top:48px;padding-top:16px;border-top:1px solid #bdc9c4;font-size:13px;color:#5c6b70;overflow-wrap:anywhere}@media(max-width:480px){main{padding:24px 16px}body{font-size:16px}}@media print{body{background:white}main{max-width:none;padding:0}}</style></head><body><main><h1>Tekon Web 发起与运行控制设计</h1>
+<p>2026-12-29 · 适用 <code>v0.44.0</code>（当前版本以根 <code>package.json</code> 为准）· <a href="../README.md">文档总索引</a> · <a href="../product/tekon-current-product-scope.md">现行产品范围</a> · <a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a> · <a href="../technical/tekon-runtime-contract.md">运行时合同</a> · <a href="../manual/tekon-user-manual.md">操作手册</a></p>
 <h2>1. 页面与信息责任</h2>
-<p>Web 端以 <strong>Semi Design 浅色/深色双主题多 Agent 工作台</strong>为主入口（支持正常 760px / 宽 1080px / 全宽 100% 三档内容宽度、窄屏自动收窄零横溢、顶部默认收起可切换右侧竖向的进度轨、带品牌图标的本机 Agent 级联选择器、纯 React 安全 Markdown 渲染、文档/上下文右侧抽屉以及跨 Agent 外部交接卡片）。旧 <code>/sessions/*</code> 与 <code>/advanced/*</code> 路由平滑重定向至主工作台，底层同时保留全部受控交付、Approvals、Delivery、Config、Eval 能力；相同运行的控制共用 RunControls，Run/Session 恢复提示以同一服务端快照为准。</p>
+<p>Web 端以 <strong>Semi Design 浅色/深色双主题多项目 Hub 工作台</strong>为主入口（支持左下角多仓库切换与注册、正常 760px / 宽 1080px / 全宽 100% 三档内容宽度、窄屏自动收窄零横溢、顶部默认收起可切换右侧竖向的进度轨、带品牌图标的本机 Agent 级联选择器、5 页签设置面板 [工作流/角色/Agent/工具/令牌]、纯 React 安全 Markdown 渲染、截断 NDJSON 日志友好格式化、工作区 Code Diff 行级批注打回与 IDE/终端逃生舱、熔断器状态横幅以及跨 Agent 外部交接卡片）。旧 <code>/sessions/*</code> 与 <code>/advanced/*</code> 路由平滑重定向至主工作台，底层同时保留全部受控交付、Approvals、Delivery、Config、Eval 能力；相同运行的控制共用 RunControls，Run/Session 恢复提示以同一服务端快照为准。</p>
 <p>用户应能判断三件事：请求是否被受理、运行当前实际状态、下一步能做什么。按钮回执、领域状态和进程退出证据分别呈现，不用 Toast 推导执行已经开始或已停止。</p>
 <p>概览中的“失败检查”和“全部检查”合并为一张“检查结果”卡，每项检查只出现一次：失败项排在前面，已通过项随后列出。卡片保留失败摘要、通过计数和每项检查的证据与建议入口，方便先处理阻断项，再核对完整结果。</p>
 <h2>2. 发起与不确定结果</h2>
@@ -11,42 +10,13 @@
 <p>提交前写当前标签页的请求账本；请求发出后、受理结果返回前禁止重复提交。网络错误保留 Request ID，查询原请求或同意图重试；not-found 只表示本次查询未找到记录，不等于请求未受理，因此不更换 Request ID。只有明确另建任务时才生成新的 Request ID。已受理的回执不会被账本、查询或导航失败覆盖，始终提供“观察原会话/运行”；目录未就绪时显示已受理且尚未执行，给出修复后重试原请求的路径。</p>
 <p>凭据与 Provider 分开显示：凭据有效不等于 Provider 可执行。Provider 有检查时间、检查中/可用/不可用/失败与重试入口；失败后的旧时间不冒充本次成功。切换物理仓库/凭据作用域清除不属于当前上下文的展示。</p>
 <h2>3. 运行控制与反馈</h2>
-<table>
-<thead>
-<tr>
-<th>动作</th>
-<th>确认与成功反馈</th>
-<th>随后观察</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>暂停</td>
-<td>单次提交；“暂停请求已记录，活动步骤将在边界停下”</td>
-<td>当前步骤可能继续；查看原 Run 状态与节点进度</td>
-</tr>
-<tr>
-<td>恢复</td>
-<td>必要时先检查旧执行并确认旧 Job；“已受理恢复，请观察原运行”</td>
-<td>复用原 queued Job 或新代 Job 都只是受理；观察原 Run，勿另建任务</td>
-</tr>
-<tr>
-<td>取消</td>
-<td>点取消后 3 秒内再次点“确认取消？”；成功后反馈“取消已记录”</td>
-<td>取消已记录不代表受管理句柄全退出；已先 passed/failed 的运行保留原终态</td>
-</tr>
-<tr>
-<td>重试取消</td>
-<td>投递/观察待恢复时在原 Run/Session 保留入口</td>
-<td>重新查询持久状态和退出证据，不制造新 Run</td>
-</tr>
-<tr>
-<td>审批后恢复</td>
-<td>展示证据与人工批准</td>
-<td>可分别出现“审批已记录、运行尚未恢复”，继续处理原运行</td>
-</tr>
-</tbody>
-</table>
+<table><thead><tr><th>动作</th><th>确认与成功反馈</th><th>随后观察</th></tr></thead><tbody>
+<tr><td>暂停</td><td>单次提交；“暂停请求已记录，活动步骤将在边界停下”</td><td>当前步骤可能继续；查看原 Run 状态与节点进度</td></tr>
+<tr><td>恢复</td><td>必要时先检查旧执行并确认旧 Job；“已受理恢复，请观察原运行”</td><td>复用原 queued Job 或新代 Job 都只是受理；观察原 Run，勿另建任务</td></tr>
+<tr><td>取消</td><td>点取消后 3 秒内再次点“确认取消？”；成功后反馈“取消已记录”</td><td>取消已记录不代表受管理句柄全退出；已先 passed/failed 的运行保留原终态</td></tr>
+<tr><td>重试取消</td><td>投递/观察待恢复时在原 Run/Session 保留入口</td><td>重新查询持久状态和退出证据，不制造新 Run</td></tr>
+<tr><td>审批后恢复</td><td>展示证据与人工批准</td><td>可分别出现“审批已记录、运行尚未恢复”，继续处理原运行</td></tr>
+</tbody></table>
 <p>初始排队任务被暂停后，若恢复发生在 Job 被认领之前，可沿用原 Job；若暂停期间 Job 已排空，恢复时创建新的执行 Job。界面不承诺具体 Job 是否已开始，事务竞争由服务端决定。已存在活动 Job、终态竞争、未确认退出或过期确认都显示真实反馈，不显示成功提示替代错误。</p>
 <p>恢复确认绑定服务端快照中的 previousJobId；刷新后若出现新一代 Job，必须重新检查并确认该 Job。没有历史 Job 的情况由服务端表达，不由浏览器猜测。人工确认仅记录检查行为，物理退出证据仍以管理句柄为范围。</p>
 <h2>4. 观察、错误与可访问性</h2>
@@ -56,6 +26,5 @@
 <p>主要验证视口为 320/390/768/1440px，另检查 600/601/769px 断点边界；覆盖上述主要页面、错误/请求中/终态/确认状态、取消二次确认及恢复跳转，检查横溢、裁切、重叠和键盘操作。几何检查同时验证文本自身与卡片边界，不能仅用整页宽度判断内部裁切；截图禁用入场动画以捕获稳定通知。几何检查需结合截图人工查看；这些要求不是已经完成的验收结论，也不替代真实读屏、跨浏览器或其他 OS 验证。</p>
 <p>证据链接进入实际内容：产物打开 Artifacts 对应记录，门禁日志打开 Gates 对应门禁，审计事件打开 Audit 对应事件，PR 正文、交付包和差异打开 Delivery 对应章节。导航保留当前标签页的认证上下文，并将焦点和视口移到目标。目标不存在、读取失败或被筛选隐藏时说明原因，不能只改变 URL 就表示已找到证据；普通刷新不反复抢走焦点。</p>
 <h2>5. 演进边界</h2>
-<p>本设计沿用现有服务端领域状态、Job 机制与会话鉴权 RPC，不新增并行取消状态体系。后续面向标准 ADE 的工作区 Code Diff 审阅器（含行级批注打回）、一键 IDE/终端逃生舱（<code>M1a</code>）、响应式移动 PWA / IM 随身控制面（<code>M1b</code>）与运行中流式 steer（<code>M3</code>）见 <a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a>。历史原型与旧 Web 架构草案已归并并移出工作树，需要时从 Git 历史检索。</p>
-<p>本设计的验证入口是<a href="../reviews/current.md">正式审阅索引</a>：v0.41–v0.43 真实工作台验收以及 R26/R27 视口与交互证据可从索引进入。视口与键盘要求描述应验证的行为，不代表每个浏览器、读屏、操作系统或生产负载已通过验收。</p>
-<footer>Markdown SHA-256: 88f9eec9fc231f3bed24c3f5dd088290f41a50012d3e74cc7da24010d84b561f</footer></main></body></html>
+<p>本设计沿用现有服务端领域状态、Job 机制与统一 Principal 鉴权 RPC，不新增并行取消状态体系。M1a 已落地多项目切换、Code Diff 行级批注打回、IDE/终端逃生舱、熔断横幅与工具/令牌管理界面；后续响应式移动 PWA / IM 随身控制面（<code>M1b</code>）、跨设备 Worker 视图（<code>M2</code>）与运行中流式 steer（<code>M3</code>）见 <a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a>。历史原型与旧 Web 架构草案已归并并移出工作树，需要时从 Git 历史检索。</p>
+<p>本设计的验证入口是<a href="../reviews/current.md">正式审阅索引</a>：v0.41–v0.44 真实工作台验收以及 R26/R27 视口与交互证据可从索引进入。视口与键盘要求描述应验证的行为，不代表每个浏览器、读屏、操作系统或生产负载已通过验收。</p><footer>Source: tekon-run-control-design.md · SHA-256: <code>f5ab5f04b190315518d7127225a446e88381807b7899f45f2eb8247d1912f89a</code></footer></main></body></html>

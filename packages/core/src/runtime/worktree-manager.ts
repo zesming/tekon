@@ -1,5 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, sep } from 'node:path';
 
@@ -40,7 +41,10 @@ export interface WorktreeManager {
     leaseId: string;
     branchName?: string;
   }): Promise<string>;
-  releaseLease(leaseId: string): Promise<void>;
+  releaseLease(
+    leaseId: string,
+    options?: { force?: boolean },
+  ): Promise<void>;
   /**
    * Creates a temporary detached read-only worktree checked out at `commitSha`
    * under `.tekon/worktrees/<runId>/ro-*`, so downstream `workspace: none` nodes
@@ -74,6 +78,37 @@ export interface RunCleanupResult {
   deletedBranches: string[];
   missingBranches: string[];
   failures: Array<{ step: 'worktree' | 'prune' | 'branch-list' | 'branch'; target: string; message: string }>;
+}
+
+/**
+ * MF-13: Shared fail-closed dirty worktree detector used by BOTH `releaseLease` and `cleanupRun`.
+ * Explicitly passes `--porcelain=v1 -uall -z` so `status.showUntrackedFiles=no` cannot hide
+ * untracked human files, and parses NUL tokens without `.trim()` so XY status columns never shift.
+ */
+function isWorktreeDirtyForCleanup(worktreePath: string): boolean {
+  try {
+    const statusBuf = execFileSync('git', ['status', '--porcelain=v1', '-uall', '-z'], {
+      cwd: worktreePath,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const entries = statusBuf.toString('utf8').split('\0');
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry) continue;
+      const xy = entry.slice(0, 2);
+      const pathPart = entry.slice(3);
+      if (xy[0] === 'R' || xy[0] === 'C') {
+        i += 1;
+      }
+      if (pathPart && pathPart !== '.tekon' && !pathPart.startsWith('.tekon/')) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    // Fail-closed: cannot prove worktree is clean -> preserve it!
+    return true;
+  }
 }
 
 export function createWorktreeManager(options: {
@@ -248,12 +283,18 @@ export function createWorktreeManager(options: {
       return branchName;
     },
 
-    async releaseLease(leaseId) {
+    async releaseLease(leaseId, releaseOpts) {
       const lease = await options.repositories.getWorktreeLease(leaseId);
       if (!lease) {
         throw new Error(`unknown worktree lease: ${leaseId}`);
       }
       assertManagedWorktreePath(lease.repoPath, lease.worktreePath);
+      // MF-13: Protect dirty worktrees by DEFAULT using shared `-uall -z` detector!
+      if (!releaseOpts?.force && existsSync(lease.worktreePath)) {
+        if (isWorktreeDirtyForCleanup(lease.worktreePath)) {
+          return;
+        }
+      }
       await runGit(options.gateway, {
         repoPath: lease.repoPath,
         runId: lease.runId,
@@ -336,10 +377,17 @@ export function createWorktreeManager(options: {
       // A branch stays while a worktree that checks it out could not be removed.
       const keptBranches = new Set<string>();
 
+      const deliveryRef = `refs/heads/${deliveryBranchName(runSegment)}`;
       for (const lease of leases.filter((item) => !item.releasedAt)) {
         try {
           assertManagedWorktreePath(lease.repoPath, lease.worktreePath);
           if (existsSync(lease.worktreePath)) {
+            // MF-13: Reuse the exact same `-uall -z` dirty detector as releaseLease so
+            // `status.showUntrackedFiles=no` can NEVER hide human edits from cleanupRun!
+            if (isWorktreeDirtyForCleanup(lease.worktreePath)) {
+              keptBranches.add(lease.branchName);
+              continue;
+            }
             await runGit(options.gateway, {
               repoPath: root,
               runId: runSegment,
@@ -371,6 +419,19 @@ export function createWorktreeManager(options: {
         return result;
       }
       const prefix = `tekon/${runSegment}/`;
+      const leaseByBranch = new Map(leases.map((l) => [l.branchName, l]));
+      let deliveryRefExists = false;
+      try {
+        await runGit(options.gateway, {
+          repoPath: root,
+          runId: runSegment,
+          args: ['rev-parse', '--verify', deliveryRef],
+        });
+        deliveryRefExists = true;
+      } catch {
+        deliveryRefExists = false;
+      }
+
       for (const branchName of [...new Set(leases.map((lease) => lease.branchName))]) {
         if (keptBranches.has(branchName)) continue;
         try {
@@ -380,6 +441,31 @@ export function createWorktreeManager(options: {
           assertSafeBranchRef(branchName);
           if (!existing.has(branchName)) {
             result.missingBranches.push(branchName);
+            continue;
+          }
+          // MF-13: Fail-closed protection against deleting branches with unpromoted commits!
+          // Never delete if rev-list fails or if commits exist ahead of deliveryRef (or baseHead when deliveryRef absent).
+          let safeToDeleteBranch = false;
+          const compareBase = deliveryRefExists
+            ? deliveryRef
+            : leaseByBranch.get(branchName)?.baseHead ?? null;
+          if (compareBase) {
+            try {
+              const aheadCount = (
+                await runGit(options.gateway, {
+                  repoPath: root,
+                  runId: runSegment,
+                  args: ['rev-list', '--count', `${compareBase}..${branchName}`],
+                })
+              ).trim();
+              if (/^\d+$/u.test(aheadCount) && Number(aheadCount) === 0) {
+                safeToDeleteBranch = true;
+              }
+            } catch {
+              safeToDeleteBranch = false;
+            }
+          }
+          if (!safeToDeleteBranch) {
             continue;
           }
           await runGit(options.gateway, {
@@ -676,4 +762,276 @@ function assertManagedWorktreePath(
       `refusing to remove unmanaged worktree path: ${worktreePath}`,
     );
   }
+}
+
+export interface ArchiveAndResetResult {
+  wasDirty: boolean;
+  archivedDiffPath?: string;
+  archivedDiffSha256?: string;
+  truncated?: boolean;
+}
+
+const MAX_FAILURE_DIFF_ARCHIVE_BYTES = 2 * 1024 * 1024;
+
+/**
+ * Fail-closed dirty worktree archive + clean reset for M1a model failover (C-03):
+ * 1. Verifies managed worktree path & checks human-edit digest protection.
+ * 2. Captures tracked + staged + untracked files, redacts secrets, and writes
+ *    atomically BEFORE any destructive Git reset.
+ * 3. Refuses reset if archive write fails, human edits exist, or untracked binary
+ *    cannot be safely archived without data loss.
+ * 4. Executes `git reset --hard <baseHead>` + `git clean -fd --exclude=.tekon`
+ *    (preserving gitignored dependency caches like node_modules) and re-verifies clean state.
+ */
+export function archiveAndResetDirtyWorktree(options: {
+  repoPath: string;
+  worktreePath: string;
+  baseHead: string;
+  archiveOutputPath: string;
+  openedTreeDigest?: string | null;
+  humanTouched?: boolean;
+  computeDigest: (wtPath: string) => string;
+  redact: (text: string) => string;
+  writeAtomic: (path: string, content: string) => void;
+  sha256: (text: string) => string;
+  execGit: (cwd: string, args: string[]) => string;
+  readFileBuf: (absPath: string) => Buffer;
+}): ArchiveAndResetResult {
+  assertManagedWorktreePath(options.repoPath, options.worktreePath);
+
+  if (options.humanTouched) {
+    throw new Error(
+      'HUMAN_EDITS_PRESENT: 检测到人工接管修改，已禁止容灾自动重置并保留工作树现场。',
+    );
+  }
+  if (options.openedTreeDigest) {
+    const currentDigest = options.computeDigest(options.worktreePath);
+    if (currentDigest !== options.openedTreeDigest) {
+      throw new Error(
+        'HUMAN_EDITS_PRESENT: 逃生舱打开后工作区内容发生变化，已禁止容灾自动重置并保留现场。',
+      );
+    }
+  }
+
+  const headSha = options.execGit(options.worktreePath, ['rev-parse', 'HEAD']).trim();
+  // MF-12: Strict UTF-8 decoder with ignoreBOM: true for BOTH status path bytes AND diff/file contents
+  // so non-UTF-8 POSIX filenames (e.g. 0xFF + ".txt") fail closed instead of colliding via U+FFFD!
+  const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  const decodeStrictStatusTokens = (): string[] => {
+    const rawBuf = execFileSync('git', ['status', '--porcelain=v1', '-uall', '-z'], {
+      cwd: options.worktreePath,
+      maxBuffer: MAX_FAILURE_DIFF_ARCHIVE_BYTES * 2,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const out: string[] = [];
+    let start = 0;
+    for (let i = 0; i <= rawBuf.length; i++) {
+      if (i === rawBuf.length || rawBuf[i] === 0) {
+        if (i > start) {
+          const slice = rawBuf.subarray(start, i);
+          let token: string;
+          try {
+            token = strictUtf8Decoder.decode(slice);
+          } catch {
+            throw new Error(
+              'FAILURE_DIFF_BINARY_PRESENT: 工作区包含非 UTF-8 编码文件路径，无法无损归档，已禁止自动重置并保留现场。',
+            );
+          }
+          const pathPart = token.slice(3);
+          if (pathPart !== '.tekon' && !pathPart.startsWith('.tekon/')) {
+            out.push(token);
+          }
+        }
+        start = i + 1;
+      }
+    }
+    return out;
+  };
+  const tokens = decodeStrictStatusTokens();
+
+  const isDirty = headSha !== options.baseHead || tokens.length > 0;
+  if (!isDirty) {
+    return { wasDirty: false };
+  }
+
+  // Build redacted diff archive BEFORE any reset
+  const parts: string[] = [
+    `# Tekon Failover Pre-Reset Diff Snapshot`,
+    `# baseHead: ${options.baseHead}`,
+    `# headBeforeReset: ${headSha}`,
+    '',
+  ];
+
+  const readStrictGitDiff = (diffArgs: string[], label: string): string => {
+    let rawBuf: Buffer;
+    try {
+      rawBuf = execFileSync('git', diffArgs, {
+        cwd: options.worktreePath,
+        maxBuffer: MAX_FAILURE_DIFF_ARCHIVE_BYTES * 2,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      throw new Error(
+        `FAILURE_DIFF_ARCHIVE_EXCEEDED: 读取 ${label} 失败或超出归档上限，已禁止自动重置：${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (rawBuf.includes(0)) {
+      throw new Error(
+        `FAILURE_DIFF_BINARY_PRESENT: ${label} 包含二进制字节，无法无损归档，已禁止自动重置并保留现场。`,
+      );
+    }
+    try {
+      return strictUtf8Decoder.decode(rawBuf);
+    } catch {
+      throw new Error(
+        `FAILURE_DIFF_BINARY_PRESENT: ${label} 包含非 UTF-8 字节序列，无法无损归档，已禁止自动重置并保留现场。`,
+      );
+    }
+  };
+
+  if (headSha !== options.baseHead) {
+    const committedNumstat = options.execGit(options.worktreePath, [
+      'diff',
+      '--numstat',
+      `${options.baseHead}..HEAD`,
+    ]);
+    if (/^-\t-\t/mu.test(committedNumstat)) {
+      throw new Error(
+        'FAILURE_DIFF_BINARY_PRESENT: 已提交失败现场包含二进制变更，无法无损归档为文本补丁，已禁止自动重置并保留工作树。',
+      );
+    }
+    const committedDiff = readStrictGitDiff(
+      ['diff', `${options.baseHead}..HEAD`],
+      '已提交变更 (baseHead..HEAD)',
+    );
+    if (committedDiff.trim()) {
+      parts.push('## Committed Changes (baseHead..HEAD)', committedDiff);
+    }
+  }
+
+  // MF-12: Capture staged (--cached) and unstaged diffs separately & fail closed on ANY binary or non-UTF-8 file!
+  const stagedNumstat = options.execGit(options.worktreePath, ['diff', '--cached', '--numstat']);
+  const unstagedNumstat = options.execGit(options.worktreePath, ['diff', '--numstat']);
+  if (/^-\t-\t/mu.test(stagedNumstat) || /^-\t-\t/mu.test(unstagedNumstat)) {
+    throw new Error(
+      'FAILURE_DIFF_BINARY_PRESENT: 工作区或暂存区包含二进制文件变更，无法无损归档，已禁止自动重置并保留现场。',
+    );
+  }
+  const stagedDiff = readStrictGitDiff(['diff', '--cached'], '暂存区变更 (--cached)');
+  if (stagedDiff.trim()) {
+    parts.push('## Staged Changes (Index)', stagedDiff);
+  }
+  const unstagedDiff = readStrictGitDiff(['diff'], '工作区未暂存变更');
+  if (unstagedDiff.trim()) {
+    parts.push('## Unstaged Working Tree Changes', unstagedDiff);
+  }
+
+  const untracked = tokens
+    .filter((t) => t.startsWith('?? '))
+    .map((t) => t.slice(3))
+    .filter(Boolean);
+
+  const losslessUntracked: Array<{ path: string; mode: string; base64: string }> = [];
+  if (untracked.length > 0) {
+    parts.push('## Untracked Files');
+    for (const rel of untracked) {
+      const abs = resolve(options.worktreePath, rel);
+      // MF-12: Reject symlinks, non-regular files, binary files, and non-UTF-8 content fail-closed!
+      const st = lstatSync(abs);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(
+          `FAILURE_DIFF_BINARY_PRESENT: 未跟踪特殊文件/符号链接 '${rel}' 无法无损归档，已禁止自动重置并保留现场。`,
+        );
+      }
+      const buf = options.readFileBuf(abs);
+      if (buf.includes(0)) {
+        throw new Error(
+          `FAILURE_DIFF_BINARY_PRESENT: 未跟踪二进制文件 '${rel}' (${buf.byteLength} 字节) 无法无损归档，已禁止自动重置并保留现场。`,
+        );
+      }
+      let decoded: string;
+      try {
+        decoded = strictUtf8Decoder.decode(buf);
+      } catch {
+        throw new Error(
+          `FAILURE_DIFF_BINARY_PRESENT: 未跟踪非 UTF-8 文件 '${rel}' 无法无损归档，已禁止自动重置并保留现场。`,
+        );
+      }
+      const modeStr = (st.mode & 0o777).toString(8).padStart(4, '0');
+      losslessUntracked.push({ path: rel, mode: modeStr, base64: buf.toString('base64') });
+      parts.push(`--- /dev/null\n+++ b/${rel} (mode ${modeStr})\n${decoded}`);
+    }
+  }
+
+  const rawPatch = parts.join('\n');
+  const redacted = options.redact(rawPatch);
+  const totalBytes = Buffer.byteLength(redacted, 'utf8');
+  if (totalBytes > MAX_FAILURE_DIFF_ARCHIVE_BYTES) {
+    // Fail-closed per C-03: never silently discard unarchivable state over 2 MiB
+    throw new Error(
+      `FAILURE_DIFF_ARCHIVE_EXCEEDED: 失败现场大小（${totalBytes} 字节）超出 2 MiB 归档上限，为防数据丢失已暂停自动重置，请人工检查工作树。`,
+    );
+  }
+
+  // MF-12: Persist lossless local recovery bundle (0o600, exact bytes + POSIX modes + unredacted patch)
+  // before any destructive reset whenever secrets were redacted or untracked files exist!
+  if (redacted !== rawPatch || losslessUntracked.length > 0) {
+    const rawRecoveryPath = options.archiveOutputPath.replace(
+      /\.redacted\.patch$/u,
+      '.recovery.local.json',
+    );
+    const targetRecoveryPath =
+      rawRecoveryPath !== options.archiveOutputPath
+        ? rawRecoveryPath
+        : `${options.archiveOutputPath}.recovery.local.json`;
+    options.writeAtomic(
+      targetRecoveryPath,
+      JSON.stringify(
+        {
+          baseHead: options.baseHead,
+          headBeforeReset: headSha,
+          rawPatch,
+          untrackedFiles: losslessUntracked,
+        },
+        null,
+        2,
+      ),
+    );
+    try {
+      chmodSync(targetRecoveryPath, 0o600);
+    } catch {
+      // best-effort permission tighten
+    }
+  }
+
+  // Atomic write — if this throws, reset NEVER runs!
+  options.writeAtomic(options.archiveOutputPath, redacted);
+  const digest = options.sha256(redacted);
+
+  // Safe clean reset preserving gitignored caches (no -x)
+  options.execGit(options.worktreePath, ['reset', '--hard', options.baseHead]);
+  options.execGit(options.worktreePath, [
+    'clean',
+    '-fd',
+    '--exclude=.tekon',
+  ]);
+
+  // Post-reset verification
+  const afterHead = options.execGit(options.worktreePath, ['rev-parse', 'HEAD']).trim();
+  const afterStatus = options
+    .execGit(options.worktreePath, ['status', '--porcelain=v1', '-uall', '-z'])
+    .split('\0')
+    .filter((t) => Boolean(t) && !t.slice(3).startsWith('.tekon/'));
+  if (afterHead !== options.baseHead || afterStatus.length > 0) {
+    throw new Error(
+      `WORKTREE_RESET_VERIFICATION_FAILED: 重置后工作树状态未回到预期基点 ${options.baseHead}。`,
+    );
+  }
+
+  return {
+    wasDirty: true,
+    archivedDiffPath: options.archiveOutputPath,
+    archivedDiffSha256: digest,
+    truncated: false,
+  };
 }

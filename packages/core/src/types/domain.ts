@@ -26,6 +26,7 @@ export type BuiltInRoleId = (typeof BUILT_IN_ROLE_IDS)[number];
 export const GENERAL_ROLE_IDS = [
   'explorer',
   'designer',
+  'architect',
   'reviewer',
   'coder',
   'orchestrator',
@@ -45,6 +46,8 @@ export const workflowPauseReasonSchema = z.enum([
   'confirm_checkpoint',
   'blueprint_review',
   'awaiting_external',
+  'merge_conflict',
+  'fallback_choice',
 ]);
 export type WorkflowPauseReason = z.infer<typeof workflowPauseReasonSchema>;
 

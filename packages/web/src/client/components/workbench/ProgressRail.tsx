@@ -66,7 +66,7 @@ export function TopDotLineRail({
                 >
                   <span className={`wb-node-dot wb-nd-${s.state}`} aria-hidden="true" />
                   <AgentIcon agentId={display.iconAgentId} size="sm" />
-                  <span>{s.name.slice(0, 6)}</span>
+                  <span className="wb-dl-name">{s.name}</span>
                 </button>
                 {next ? (
                   <div className={`wb-dl-edge ${s.state === 'passed' ? 'done' : ''}`}>

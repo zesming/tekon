@@ -1,4 +1,6 @@
-import { existsSync, lstatSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import {
   basename,
   isAbsolute,
@@ -159,6 +161,9 @@ export function createCodexAdapter(
     async runAgent(input) {
       const startedAt = Date.now();
       const manifestPath = join(input.outputDir, 'artifact-manifest.json');
+      const mcpEnvExtra: Record<string, string> = {};
+      let isolatedCodexHome: string | undefined;
+
       const executeOnce = async (
         resumeThreadId?: string,
         promptOverride?: string,
@@ -188,6 +193,8 @@ export function createCodexAdapter(
           envMode: 'exact',
           env: {
             ...buildCodexProviderEnv(process.env, config.passthroughEnv),
+            ...mcpEnvExtra,
+            ...(isolatedCodexHome ? { CODEX_HOME: isolatedCodexHome } : {}),
             TEKON_OUTPUT_DIR: input.outputDir,
             TEKON_ARTIFACT_MANIFEST: manifestPath,
             TEKON_RUN_ID: input.runContext.runId,
@@ -203,36 +210,80 @@ export function createCodexAdapter(
       };
 
       let sessionResumeFallback = false;
-      let { command, result } = await executeOnce(input.resumeThreadId);
+      let command: ReturnType<typeof buildCodexCommand>;
+      let result: Awaited<ReturnType<typeof gateway.run>>;
+      let parsedStdout: ReturnType<typeof parseProviderStdout> | undefined;
 
-      let parsedStdout =
-        result.status === 'executed'
-          ? parseProviderStdout('codex', result.stdoutPath)
-          : undefined;
+      try {
+        // MF-08: Create isolated CODEX_HOME in private OS temp (0o700) outside project/artifact outputDir
+        // inside try/finally so auth material never lands in artifact archives and is always cleaned up.
+        if (input.mountedMcps && input.mountedMcps.length > 0) {
+          isolatedCodexHome = mkdtempSync(join(tmpdir(), `tekon-codex-home-${randomUUID().slice(0, 6)}-`));
+          chmodSync(isolatedCodexHome, 0o700);
+          const hostCodexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
+          const hostAuthPath = join(hostCodexHome, 'auth.json');
+          if (existsSync(hostAuthPath)) {
+            const targetAuth = join(isolatedCodexHome, 'auth.json');
+            copyFileSync(hostAuthPath, targetAuth);
+            chmodSync(targetAuth, 0o600);
+          }
+          const tomlLines: string[] = [];
+          for (const srv of input.mountedMcps) {
+            tomlLines.push(`[mcp_servers.${JSON.stringify(srv.id)}]`);
+            tomlLines.push(`command = ${JSON.stringify(srv.command)}`);
+            tomlLines.push(`args = [${srv.args.map((a) => JSON.stringify(a)).join(', ')}]`);
+            tomlLines.push('');
+            for (const envName of srv.envNames) {
+              const val = process.env[envName];
+              if (val !== undefined) mcpEnvExtra[envName] = val;
+            }
+          }
+          writeFileSync(
+            join(isolatedCodexHome, 'config.toml'),
+            tomlLines.join('\n'),
+            { encoding: 'utf8', mode: 0o600 },
+          );
+        }
 
-      // T3 + MF-05: Only fall back to stateless invocation when the failure
-      // explicitly indicates a missing/expired session/thread from stderr or
-      // structured protocolError (covering exit-0 protocol errors too).
-      if (
-        input.resumeThreadId &&
-        !input.signal?.aborted &&
-        result.status === 'executed' &&
-        !result.timedOut &&
-        (result.exitCode !== 0 || Boolean(parsedStdout?.protocolError)) &&
-        isSessionNotFoundFailure(
-          readTail(result.stderrPath) ?? '',
-          parsedStdout?.protocolError,
-        )
-      ) {
-        sessionResumeFallback = true;
-        ({ command, result } = await executeOnce(
-          undefined,
-          input.fallbackPrompt ?? input.prompt,
-        ));
+        ({ command, result } = await executeOnce(input.resumeThreadId));
+
         parsedStdout =
           result.status === 'executed'
             ? parseProviderStdout('codex', result.stdoutPath)
             : undefined;
+
+        // T3 + MF-05: Only fall back to stateless invocation when the failure
+        // explicitly indicates a missing/expired session/thread from stderr or
+        // structured protocolError (covering exit-0 protocol errors too).
+        if (
+          input.resumeThreadId &&
+          !input.signal?.aborted &&
+          result.status === 'executed' &&
+          !result.timedOut &&
+          (result.exitCode !== 0 || Boolean(parsedStdout?.protocolError)) &&
+          isSessionNotFoundFailure(
+            readTail(result.stderrPath) ?? '',
+            parsedStdout?.protocolError,
+          )
+        ) {
+          sessionResumeFallback = true;
+          ({ command, result } = await executeOnce(
+            undefined,
+            input.fallbackPrompt ?? input.prompt,
+          ));
+          parsedStdout =
+            result.status === 'executed'
+              ? parseProviderStdout('codex', result.stdoutPath)
+              : undefined;
+        }
+      } finally {
+        if (isolatedCodexHome && existsSync(isolatedCodexHome)) {
+          try {
+            rmSync(isolatedCodexHome, { recursive: true, force: true });
+          } catch {
+            // Best-effort cleanup
+          }
+        }
       }
 
       if (result.status !== 'executed') {

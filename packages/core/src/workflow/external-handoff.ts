@@ -937,6 +937,26 @@ export function createExternalHandoffManager(options: {
         );
       }
 
+      const verifiedDoc = input.documentContent?.trim();
+      // MF-18: Strip any caller-supplied reserved `__verified*` keys from `input.result`
+      // so callers can never smuggle unverified fields into crash-recovery metadata!
+      const sanitizedUserResult: Record<string, unknown> = {};
+      if (input.result) {
+        for (const [k, v] of Object.entries(input.result)) {
+          if (!k.startsWith('__verified')) {
+            sanitizedUserResult[k] = v;
+          }
+        }
+      }
+      // MF-18: Pre-allocate a deterministic, task-scoped artifact ID at submission time so
+      // writeArtifact() + crash-recovery replays are 100% idempotent with zero clock dependency
+      // and zero two-step write-back window!
+      const persistedResult: Record<string, unknown> = {
+        ...sanitizedUserResult,
+        __verifiedArtifactId: `artifact_ext_${row.id}`,
+        __verifiedHasDocumentContent: Boolean(verifiedDoc),
+        ...(verifiedDoc ? { __verifiedDocumentContent: verifiedDoc } : {}),
+      };
       const submittedAt = nowFn().toISOString();
       await writeQueue.enqueue(() => {
         const info = db
@@ -955,7 +975,7 @@ export function createExternalHandoffManager(options: {
             input.executorIdentity?.trim() || 'external-agent',
             input.idempotencyKey ?? null,
             summary,
-            input.result ? JSON.stringify(input.result) : null,
+            persistedResult ? JSON.stringify(persistedResult) : null,
             submittedAt,
             submittedAt,
             row.id,

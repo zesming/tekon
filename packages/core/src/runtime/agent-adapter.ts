@@ -1,5 +1,6 @@
 import type { ArtifactStore } from '../artifact/store.js';
 import { redactSecrets } from '../security/secrets.js';
+import type { TrustedMcpEntry } from '../tools/mcp-registry.js';
 import type {
   AgentAdapterConfig,
   CommandPolicy,
@@ -75,6 +76,8 @@ export interface AgentRunInput {
   allowGeneralFallback?: boolean;
   /** 当节点 workspace='none' 时强制启用只读沙箱（Codex --sandbox read-only / Claude 禁用写工具）。 */
   readOnlyWorkspace?: boolean;
+  /** M1a (D2): 受控动态挂载的受信 MCP 服务器清单（已通过信任表与只读安全校验）。 */
+  mountedMcps?: TrustedMcpEntry[];
 }
 
 /**
@@ -88,6 +91,10 @@ export type AgentRunDiagnosticCode =
   | 'artifact-manifest-invalid-json'
   | 'artifact-manifest-schema-invalid'
   | 'artifact-manifest-invalid-path'
+  | 'rate-limited'
+  | 'provider-unavailable'
+  | 'network-unreachable'
+  | 'model-unavailable'
   | 'artifact-manifest-unreadable'
   | 'artifact-file-missing'
   | 'artifact-file-invalid-json'

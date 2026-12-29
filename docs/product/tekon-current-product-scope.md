@@ -1,6 +1,6 @@
 # Tekon 现行产品范围
 
-2026-12-29 · 适用 `v0.43.0`，当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [用户手册](../manual/tekon-user-manual.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [ADE 产品蓝图](tekon-ade-product-blueprint.md)
+2026-12-29 · 适用 `v0.44.0`，当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [用户手册](../manual/tekon-user-manual.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [ADE 产品蓝图](tekon-ade-product-blueprint.md)
 
 > 本文只记录已落地、有代码与验收证据支撑的能力和当前未开放项。Tekon 的长期定位（跨设备、跨 Agent 的多角色工作流 ADE）、分期路线与目标对象模型见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)，蓝图中的规划项不构成当前能力承诺。
 
@@ -8,15 +8,18 @@
 
 Tekon 面向需要把研发需求推进到可审阅交付材料的仓库维护者。用户提出目标、确认计划与风险，Tekon 按工作流把任务拆给不同角色，并为每个节点选择本机已安装的 Agent（Claude Code、Codex、Antigravity `agy` 等）执行；节点在隔离 worktree 或只读快照中运行，Tekon 收集 Artifact、Gate、交接文档、Audit、diff 和 PR 准备包。用户依据证据决定是否创建 PR、合入和上线。
 
-适合边界清楚、能用仓库命令验证的小功能、缺陷修复、测试、文档和调研任务。需求不清晰时先塑形和批准需求卡；命令画像不完整时先确认检查如何执行。它是**本地、单项目**工作台：一个 `tekon ui` 进程服务一个仓库，Web 默认只绑定回环地址，当前不提供远程多租户服务、移动端或 IM 入口。
+适合边界清楚、能用仓库命令验证的功能开发、缺陷修复、测试、文档和调研任务。需求不清晰时先塑形和批准需求卡；命令画像不完整时先确认检查如何执行。自 `v0.44.0`（M1a）起，单个 `tekon ui` 进程升级为**本地多项目 Hub**（默认仅绑定 `127.0.0.1`），支持在统一控制面内切换多个 Git 仓库并按作用域令牌鉴权；跨设备随身控制（移动端 PWA、设备配对、IM 网关）与跨设备 Worker 执行网将在 M1b/M2 分期落地。
 
 ## 已开放的路径
 
 | 场景 | 用户操作与得到的结果 | 判断结果 |
 | --- | --- | --- |
 | 受控交付 Deliver | Web 入口或 `tekon run` 默认进入轻量 `lightweight-delivery`（plan→实现→人工确认）；`standard-delivery` 等其他内置或自定义模板需显式选择 | 审阅角色产物、Gate 和 diff；Run 通过不等于 PR/CI 已就绪。能否交付由冻结计划中的模板 `delivery:` 声明裁决：五个产代码模板可按自身声明走向 PR，轻量/plan-only/goal 没有声明，结构性不可交付、不会自动产出 PR，Web Prepare 按钮禁用并显示原因 |
-| 多 Agent 工作台 | Web 工作台按节点混排不同 Provider：在角色管理中为角色绑定「Agent → 模型 → Effort」，静态模板（如 `deep-research`、`quick-dev`）或动态蓝图中的各节点可由不同 Agent 执行 | 节点卡片显示实际驱动、模型、耗时、Token、缓存命中率与费用；节点**按顺序**执行，`dependsOn` 可声明但不会并行运行 |
-| 动态编排 | 编排角色根据需求生成工作流蓝图（阶段、节点、角色、产物、Gate），失败时最多自动纠偏 2 次再回退；用户可编辑、确认后执行，也可另存为模板 | 每版蓝图留存于 `blueprint_versions`。动态规划只决定图结构与角色，节点用哪个 Agent、模型由角色绑定或静态配置决定 |
+| 多项目 Hub 与作用域令牌 | 单 `tekon ui` 进程纳管 `~/.tekon/hub/hub.sqlite` 注册的多仓库（Web 切换器或 `tekon project add\|list\|remove`）；签发/吊销作用域令牌（`read/operate/approve/admin` + `projectIds` + `ownerSessionOnly`） | 跨项目请求必须携带有效 Principal 并通过物理仓库指纹校验；旧项目/角色数据接口统一要求 Session 鉴权；吊销后立即返回 401 并切断对应 SSE |
+| 多 Agent 工作台与并行 DAG | Web 工作台按节点混排不同 Provider，内置 `devflow`（含 `architect` 角色）、`deep-research`、`quick-dev` 等模板；支持 `dependsOn` + `writeScope` 写域互斥校验的并行 `worktree` 波次与隔离 detached Fan-in 合并 | 节点卡片显示驱动、模型、耗时、Token、缓存命中率与费用；写域重叠在准入期静态阻断，合并冲突暂停保护人工现场，最终通过前校验全量祖先覆盖 |
+| 统一 L1 工具链与自动容灾 | `tekon skill\|mcp` 与 Web「工具」页签统一管理 `~/.tekon/tools/tools.lock.json`；角色可绑定技能/MCP 及备选模型链，遇到 429/503/限额触发熔断与备选切换 | 切换备选前对脏工作树做严格 UTF-8 校验与 `0o600` 本地无损归档再重置；人工接管或含二进制/非 UTF-8 路径时 fail-closed 保留现场 |
+| Code Diff 审阅与逃生舱 | Web 展示结构化 Run/Node/Live Code Diff，支持行级批注草稿、原子批次打回返工（返工后行号自动迁移），以及一键在本地 IDE/终端或 SSH 远程打开当前 worktree | 批注打回同事务绑定 `triggered_attempt_generation` 与单飞防重；逃生舱仅 `ownerSessionOnly` 可用；人工编辑过的 worktree 受 `releaseLease`/`cleanupRun` 默认保护 |
+| 动态编排与 5 级绑定 | 编排角色消费脱敏探测目录（剔除未就绪与 `dsh-headless`）生成蓝图（最多 2 次纠偏），并按「节点显式 > 角色默认 > 编排推荐 > 系统默认」+ 能力/只读准入绑定 Agent/模型/Effort | 每版蓝图与探测目录哈希留存于 `blueprint_versions`；用户可编辑、确认执行或另存为模板 |
 | 上下文与协同 | 节点之间通过通用交接摘要和固化文档（按版本保存，支持 Diff、Pin、安全导出）传递信息；支持锚定压缩与归档挂载、同角色会话复用、确认点、定点上游返工、单节点换模型重试、运行完成后的多轮追问 | 上下文检查器展示节点实际收到的上下文；同角色复用默认无状态，显式 `reuse` 需同时满足四个条件才走增量 Prompt |
 | 跨 Agent 外部交接 | 节点可声明 `requires` 与 `executionTarget`（`local`/`external`/`human`）。路由顺序为本机确定性模拟器 CLI > 本机 Agent > 外部交接；缺少能力时生成交接包并暂停在 `awaiting_external`，在 Web 卡片或 `tekon handoff show\|export\|submit\|reject` 回传结果和截图/录屏/日志 | 回传会校验 `handoffToken`、有效期、输入指纹/提交绑定、幂等键并做凭据扫描；证据通过后续跑下游。任务包需要人工复制给外部执行端，没有网络化 Worker |
 | 可靠发起 | 审阅执行计划、仓库检查和风险后提交；保存 Request ID | 同一意图重试会找回原 Run/Session/Job；“已受理”和“已执行”分开展示 |
@@ -48,8 +51,7 @@ push、创建 PR、合入、上线及高危动作保留人工控制。网络不�
 
 ## 尚未开放与独立工作项
 
-- **跨设备与多端控制**：没有设备配对、移动端/PWA、推送通知、远程中继或 IM 网关；没有网络化的跨设备 Worker；一个 Web 进程只服务一个项目，没有多仓库 Hub。方向见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)。
-- **并行与动态编排的边界**：工作台节点串行执行，没有并行 DAG/fan-in；动态蓝图不选择 Agent、模型或执行设备。
+- **跨设备随身控制与分布式 Worker**：设备扫码配对、响应式移动 PWA、Web Push、飞书/IM 网关（M1b）及跨 OS 网络化 `tekon worker`（M2）、通用 ACP 适配与容器强隔离（M3）尚未开放。方向见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)。
 - **持续协作**：运行中 steer、完整 Provider 增量流以及 Collaborate→Deliver 升级路径未开放（[SDK/ACP 集成 #14](https://github.com/zesming/tekon/issues/14)、[持续协作 #19](https://github.com/zesming/tekon/issues/19)）；已开放的只有运行完成后的追问。
 - 完整只读导出、snapshot/manifest、retention/purge 和生命周期安全清理：[#18](https://github.com/zesming/tekon/issues/18)、[#33](https://github.com/zesming/tekon/issues/33)。当前 `clean` 只清理已结束运行的 worktree 和节点分支，不删除证据和审计；历史分页不等于完整导出。
 - DSH 新发行版本与完整依赖树的兼容性验收：[#17](https://github.com/zesming/tekon/issues/17)。tested CLI pin 保持 `0.1.2-alpha.3`，不代表整棵传递依赖树已锁定。
@@ -58,6 +60,6 @@ push、创建 PR、合入、上线及高危动作保留人工控制。网络不�
 
 ## 证据与发布口径
 
-[正式审阅入口](../reviews/current.md)记录各轮结论与边界。[v0.43.0 三端原生协同验收](../reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md)覆盖 Claude → Codex → AGY → 外部交接的真机运行 `run_a77da32b-eb2` 及哈希链校验；早期第 26/27 轮正式验收保留在[验收索引](../reviews/current.md#保留的正式验收与发布证据)。单元测试、真实 SQLite 竞争、真实进程 e2e、Chromium 交互和真实 Provider 任务各自证明的范围不同；mock 或只读 smoke 不能替代真实交付。没有 push/PR/CI 的样本不能宣称 readiness 全部通过；浏览器视口矩阵不等于读屏、其他 OS 或生产负载验收。
+[正式审阅入口](../reviews/current.md)记录各轮结论与边界。[v0.44.0 M1a ADE 核心闭环验收](../reviews/2026-12-29-v0.44.0-m1a-acceptance.md)覆盖 Codex `gpt-6.3-astra` 10 轮对抗复审清零（`Must Fix: 0`）、291/291 自动化套件、Playwright 10/10 及真实自举运行 `run_4d5fd9d2-56a` 与内置浏览器实测；[v0.43.0 三端原生协同验收](../reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md)覆盖三端原生协同实机运行 `run_a77da32b-eb2`；早期第 26/27 轮正式验收保留在[验收索引](../reviews/current.md#保留的正式验收与发布证据)。单元测试、真实 SQLite 竞争、真实进程 e2e、Chromium 交互和真实 Provider 任务各自证明的范围不同；mock 或只读 smoke 不能替代真实交付。没有 push/PR/CI 的样本不能宣称 readiness 全部通过；浏览器视口矩阵不等于读屏、其他 OS 或生产负载验收。
 
 历史方案与过程记录不再作为当前能力承诺，需要时可从 Git 历史检索；正式验收和发布证据保留在 `docs/reviews/`。

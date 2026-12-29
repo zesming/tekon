@@ -10,8 +10,11 @@ import {
 import { useLocation, useNavigate, useParams } from 'react-router';
 import type { z } from 'zod';
 import { useAuth } from '../context/auth-context.js';
-import { rpc } from '../lib/rpc-client.js';
+import { rpc, setRpcProjectId } from '../lib/rpc-client.js';
 import { openSessionStream } from '../lib/session-stream.js';
+import { CodeDiffView } from '../components/workbench/CodeDiffView.js';
+import { ProjectSwitcher, type HubProjectItem } from '../components/workbench/HubPanels.js';
+import { formatTraceLine } from '../components/workbench/trace-format.js';
 import type {
   agentDiscoverySnapshotSchema,
   dynamicBlueprintNodeRpcSchema,
@@ -139,6 +142,7 @@ function statusLabel(task: TaskDetail): string {
   if (task.blueprintStatus === 'failed') return '规划失败';
   if (task.status === 'failed') return '失败';
   if (task.status === 'paused' && task.pauseReason === 'confirm_checkpoint') return '待确认';
+  if (task.status === 'paused' && task.pauseReason === 'merge_conflict') return '待解决合并冲突';
   if (task.status === 'paused') return '已暂停';
   return '运行中';
 }
@@ -154,7 +158,10 @@ export function WorkbenchPage() {
 
   const isSettingsRoute = location.pathname.startsWith('/settings');
   const settingsTab: SettingsTab =
-    routeSettingsTab === 'roles' || routeSettingsTab === 'agents'
+    routeSettingsTab === 'roles' ||
+    routeSettingsTab === 'agents' ||
+    routeSettingsTab === 'tools' ||
+    routeSettingsTab === 'tokens'
       ? routeSettingsTab
       : 'workflows';
 
@@ -172,6 +179,20 @@ export function WorkbenchPage() {
     name: 'workspace',
     path: '',
   });
+  const [hubProjects, setHubProjects] = useState<HubProjectItem[]>([]);
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(() => {
+    try {
+      const saved = localStorage.getItem('tekon.workbench.projectId');
+      if (saved) {
+        setRpcProjectId(saved);
+        return saved;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
+  const [diffOpen, setDiffOpen] = useState(false);
 
   // ── Catalog & Tasks ──
   const [agentsSnapshot, setAgentsSnapshot] = useState<AgentSnapshot | null>(null);
@@ -376,13 +397,52 @@ export function WorkbenchPage() {
     };
   }, []);
 
+  const loadHubProjects = useCallback(async () => {
+    try {
+      const res = await rpc.call('hub.listProjects', { refresh: false });
+      setHubProjects(res.projects);
+      setActiveProjectId((prev) => {
+        const next =
+          prev && res.projects.some((p) => p.id === prev)
+            ? prev
+            : res.defaultProjectId;
+        setRpcProjectId(next);
+        return next;
+      });
+    } catch {
+      // Single-repo fallback if hub.listProjects unavailable
+    }
+  }, []);
+
+  const handleSelectProject = useCallback(
+    (projectId: string) => {
+      setActiveProjectId(projectId);
+      setRpcProjectId(projectId);
+      try {
+        localStorage.setItem('tekon.workbench.projectId', projectId);
+      } catch {
+        // ignore
+      }
+      setActiveTask(null);
+      setDiffOpen(false);
+      navigate('/');
+      void loadCatalog();
+      void refreshTaskList();
+    },
+    [navigate, loadCatalog, refreshTaskList],
+  );
+
+  useEffect(() => {
+    void loadHubProjects();
+  }, [loadHubProjects, token]);
+
   useEffect(() => {
     void loadCatalog();
-  }, [loadCatalog, token]);
+  }, [loadCatalog, token, activeProjectId]);
 
   useEffect(() => {
     void refreshTaskList();
-  }, [refreshTaskList, token]);
+  }, [refreshTaskList, token, activeProjectId]);
 
   useEffect(() => {
     activeTaskReqSeqRef.current += 1;
@@ -1147,10 +1207,15 @@ export function WorkbenchPage() {
         </div>
 
         <div className="wb-sb-foot">
-          <div className="wb-ws-chip" title={workspace.path || workspace.name}>
-            {WbIcons.folder}
-            <span>{workspace.name}</span>
-          </div>
+          <ProjectSwitcher
+            projects={hubProjects}
+            activeProjectId={activeProjectId}
+            workspaceFallbackName={workspace.name}
+            workspaceFallbackPath={workspace.path}
+            onSelectProject={handleSelectProject}
+            onProjectsChanged={loadHubProjects}
+            onNotify={notify}
+          />
           <div style={{ display: 'flex', alignItems: 'center', gap: 2, flexShrink: 0 }}>
             <button
               type="button"
@@ -1220,6 +1285,7 @@ export function WorkbenchPage() {
               agentsSnapshot={agentsSnapshot}
               roles={roles}
               workflows={workflows}
+              projects={hubProjects}
               prefs={prefs}
               onRefreshAgents={handleRefreshAgents}
               onReloadCatalog={loadCatalog}
@@ -1375,27 +1441,47 @@ export function WorkbenchPage() {
               </div>
 
               <div className="wb-quick-pills">
-                {workflows.slice(0, 3).map((wf) => (
+                {workflows.slice(0, 4).map((wf) => (
                   <button
                     key={wf.id}
                     type="button"
-                    className="wb-q-pill"
+                    className={`wb-q-pill ${heroSelection === wf.id ? 'active' : ''}`}
                     onClick={() => setHeroSelection(wf.id)}
                   >
                     <span>{wf.name}</span>
-                    <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
+                    <span className="wb-mono" style={{ opacity: 0.72 }}>
                       {wf.nodes.length} 节点
                     </span>
                   </button>
                 ))}
                 <button
                   type="button"
-                  className="wb-q-pill"
+                  className={`wb-q-pill ${heroSelection === '__dynamic__' ? 'active' : ''}`}
                   onClick={() => setHeroSelection('__dynamic__')}
                 >
                   ✦ 动态编排
                 </button>
               </div>
+
+              {/* UX #1: Selected static workflow node preview strip */}
+              {heroSelection !== '__dynamic__' ? (() => {
+                const selectedWf = workflows.find((w) => w.id === heroSelection);
+                if (!selectedWf || selectedWf.nodes.length === 0) return null;
+                return (
+                  <div className="wb-hero-preview" data-testid="hero-template-preview">
+                    {selectedWf.nodes.map((n, i) => (
+                      <span key={n.id} className="wb-hp-step">
+                        <span className="wb-hp-num">{i + 1}</span>
+                        <span>{n.name}</span>
+                        <span className="wb-hp-role">({n.role})</span>
+                        {i < selectedWf.nodes.length - 1 ? (
+                          <span className="wb-hp-arrow">→</span>
+                        ) : null}
+                      </span>
+                    ))}
+                  </div>
+                );
+              })() : null}
             </div>
           </>
         ) : !currentTask ? (
@@ -1527,6 +1613,38 @@ export function WorkbenchPage() {
                     aria-label="终止任务"
                   >
                     {WbIcons.stop}
+                  </button>
+                ) : null}
+                {(currentTask.sourceCommit || currentTask.activeWorktreePath) ? (
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs"
+                    onClick={() => setDiffOpen(true)}
+                    title="查看代码 Diff 与行级审阅"
+                    data-testid="open-diff-btn"
+                  >
+                    代码 Diff
+                  </button>
+                ) : null}
+                {(currentTask.activeWorktreePath || currentTask.mergeConflict) ? (
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs"
+                    onClick={async () => {
+                      try {
+                        const res = await rpc.call('escape.open', {
+                          runId: currentTask.runId,
+                          target: 'ide',
+                        });
+                        notify(`已在 IDE 打开：${res.worktreePath}`);
+                      } catch (err) {
+                        notify(err instanceof Error ? err.message : '打开 IDE 失败');
+                      }
+                    }}
+                    title="在本地 IDE 中直接打开 Worktree（逃生舱）"
+                    data-testid="open-escape-ide-btn"
+                  >
+                    IDE 打开
                   </button>
                 ) : null}
                 <button
@@ -1779,6 +1897,31 @@ export function WorkbenchPage() {
                                       </div>
                                     </div>
                                     <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                                      {step.recommendation?.driver || step.recommendation?.model ? (
+                                        <button
+                                          type="button"
+                                          className="wb-tb-tag"
+                                          style={{ cursor: 'pointer', border: '1px solid var(--accent-line)', color: 'var(--accent-h)' }}
+                                          title={step.recommendation.reason || '采用编排器推荐的模型配置'}
+                                          onClick={() => {
+                                            setBpDraft((prev) =>
+                                              (prev ?? []).map((item, i) =>
+                                                i === idx
+                                                  ? {
+                                                      ...item,
+                                                      overrideDriver: item.recommendation?.driver,
+                                                      overrideModel: item.recommendation?.model,
+                                                      overrideEffort: item.recommendation?.effort,
+                                                    }
+                                                  : item,
+                                              ),
+                                            );
+                                            notify(`已采用推荐：${step.recommendation?.driver ?? ''}/${step.recommendation?.model ?? ''}`);
+                                          }}
+                                        >
+                                          ✦ 推荐 {step.recommendation.driver}/{step.recommendation.model}
+                                        </button>
+                                      ) : null}
                                       <label style={{ fontSize: 11.5, color: 'var(--text-s)', display: 'inline-flex', alignItems: 'center', gap: 4 }}>
                                         <input
                                           type="checkbox"
@@ -1830,6 +1973,62 @@ export function WorkbenchPage() {
                             </div>
                           </div>
                         )}
+                      </div>
+                    ) : null}
+
+                    {/* M1a D5: Fan-In Merge Conflict Resolution Card */}
+                    {currentTask.pauseReason === 'merge_conflict' && currentTask.mergeConflict ? (
+                      <div className="wb-action-strip rose" style={{ marginBottom: 12 }} data-testid="merge-conflict-card">
+                        <div className="wb-as-row">
+                          <strong className="wb-as-title">
+                            并行分支汇聚冲突：{currentTask.mergeConflict.conflictingBranch?.branchName ?? '未知分支'}
+                          </strong>
+                          <div className="wb-as-btns">
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs"
+                              onClick={async () => {
+                                try {
+                                  const res = await rpc.call('escape.open', {
+                                    runId: currentTask.runId,
+                                    target: 'ide',
+                                  });
+                                  notify(`已在 IDE 打开冲突合并 Worktree：${res.worktreePath}`);
+                                } catch (err) {
+                                  notify(err instanceof Error ? err.message : '打开 IDE 失败');
+                                }
+                              }}
+                            >
+                              在 IDE 解决冲突
+                            </button>
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs wb-btn-primary"
+                              disabled={busyControl}
+                              onClick={async () => {
+                                setBusyControl(true);
+                                try {
+                                  const res = await rpc.call('task.resolveMergeConflict', {
+                                    runId: currentTask.runId,
+                                    expectedDecisionVersion: currentTask.decisionVersion,
+                                  });
+                                  setActiveTask(res.task);
+                                  notify('冲突已解决，继续汇聚执行');
+                                } catch (err) {
+                                  notify(err instanceof Error ? err.message : '继续合并失败');
+                                } finally {
+                                  setBusyControl(false);
+                                }
+                              }}
+                            >
+                              我已解决冲突，继续合并
+                            </button>
+                          </div>
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--text-s)', marginTop: 4 }}>
+                          冲突文件：{currentTask.mergeConflict.conflictFiles.join(', ') || '请检查工作区'} ·
+                          路径：<span className="wb-mono">{currentTask.mergeConflict.worktreePath}</span>
+                        </div>
                       </div>
                     ) : null}
 
@@ -1915,6 +2114,27 @@ export function WorkbenchPage() {
                                   ↻ 续接 #{node.reuseAnchorOrder}
                                 </span>
                               ) : null}
+                              {node.isMergeNode ? (
+                                <span className="wb-tb-tag" title="并行分支汇聚节点">
+                                  ⑂ 汇聚节点
+                                </span>
+                              ) : null}
+                              {node.writeScope && node.writeScope.length > 0 ? (
+                                <span className="wb-tb-tag wb-mono" title={`限定写域：${node.writeScope.join(', ')}`}>
+                                  写域: {node.writeScope[0]}{node.writeScope.length > 1 ? ` +${node.writeScope.length - 1}` : ''}
+                                </span>
+                              ) : null}
+                              {Array.isArray((node.fallbackState as { history?: unknown[] } | null)?.history) &&
+                              ((node.fallbackState as { history: Array<{ event?: string }> }).history.some((h) => h.event === 'switched')) ? (
+                                <span
+                                  className="wb-tb-tag"
+                                  style={{ background: 'var(--pend-bg)', color: 'var(--pend-t)' }}
+                                  title={JSON.stringify((node.fallbackState as { history: unknown[] }).history)}
+                                  data-testid={`failover-badge-${node.id}`}
+                                >
+                                  ⇄ 自动容灾切换
+                                </span>
+                              ) : null}
                             </div>
 
                             <div className="wb-nb-right">
@@ -1962,7 +2182,18 @@ export function WorkbenchPage() {
                                 {mergedTrace.length === 0 ? (
                                   <div>等待 Agent 输出…</div>
                                 ) : (
-                                  mergedTrace.map((line, i) => <div key={i}>{line}</div>)
+                                  mergedTrace.map((line, i) => {
+                                    const fmt = formatTraceLine(line);
+                                    if (!fmt.text) return null;
+                                    return (
+                                      <div
+                                        key={i}
+                                        className={`wb-trace-row tr-${fmt.kind}`}
+                                      >
+                                        {fmt.text}
+                                      </div>
+                                    );
+                                  })
                                 )}
                               </div>
                             </details>
@@ -1987,7 +2218,9 @@ export function WorkbenchPage() {
                             ) : railState === 'pending' ? (
                               '等待上游节点完成'
                             ) : railState === 'failed' ? (
-                              node.errorMessage || '节点执行失败'
+                              <span style={{ color: 'var(--text-s)' }}>
+                                节点执行未完成，请查看下方错误详情或切换模型重试。
+                              </span>
                             ) : railState === 'cancelled' ? (
                               '已终止'
                             ) : (
@@ -2250,73 +2483,82 @@ export function WorkbenchPage() {
                                 </button>
                               </div>
                               <div className="wb-adv-grid" style={{ borderTop: 'none', paddingTop: 0 }}>
-                                <div className="wb-select-with-icon">
-                                  <AgentIcon agentId={retryOv.driver} size="sm" />
+                                <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                                  <label style={{ fontSize: 11, color: 'var(--text-t)' }}>Agent</label>
+                                  <div className="wb-select-with-icon">
+                                    <AgentIcon agentId={retryOv.driver} size="sm" />
+                                    <select
+                                      className="wb-select"
+                                      aria-label="重试 Agent"
+                                      value={retryOv.driver}
+                                      onChange={(e) => {
+                                        const nextDrv = e.target.value;
+                                        const ag = agentMap.get(nextDrv);
+                                        const nextModel = ag?.models[0] ?? 'default';
+                                        const nextEff = ag?.efforts[0] ?? 'high';
+                                        setRetryOverrides((prev) => ({
+                                          ...prev,
+                                          [node.id]: {
+                                            driver: nextDrv,
+                                            model: nextModel,
+                                            effort: nextEff,
+                                          },
+                                        }));
+                                      }}
+                                    >
+                                      {(agentsSnapshot?.agents ?? []).map((a) => (
+                                        <option
+                                          key={a.id}
+                                          value={a.id}
+                                          disabled={a.status === 'unsupported' && retryOv.driver !== a.id}
+                                        >
+                                          {a.name}
+                                          {a.status === 'unsupported' ? '（未注册驱动）' : ''}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+                                <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                                  <label style={{ fontSize: 11, color: 'var(--text-t)' }}>模型</label>
                                   <select
                                     className="wb-select"
-                                    aria-label="重试 Agent"
-                                    value={retryOv.driver}
-                                    onChange={(e) => {
-                                      const nextDrv = e.target.value;
-                                      const ag = agentMap.get(nextDrv);
-                                      const nextModel = ag?.models[0] ?? 'default';
-                                      const nextEff = ag?.efforts[0] ?? 'high';
+                                    aria-label="重试模型"
+                                    value={retryOv.model}
+                                    onChange={(e) =>
                                       setRetryOverrides((prev) => ({
                                         ...prev,
-                                        [node.id]: {
-                                          driver: nextDrv,
-                                          model: nextModel,
-                                          effort: nextEff,
-                                        },
-                                      }));
-                                    }}
+                                        [node.id]: { ...retryOv, model: e.target.value },
+                                      }))
+                                    }
                                   >
-                                    {(agentsSnapshot?.agents ?? []).map((a) => (
-                                      <option
-                                        key={a.id}
-                                        value={a.id}
-                                        disabled={a.status === 'unsupported' && retryOv.driver !== a.id}
-                                      >
-                                        {a.name}
-                                        {a.status === 'unsupported' ? '（未注册驱动）' : ''}
+                                    {retryModels.map((m) => (
+                                      <option key={m} value={m}>
+                                        {m}
                                       </option>
                                     ))}
                                   </select>
                                 </div>
-                                <select
-                                  className="wb-select"
-                                  aria-label="重试模型"
-                                  value={retryOv.model}
-                                  onChange={(e) =>
-                                    setRetryOverrides((prev) => ({
-                                      ...prev,
-                                      [node.id]: { ...retryOv, model: e.target.value },
-                                    }))
-                                  }
-                                >
-                                  {retryModels.map((m) => (
-                                    <option key={m} value={m}>
-                                      {m}
-                                    </option>
-                                  ))}
-                                </select>
-                                <select
-                                  className="wb-select"
-                                  aria-label="重试 Effort"
-                                  value={retryOv.effort}
-                                  onChange={(e) =>
-                                    setRetryOverrides((prev) => ({
-                                      ...prev,
-                                      [node.id]: { ...retryOv, effort: e.target.value },
-                                    }))
-                                  }
-                                >
-                                  {retryEfforts.map((ef) => (
-                                    <option key={ef} value={ef}>
-                                      {ef}
-                                    </option>
-                                  ))}
-                                </select>
+                                <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                                  <label style={{ fontSize: 11, color: 'var(--text-t)' }}>思考等级 (Effort)</label>
+                                  <select
+                                    className="wb-select"
+                                    aria-label="重试 Effort"
+                                    value={retryOv.effort}
+                                    onChange={(e) =>
+                                      setRetryOverrides((prev) => ({
+                                        ...prev,
+                                        [node.id]: { ...retryOv, effort: e.target.value },
+                                      }))
+                                    }
+                                  >
+                                    {retryEfforts.map((ef) => (
+                                      <option key={ef} value={ef}>
+                                        {ef}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
                               </div>
                             </div>
                           ) : null}
@@ -2486,6 +2728,22 @@ export function WorkbenchPage() {
             if (routeRunIdRef.current === currentTask.runId) {
               await refreshActiveTask(currentTask.runId);
             }
+            await refreshTaskList();
+          }}
+          onNotify={notify}
+        />
+      ) : null}
+
+      {/* Code Diff & Line-Level Review Modal (M1a D4) */}
+      {diffOpen && currentTask ? (
+        <CodeDiffView
+          runId={currentTask.runId}
+          nodes={currentTask.nodes.map((n) => ({ id: n.id, name: n.name, role: n.role }))}
+          decisionVersion={currentTask.decisionVersion}
+          hasActiveWorktree={Boolean(currentTask.activeWorktreePath || currentTask.mergeConflict)}
+          onClose={() => setDiffOpen(false)}
+          onSubmitted={async () => {
+            await refreshActiveTask(currentTask.runId);
             await refreshTaskList();
           }}
           onNotify={notify}

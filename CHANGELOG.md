@@ -1,5 +1,16 @@
 # 变更日志
 
+## 0.44.0 — 2026-12-29
+
+- **ADE M1a 里程碑 — 本地 ADE 核心闭环（D1–D6）**：
+  - **D1 Hub 多项目管理与作用域令牌**：新增 `~/.tekon/hub/hub.sqlite` 与 Hub 锁，单 `tekon ui` 进程支持多仓库注册、切换与严格仓库身份复核（`X-Project-Id`）；新增 `principals` 作用域令牌体系（`read / operate / approve / admin` + `projectIds` 绑定 + `ownerSessionOnly` 高危隔离 + 吊销即时失效 + SSE 定期复核）；旧版项目/角色数据读取接口（`project.list/overview/detail`、`role.list/get`）全部升级为 Session 鉴权，`auth: 'token'` Body Token 统一归一化为 Principal 授权。新增 `tekon project list|add|remove` 与 `tekon token list|create|revoke` CLI。
+  - **D2 统一 L1 工具链（Skills/MCP）与角色 Persona**：新增 `~/.tekon/tools/tools.lock.json` 锁文件与受管 Skill/MCP 注册表（路径穿越与符号链接防逃逸、运行时准入冻结 MCP 集合）；角色支持全局/项目双作用域（`tekon role --global`）、完整 Persona 配置（`skills`、`mcps`、`fallbacks`、`fallbackPolicy`、`maxCostMultiplier`）；新增内置 `architect` 角色与 `devflow`（研究→架构→实现→独立对抗评审）工作流模板；新增 `tekon skill list|add|update|remove` 与 `tekon mcp list|add|remove` CLI。
+  - **D3 模型可用性自动容灾与脏工作树无损归档重置**：新增熔断器（`circuit-breaker.ts`）、模型计费倍率表（`model-pricing.ts`）与自动容灾执行器（`failover-executor.ts`，支持 `same_provider` / `cross_provider` / `ask` / `off` 策略、只读能力一致性校验与 429/503/限额分类）；切换备选前强制执行 `archiveAndResetDirtyWorktree()`——字节级严格 UTF-8 校验（保留 BOM 与 POSIX 权限位、拒二进制/软链/非 UTF-8 路径）、脱敏前 `0o600` 本地无损恢复快照（`.recovery.local.json`）及人工接管保护（`opened_tree_digest` + 默认保护 `releaseLease` / `cleanupRun` 共享 `-uall -z` 脏检测）。
+  - **D4 工作区 Code Diff 审阅器与 IDE/终端逃生舱**：SQLite 幂等升级至 Schema v10（新增 `diff_review_batches`、`diff_review_comments` 及多列扩展）；新增 NUL 分隔 `git-diff.ts` 精确解析（含 `\t` 文件名与重命名）、行级批注草稿/原子批次提交（同事务绑定 `triggered_attempt_generation` + 单飞互斥防并发重复返工 + 返工后行号自动迁移）、以及本机/SSH 远程 IDE 与终端一键逃生舱（`escape-hatch.ts`，仅限 `ownerSessionOnly`）；`tekon clean` 保护未提交人工修改与未提升分支（提供 `--force` 显式覆写）。
+  - **D5 DAG 并行波次与 Fan-in 确定性合并**：新增静态写域互斥校验器（`write-scope.ts`，单遍 Glob 编译与 POSIX 反斜杠保真）与 DAG 拓扑波次调度；支持并行 `worktree` 节点按 `maxParallel` 并发执行、多层 DAG（如 `A -> C -> Merge <- B`）延迟提升与冗余祖先裁剪、隔离 detached 合并工作树顺序 Fan-in（`merge-coordinator.ts`，冲突暂停、未暂存人工修改保护 `MERGE_WORKTREE_DIRTY`、幂等崩溃续接与最终交付前全量祖先校验）。
+  - **D6 动态探测投影、5 级 Agent 绑定与工作台体验打磨**：动态规划器消费脱敏探测目录（`probe-projection.ts`，剔除未就绪与 `dsh-headless`）并执行 5 级绑定优先级（节点显式 > 角色默认 > 编排推荐 > 系统默认 + 能力/只读准入）；强化 `confirmAfter` 串行/并行/外部交接检查点事务原子性与预分配确定性外部产物 ID（`artifact_ext_<taskId>`）；Web 新增左下角项目切换器、5 页签设置面板（工作流/角色/Agent/工具/令牌）、Code Diff 抽屉、熔断状态横幅以及截断 NDJSON 过程日志友好格式化（`trace-format.ts`）。
+  - **独立对抗审查与验收**：经 Codex (`gpt-6.3-astra`) 10 轮对抗代码复审（20 Must Fix 逐轮清零至 **`APPROVE / Must Fix: 0`**）、全仓自动化回归（291/291 文件 3,028 passed、Playwright 10/10）、真实本机多端自举运行（`run_4d5fd9d2-56a`）及内置浏览器全流程实测，完整证据归档于 [v0.44.0 M1a 验收报告](docs/reviews/2026-12-29-v0.44.0-m1a-acceptance.md)。
+
 ## 0.43.1 — 2026-12-29
 
 - **跨设备 × 跨 Agent ADE 产品方案重构与全仓文档整合**：

@@ -26,7 +26,9 @@ function mapWorkbenchError(error: unknown): never {
     msg.startsWith('ARCHIVE_NOT_FOUND') ||
     msg.startsWith('HANDOFF_NOT_FOUND') ||
     msg.startsWith('ATTEMPT_NOT_FOUND') ||
-    msg.startsWith('EVIDENCE_NOT_FOUND')
+    msg.startsWith('EVIDENCE_NOT_FOUND') ||
+    msg.startsWith('DIFF_COMMENT_NOT_FOUND') ||
+    msg.startsWith('NO_ACTIVE_WORKTREE')
   ) {
     throw new ApiError('NOT_FOUND', msg);
   }
@@ -34,7 +36,17 @@ function mapWorkbenchError(error: unknown): never {
     throw new ApiError('UNAUTHORIZED', msg);
   }
   if (
+    msg.startsWith('DIFF_COMMENT_FORBIDDEN') ||
+    msg.startsWith('PROJECT_EXEC_INJECTION_DENIED')
+  ) {
+    throw new ApiError('FORBIDDEN', msg);
+  }
+  if (
     msg.startsWith('PREFLIGHT_BLOCKED') ||
+    msg.startsWith('NO_MERGE_CONFLICT') ||
+    msg.startsWith('DIFF_COMMENT_IMMUTABLE') ||
+    msg.startsWith('DIFF_LIVE_DIGEST_CHANGED') ||
+    msg.startsWith('MERGE_CONFLICT_UNRESOLVED') ||
     msg.startsWith('ROLE_IN_USE') ||
     msg.startsWith('ROLE_BUILTIN_PROTECTED') ||
     msg.startsWith('WORKFLOW_BUILTIN_PROTECTED') ||
@@ -130,6 +142,13 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
         isolated?: boolean;
         executionTarget?: 'local' | 'external' | 'human';
         capabilities?: string[];
+        scope?: 'global' | 'project';
+        skills?: string[];
+        mcps?: Array<{ id: string; required: boolean }>;
+        fallbacks?: Array<{ driver: string; model: string; effort?: string }>;
+        fallbackPolicy?: 'cross_provider' | 'same_provider' | 'pin' | 'ask';
+        fallbackOnAuthError?: boolean;
+        maxCostMultiplier?: number;
         systemPrompt: string;
       }) {
         try {
@@ -439,6 +458,21 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
           mapWorkbenchError(err);
         }
       },
+      async resolveMergeConflict(input: {
+        runId: string;
+        expectedDecisionVersion?: number;
+      }) {
+        try {
+          return {
+            task: await runtime.resolveMergeConflict(
+              input.runId,
+              input.expectedDecisionVersion,
+            ),
+          };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
     },
 
     doc: {
@@ -640,6 +674,119 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
               reason: input.reason,
             }),
           };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+    },
+
+    diff: {
+      async summary(input: {
+        runId: string;
+        scopeKind?: 'run' | 'node' | 'live';
+        nodeId?: string;
+        ignoreWhitespace?: boolean;
+      }) {
+        try {
+          return runtime.getCodeDiffSummary(input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async file(input: {
+        runId: string;
+        filePath: string;
+        scopeKind?: 'run' | 'node' | 'live';
+        nodeId?: string;
+        contextLines?: number;
+        ignoreWhitespace?: boolean;
+        maxLines?: number;
+      }) {
+        try {
+          return runtime.getCodeDiffFile(input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async listComments(input: {
+        runId: string;
+        filePath?: string;
+        status?: 'draft' | 'open' | 'resolved' | 'migrated' | 'outdated';
+        principalId?: string;
+      }) {
+        try {
+          return {
+            comments: runtime.listDiffComments({
+              runId: input.runId,
+              filePath: input.filePath,
+              status: input.status,
+              viewerPrincipalId: input.principalId,
+            }),
+          };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async createComment(input: Parameters<WorkbenchRuntime['createDiffComment']>[0]) {
+        try {
+          return { comment: runtime.createDiffComment(input) };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async updateComment(input: { commentId: string; body: string; principalId?: string }) {
+        try {
+          return { comment: runtime.updateDiffComment(input) };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async deleteComment(input: { commentId: string; principalId?: string }) {
+        try {
+          return { deleted: runtime.deleteDiffComment(input) };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async resolveComment(input: { commentId: string; principalId?: string }) {
+        try {
+          return { comment: runtime.resolveDiffComment(input.commentId, input.principalId) };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async listBatches(input: { runId: string }) {
+        try {
+          return { batches: runtime.listDiffReviewBatches(input.runId) };
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async submitReview(input: Parameters<WorkbenchRuntime['submitDiffReview']>[0]) {
+        try {
+          assertWorkbenchTask(input.runId);
+          return await runtime.submitDiffReview(input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+    },
+
+    escape: {
+      async links(input: { runId: string; nodeId?: string }) {
+        try {
+          return runtime.getEscapeLinks(input.runId, input.nodeId);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async open(input: {
+        runId: string;
+        nodeId?: string;
+        target: 'ide' | 'terminal';
+      }) {
+        try {
+          return await runtime.openEscapeHatch(input);
         } catch (err) {
           mapWorkbenchError(err);
         }

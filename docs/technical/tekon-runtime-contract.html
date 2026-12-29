@@ -1,7 +1,6 @@
 <!DOCTYPE html>
-
-<html lang="zh-CN"><head><meta charset="utf-8"/><meta content="width=device-width,initial-scale=1" name="viewport"/><title>Tekon 运行时与 Harness 集成合同</title><style>body{margin:0;background:#f5f4ef;color:#202b33;font:17px/1.8 system-ui,sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px 80px}h1,h2,h3{line-height:1.35}h1{border-bottom:3px solid #26756d;padding-bottom:20px}h2{margin-top:2.4em}a{color:#17635c;overflow-wrap:anywhere}code{background:#e8eae4;padding:2px 5px;font-size:.88em;overflow-wrap:anywhere}pre{overflow:auto;padding:16px;background:#e8eae4}table{border-collapse:collapse;display:block;overflow:auto}td,th{border:1px solid #bdc9c4;padding:10px;text-align:left;min-width:100px}blockquote{border-left:4px solid #26756d;margin:24px 0;padding:0 20px;color:#465b57}@media(max-width:480px){main{padding:24px 16px}body{font-size:16px}}@media print{body{background:white}main{max-width:none;padding:0}}footer{overflow-wrap:anywhere}</style></head><body><main><h1>Tekon 运行时与 Harness 集成合同</h1>
-<p>2026-12-29 · 适用 <code>v0.43.0</code>（当前版本以根 <code>package.json</code> 为准）· 状态：现行维护合同；验证结果见<a href="../reviews/current.md">正式审阅入口</a> · <a href="../README.md">文档总索引</a> · <a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a></p>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="source-md" content="tekon-runtime-contract.md"/><meta name="source-sha256" content="f00b93bfbf73bbfe64258af465a33f769babc8ad5222d270e66603a145e4f2c8"/><title>Tekon 运行时与 Harness 集成合同</title><style>body{margin:0;background:#f5f4ef;color:#202b33;font:17px/1.8 system-ui,-apple-system,"Noto Sans CJK SC",sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px 80px}h1,h2,h3{line-height:1.35}h1{border-bottom:3px solid #26756d;padding-bottom:20px}h2{margin-top:2.4em}a{color:#17635c;overflow-wrap:anywhere}code{background:#e8eae4;padding:2px 5px;border-radius:4px;font-size:.88em;overflow-wrap:anywhere}pre{overflow:auto;padding:16px;background:#e8eae4;border-radius:8px}pre code{background:none;padding:0}table{border-collapse:collapse;display:block;overflow:auto;margin:16px 0}td,th{border:1px solid #bdc9c4;padding:10px;text-align:left;min-width:100px}th{background:#e9f1ee}blockquote{border-left:4px solid #26756d;margin:24px 0;padding:0 20px;color:#465b57}footer{margin-top:48px;padding-top:16px;border-top:1px solid #bdc9c4;font-size:13px;color:#5c6b70;overflow-wrap:anywhere}@media(max-width:480px){main{padding:24px 16px}body{font-size:16px}}@media print{body{background:white}main{max-width:none;padding:0}}</style></head><body><main><h1>Tekon 运行时与 Harness 集成合同</h1>
+<p>2026-12-29 · 适用 <code>v0.44.0</code>（当前版本以根 <code>package.json</code> 为准）· 状态：现行维护合同；验证结果见<a href="../reviews/current.md">正式审阅入口</a> · <a href="../README.md">文档总索引</a> · <a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a></p>
 <p>本文归并已落地的计划受理、Session/Job、运行控制和 Provider 边界。产品范围见<a href="../product/tekon-current-product-scope.md">产品说明</a>，操作见<a href="../manual/tekon-user-manual.md">手册</a>。规范描述预期不变式，不以本文代替发布验收。</p>
 <h2>1. 执行入口与事实源</h2>
 <p>CLI/Web 通过 <code>SessionService</code> 和默认 workflow executor 共享运行语义；workflow-run、workflow-resume、goal-run 属于运行执行 Job，readiness/delivery 等 automation 属于独立操作域。控制一个 Run 时不得误伤其他 Run；恢复时比较新旧执行 Job，不将 automation 算作该 Run 的旧执行。</p>
@@ -12,7 +11,13 @@
 <p>资料事实：Claude 的 <code>acceptEdits</code> 不自动批准普通 shell 命令，headless 支持显式工具授权；内置工具与 MCP 分别配置。参见 <a href="https://code.claude.com/docs/en/headless">程序化执行</a>、<a href="https://code.claude.com/docs/en/permissions">权限规则</a>和 <a href="https://code.claude.com/docs/en/cli-reference">CLI 参数</a>。上述有限候选交集是 Tekon 的实现选择，不是 Claude 提供的完整沙箱。</p>
 <p>Claude 子进程使用精确环境（<a href="../../packages/core/src/runtime/claude-code-support.ts">claude-code-support.ts</a>）：只保留 PATH、HOME、临时目录、语言、SHELL、登录用户（USER、LOGNAME）、代理变量、<code>NODE_EXTRA_CA_CERTS</code> 和 <code>ANTHROPIC_*</code>、<code>CLAUDE_*</code>，其他 Provider 的凭据、<code>AWS_*</code> 和 <code>NODE_OPTIONS</code> 不传。Codex 子进程同样使用精确环境（<a href="../../packages/core/src/runtime/codex-adapter.ts">codex-adapter.ts</a>），只保留基础变量、<code>OPENAI_API_KEY</code>、<code>OPENAI_BASE_URL</code>、<code>CODEX_HOME</code>、代理变量和 <code>NODE_EXTRA_CA_CERTS</code>；<code>--profile</code> 只在仓库配置 <code>providers.codex.profile</code> 后传入，升级前的 v1 快照恢复时仍用 <code>internal</code>。两者都可通过 <code>providers.&lt;provider&gt;.passthroughEnv</code>（<a href="../../packages/core/src/config/tekon-config.ts">tekon-config.ts</a>）追加变量名：名字须为大写，改变加载方式或由 Tekon 控制的名字（<code>PATH</code>、<code>SHELL</code>、<code>NODE_*</code>、<code>LD_*</code>、<code>DYLD_*</code>、<code>GIT_*</code>、<code>TEKON_*</code>、<code>PYTHON*</code> 等）被拒绝，Tekon 自己的变量最后写入，不能被覆盖。透传名单随 Provider 快照冻结，恢复不读当前配置；审计只记名字。Gate 命令走 CommandGateway 默认环境，拿不到这些变量；Provider 在节点里执行的命令继承 Provider 的环境，能读到。资料事实：<a href="https://code.claude.com/docs/en/authentication">Claude 认证优先级</a>中 API key 优先于订阅登录，所以 shell 设了 <code>ANTHROPIC_API_KEY</code>、<code>ANTHROPIC_AUTH_TOKEN</code> 或 <code>CLAUDE_CODE_OAUTH_TOKEN</code> 时 Claude 节点会用它们；Tekon 不做认证配置。</p>
 <h3>1.1 已归并的架构决策</h3>
-<table><thead><tr><th>决策</th><th>当前合同</th></tr></thead><tbody><tr><td>执行权威</td><td>CLI/Web 可各自运行 Runtime；SQLite owner fence、状态 CAS 和 Git expected-old OID 只保护各自覆盖的写入。single-owner daemon 仍是演进方向，不是当前部署前提。</td></tr><tr><td>Session 事实源</td><td>持久 Run/Node/Job/Artifact/Gate/Audit/Delivery 是领域事实源；<code>session_events</code> 只做观察投影，完整模型历史、durable inbox 和全域 outbox 尚未实现。</td></tr><tr><td>Harness 接入</td><td>headless 只用于 experimental Goal；SDK 与 ACP 是不同控制面，不能把 SDK 的初始化/提示接口解释成持续协作或完整权限合同。</td></tr><tr><td>高风险动作</td><td>push、创建 PR、合入、上线及权限扩大保留人工控制；Gateway 与角色提示不能扩大为 OS/provider 沙箱。</td></tr><tr><td>Collaborate 与导出</td><td>运行完成后多轮追问（<code>followUp</code>）已在工作台开放；运行中 steer、持续会话恢复和完整导出仍在独立工作项中，不能由 Session feed、分页或新接口名称推断已完成。</td></tr></tbody></table>
+<table><thead><tr><th>决策</th><th>当前合同</th></tr></thead><tbody>
+<tr><td>执行权威</td><td>CLI/Web 可各自运行 Runtime；SQLite owner fence、状态 CAS 和 Git expected-old OID 只保护各自覆盖的写入。single-owner daemon 仍是演进方向，不是当前部署前提。</td></tr>
+<tr><td>Session 事实源</td><td>持久 Run/Node/Job/Artifact/Gate/Audit/Delivery 是领域事实源；<code>session_events</code> 只做观察投影，完整模型历史、durable inbox 和全域 outbox 尚未实现。</td></tr>
+<tr><td>Harness 接入</td><td>headless 只用于 experimental Goal；SDK 与 ACP 是不同控制面，不能把 SDK 的初始化/提示接口解释成持续协作或完整权限合同。</td></tr>
+<tr><td>高风险动作</td><td>push、创建 PR、合入、上线及权限扩大保留人工控制；Gateway 与角色提示不能扩大为 OS/provider 沙箱。</td></tr>
+<tr><td>Collaborate 与导出</td><td>运行完成后多轮追问（<code>followUp</code>）已在工作台开放；运行中 steer、持续会话恢复和完整导出仍在独立工作项中，不能由 Session feed、分页或新接口名称推断已完成。</td></tr>
+</tbody></table>
 <p>PMO 的流程检查点提示将已通过或跳过的可见 Gate 结果以 JSON 提供，包含持久记录中的 nodeId、gateType、gateKey 和 status；模型必须逐字复制稳定 key，缺失时登记 missingInformation，不能重构或缩写。process-completeness 仍按真实节点、产物与 Gate 状态精确验证。评审返工生成的节点把产物和 Gate 结果记在原节点上，原节点 Gate 会重跑，所以只检查返工节点的状态，不单独要求它的产物和 Gate 证据。QA 的 AC 证据继续使用 gateResultId，不能与 gateKey 混用。</p>
 <p>Provider 子进程成功退出与产物导入成功分开判断。manifest 缺失、格式/schema 不合法和必需产物缺失必须保留可诊断的失败原因，沿既有 Agent 失败事件与节点审计传播；诊断采用受控摘要，不回显完整产物或解析器携带的输入值。严格导入、超时与取消判定保持原有语义，不自动修补 JSON 或绕过 Gate。格式提示只能减少生成错误，不能保证模型输出合法。</p>
 <p>Provider 进程失败按原因归类（<a href="../../packages/core/src/runtime/provider-diagnostics.ts">provider-diagnostics.ts</a>）：未安装、未登录或凭据无效、配置无效、非零退出、超时（总时长或无进展）、用户取消、Tekon 停止时中断、等待审批。登录类错误按各 Provider 自己的报错原文匹配；只有派生进程返回的 ENOENT 且工作目录存在时才算未安装。分类只读日志末尾的有限字节；未登录使用固定说明，只有非零退出附一行经脱敏并截断的 Provider 输出，附一条下一步。进程失败时以进程原因为准，缺失的产物只是结果；Claude 退出 0 但结果标记错误且缺产物时按该错误归类。分类、说明和下一步写入 <code>node.interrupted</code>、<code>gate.execution.error</code>、<code>gate.repair.failed</code>、<code>gate.rework.review.re-execute.failed</code> 审计与会话 <code>agent/error</code>；修复节点遇到未安装、未登录或配置无效时不再继续重试；CLI <code>run</code>、<code>status</code> 和 Web 事件流只展示最近一次恢复之后的原因。状态机不变：节点执行的确定性失败仍是 <code>interrupted</code>，不自动重试；自动修复节点的确定性失败按修复耗尽处理，运行停在 <code>blocked</code>，CLI 直接给出对应的下一步。修复或评审重跑失败后又成功时，旧的失败不再作为原因显示。</p>
@@ -21,32 +26,12 @@
 <p><a href="../../packages/core/src/workflow/run-plan.ts">run-plan.ts</a>保存完整模板、workflow/goal 模式、Provider/确认上下文及受模板引用的仓库命令描述符。v3 追加 <code>repoCommands</code>，记录来源、命令、适用性或缺失决定；模板内联命令优先，无 commandRef 的模板不依赖未使用的仓库配置。</p>
 <p>canonical JSON 只排除顶层 digest，保留嵌套同名字段；顶层 input/options/plan 摘要必须一致；不一致时，在产生任何运行目录、DB 或 Audit 副作用之前拒绝该计划。恢复验证持久计划、模式、完整性与允许派生的修复/返工节点，不能仅校验模板名称。</p>
 <p>Web 公开预览只返回可审阅摘要，以及每项检查的来源与计划执行或跳过方式，不泄漏原始命令、args、env 或不适用理由。逐项比较只在同服务实例及同上下文有效；配置变更需刷新后重新确认，不自动接受新 digest。</p>
-<table>
-<thead>
-<tr>
-<th>executionBinding</th>
-<th>合同</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>frozen</td>
-<td>有效 v3，执行/恢复/修复/返工使用受理时检查记录，执行前仍做完整性校验</td>
-</tr>
-<tr>
-<td>legacy-unbound</td>
-<td>v1/v2/无快照兼容路径；commandRef 仍解析当前配置，v2 内联命令保持已存模板值；不自动升级</td>
-</tr>
-<tr>
-<td>invalid</td>
-<td>记录无效，拒绝依此执行，保留原 Run 供核查</td>
-</tr>
-<tr>
-<td>unknown</td>
-<td>暂不可读或无法识别，不宣称冻结；由服务端继续校验</td>
-</tr>
-</tbody>
-</table>
+<table><thead><tr><th>executionBinding</th><th>合同</th></tr></thead><tbody>
+<tr><td>frozen</td><td>有效 v3，执行/恢复/修复/返工使用受理时检查记录，执行前仍做完整性校验</td></tr>
+<tr><td>legacy-unbound</td><td>v1/v2/无快照兼容路径；commandRef 仍解析当前配置，v2 内联命令保持已存模板值；不自动升级</td></tr>
+<tr><td>invalid</td><td>记录无效，拒绝依此执行，保留原 Run 供核查</td></tr>
+<tr><td>unknown</td><td>暂不可读或无法识别，不宣称冻结；由服务端继续校验</td></tr>
+</tbody></table>
 <p>绑定不冻结 package scripts 正文、测试代码、PATH 二进制、依赖和宿主环境。要使用新检查配置，应明确发起新任务。</p>
 <h2>3. 原子 Admission 与请求账本</h2>
 <p><a href="../../packages/core/src/db/admission-store.ts">admission-store.ts</a>以物理仓库作用域、Request ID 和规范化意图摘要识别请求。意图包含需求/引用、模式、模板、Profile、Provider、超时、脏工作区与网络确认等显式参数，实现不得用白名单静默丢弃意图字段。Request ID 为 8–128 个字符，由 ASCII 字母、数字、下划线或短横线组成。</p>
@@ -65,61 +50,21 @@
 <h2>5. 暂停、取消与退出证据</h2>
 <p>暂停记录 Run/Job 控制意图，活动 Agent/Gate 可继续至检查边界；回执不是即时进程冻结。初始 queued Job 被认领时若 Run 已暂停，认领方跳过 Agent/Gate 并将该 Job 结算为 done，Run 保持 paused。恢复若赶在认领前，可在原子入队事务内复用仍 queued、属于该 Run 的原 Admission Job 并解除暂停。事务必须同时复核 Run 非终态、原 Job 身份与状态；若原 Job 已结算为 done，则走正常恢复入队，若已有活跃 owner 则返回 active-job。禁止依据事务外旧读取返回已 done 的 Job，也不得产生两个活动执行 Job。</p>
 <p>取消先以终态 CAS 记录持久意图，passed/failed 赢家保持原结果。控制投递失败保留同 Run 重试入口，并由分批巡检补发；巡检游标到末尾后从头继续，单项失败不阻塞后续项；取消生命周期事件与 Session 状态在同库事务内协调，不重复追加已有事件。API 回执分别报告取消已记录、投递/观察待恢复及终态竞争，不宣称所有进程停止。</p>
-<table>
-<thead>
-<tr>
-<th>Job exitEvidence</th>
-<th>证明范围</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>never-started</td>
-<td>新版入队/Admission 原子记录的未开始事实；claim 原子清空；不能从历史 queued 推断</td>
-</tr>
-<tr>
-<td>managed-handles-closed</td>
-<td>生产执行 Promise 已排空，且该 Job scope 的全部受管理句柄已收到 close</td>
-</tr>
-<tr>
-<td>null/缺失</td>
-<td>未确认；历史 abortState=stopped、租约过期、kill 返回或 unregister 都不补造证据</td>
-</tr>
-</tbody>
-</table>
+<table><thead><tr><th>Job exitEvidence</th><th>证明范围</th></tr></thead><tbody>
+<tr><td>never-started</td><td>新版入队/Admission 原子记录的未开始事实；claim 原子清空；不能从历史 queued 推断</td></tr>
+<tr><td>managed-handles-closed</td><td>生产执行 Promise 已排空，且该 Job scope 的全部受管理句柄已收到 close</td></tr>
+<tr><td>null/缺失</td><td>未确认；历史 abortState=stopped、租约过期、kill 返回或 unregister 都不补造证据</td></tr>
+</tbody></table>
 <p>Registry 按 Job scope 隔离，旧代 close/kill 不污染新代。退出证据只覆盖 Tekon 管理的句柄；人工检查确认写 Audit，不伪造物理退出证据。</p>
 <h2>6. 显式恢复与代次确认</h2>
-<p><code>enqueueIfNoActiveByRunId</code> 在 <code>BEGIN IMMEDIATE</code> 内复核 Session→Run、Run 终态、最新执行 Job、确认身份和活动 Job，再完成恢复状态交接与入队。queued 复用是同一事务中的特例。执行 Job 按 createdAt/id 稳定排序，新代创建时间严格晚于前代，automation 不参与代次。唯一的终态旁路是显式失败重试：入队作业携带 <code>resume_options.retry=true</code> 且 Run 为 <code>failed</code> 时放行入队与认领（<code>claimNext</code> SQL 同形校验 <code>json_extract(resume_options,'$.retry')=1</code>），<code>passed</code>/<code>cancelled</code> 即使带 retry 标记仍拒绝，普通作业的终态守卫不变。</p>
-<table>
-<thead>
-<tr>
-<th>返回结果</th>
-<th>行为</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>enqueued</td>
-<td>已受理新 Job，或复用符合条件的初始 queued Job；不证明模型已开始</td>
-</tr>
-<tr>
-<td>active-job</td>
-<td>已有 queued/running/paused/cancelling 执行 Job，不重复入队</td>
-</tr>
-<tr>
-<td>terminal</td>
-<td>passed/cancelled 不可复活；failed 的裸恢复同样拒绝，仅显式 <code>retry</code> 入口可重新驱动</td>
-</tr>
-<tr>
-<td>exit-unconfirmed</td>
-<td>旧执行退出未知，需检查并显式确认</td>
-</tr>
-<tr>
-<td>stale-confirmation</td>
-<td>previousJobId 已过期，刷新后重新确认</td>
-</tr>
-</tbody>
-</table>
+<p><code>enqueueIfNoActiveByRunId</code> 在 <code>BEGIN IMMEDIATE</code> 内复核 Session→Run、Run 终态、最新执行 Job、确认身份和活动 Job，再完成恢复状态交接与入队。queued 复用是同一事务中的特例。执行 Job 按 createdAt/id 稳定排序，新代创建时间严格晚于前代，automation 不参与代次。唯一的终态旁路是显式失败重试：入队作业携带 <code>resume_options.retry=true</code> 且 Run 为 <code>failed</code> 时放行入队与认领（<code>claimNext</code> SQL 同形校验 <code>json_extract(resume_options,&#x27;$.retry&#x27;)=1</code>），<code>passed</code>/<code>cancelled</code> 即使带 retry 标记仍拒绝，普通作业的终态守卫不变。</p>
+<table><thead><tr><th>返回结果</th><th>行为</th></tr></thead><tbody>
+<tr><td>enqueued</td><td>已受理新 Job，或复用符合条件的初始 queued Job；不证明模型已开始</td></tr>
+<tr><td>active-job</td><td>已有 queued/running/paused/cancelling 执行 Job，不重复入队</td></tr>
+<tr><td>terminal</td><td>passed/cancelled 不可复活；failed 的裸恢复同样拒绝，仅显式 <code>retry</code> 入口可重新驱动</td></tr>
+<tr><td>exit-unconfirmed</td><td>旧执行退出未知，需检查并显式确认</td></tr>
+<tr><td>stale-confirmation</td><td>previousJobId 已过期，刷新后重新确认</td></tr>
+</tbody></table>
 <p>历史 interrupted 无 Job 时需显式 <code>previousJobId=null</code>；CLI 使用字面 <code>none</code>，不能用省略代替。人工确认必须同时带 confirmStopped 和当前 previousJobId。恢复权交接收敛遗留 running Node/RoleRun 为 interrupted，保留 worktree 与已完成 Agent 证据；已完成 Agent 的待执行 Gate 从 Gate 位置继续。</p>
 <p>正常关闭宿主在首次 Gate 执行中打断命令时，保留已完成 Agent、原工作树和 awaiting-gate 节点，Run 记 interrupted；显式恢复只继续 Gate。关停或取消信号优先于迟到的成功/失败结果，不因此启动修复、耗尽重试或提交工作树。被终止的 Gate 尝试可以保留 failed 结果，以 <code>gate.execution.interrupted</code> 关联停止原因；它不等于一次真正的质量失败。</p>
 <p>返工后重新执行 reviewer 时，其工作树保留至该节点全部 Gate 通过，再由 NodeExecutor 统一提交释放。修复意图刚写入而原工作树仍有效时，优先使用经校验的原租约。自动修复已完成后的 Gate 中断，通过同 Run 的最后修复意图、失败 Gate、确定性修复节点及工作树租约恢复关联；后续重新执行原节点创建的租约优先于历史修复。真实 Gate 执行前必须找到合法的活动工作树；错误关联、歧义或缺失证据明确阻断，不回退主仓库。</p>
@@ -143,10 +88,17 @@
 <p>早期技术方案、架构草案、ADR 与 PR #37 全面审查的有效结论已全部归并至本合同及产品、设计、手册固定入口，重复过程正文已从工作树移除；需要追溯历史讨论时可从 Git 历史检索，正式验收证据保留在 <code>docs/reviews/</code>。未实现的持续协作、跨设备 Worker 与强隔离档位统一在<a href="../product/tekon-current-product-scope.md">现行产品范围</a>与<a href="../product/tekon-ade-product-blueprint.md">ADE 产品蓝图</a>中标注。</p>
 <h2>10. 工作台回溯、只读隔离与跨 Agent 能力交接合同（v0.42.0 / Schema v9）</h2>
 <ol>
-<li><strong>双表回溯与审计链覆盖</strong>：保持历史 <code>role_runs</code> 外键与恢复约束不变，Schema v9 增量引入 <code>execution_attempts</code>（<code>kind = node | planning | followup | repair | external</code>，允许 <code>node_id = null</code>）、<code>provider_invocations</code>、<code>blueprint_versions</code>、<code>external_tasks</code> 与 <code>evidence_items</code>。每次执行落盘 <code>.tekon/runs/&lt;runId&gt;/attempts/&lt;attemptId&gt;/prompt.redacted.md</code> 与 <code>context-manifest.json</code>（位于 4 段 <code>outputDir</code> 之外，保住 Codex 路径合同）。工作台关键决策经 <code>audit_events</code> 哈希链留档，<code>audit.verifyDetailed(runId)</code> 区分链完整但零覆盖（<code>coverageStatus: 'empty'</code>）与有效覆盖（<code>'present'</code>）。</li>
-<li><strong>上下文效率与增量复用</strong>：同角色默认无状态（<code>auto</code> 走稳定前缀以命中 Provider Prompt Cache）；仅 <code>contextMode: 'reuse'</code> 且同时满足匹配键（driver/model/effort/systemPromptHash/workspaceMode）一致、非 <code>worktree</code>、5 分钟 TTL 与无中途压缩/返工四条件时走 Delta Prompt。Claude 与 Codex 的缓存命中率统一归一至 <code>[0, 100]</code>，并保留 <code>cacheWriteTokens</code> 与 <code>costUsd</code>；适配器 <code>--resume</code> 回退收窄至显式 <code>session_not_found</code> 失败。</li>
-<li><strong>只读沙箱、源码快照与确认点 CAS</strong>：<code>workspace: 'none'</code> 节点由适配器强制只读沙箱（Codex <code>--sandbox read-only</code>，Claude 禁用 <code>Edit</code>/<code>Write</code>/<code>NotebookEdit</code> 且 Bash 白名单收敛至 <code>git status/diff/log</code>，AGY <code>--sandbox --mode plan</code>）；上游 <code>worktree</code> 节点提升提交后记录 <code>workflow_instances.source_commit</code>，下游只读节点自动挂载该提交的 detached 只读工作树并在 <code>finally</code> 释放。<code>approveCheckpoint</code> 按 <code>decision_version</code> / <code>expectedNodeId</code> / <code>expectedAttemptGeneration</code> 做 CAS 校验，过期拒绝为 <code>CHECKPOINT_STALE</code>（HTTP 409）。</li>
-<li><strong>跨 Agent 外部任务交接（P1-A）</strong>：沿用封闭 <code>workflow_instances.status = 'paused'</code>，扩展 <code>pause_reason = 'awaiting_external'</code>。能力路由遵循「本机确定性模拟器 CLI（<code>xcrun</code>/<code>idb</code>/<code>adb</code>/<code>hdc</code>） &gt; 本机 Agent 能力 &gt; 外部交接」。<code>external_tasks</code> 经 <code>offered → submitted → verified → completed</code>（或 <code>rejected</code>/<code>expired</code>/<code>cancelled</code>）流转，回传强制验证 <code>handoffToken</code> 的 SHA-256 恒时比对、有效期、输入指纹/提交绑定、幂等键与凭据扫描；二进制证据经 <code>EvidenceStore</code> 落盘 <code>.tekon/runs/&lt;runId&gt;/evidence/&lt;sha256&gt;.&lt;ext&gt;</code>（拒软链/越界，单文件 ≤20MB、单次 ≤50MB）。</li>
-<li><strong>原生 Antigravity（<code>agy</code>）适配器与只读输出契约（v0.43.0）</strong>：<code>agy</code> 注册为内置 Provider，默认采用 <code>--input-format stream-json --output-format stream-json</code> 经 stdin 传入 prompt 以避免大上下文触发 argv <code>E2BIG</code>（历史 <code>arg-append</code> 快照路径按完整 <code>-p=&lt;prompt&gt;</code>+NUL 强制 96 KiB 跨平台 UTF-8 字节上限预检，超限报 <code>AGY_PROMPT_TOO_LARGE</code> 且不静默截断），支持 6 档 <code>--effort</code>、<code>--model</code>、<code>--resume</code> 与基于结构化错误/stderr 的 <code>session_not_found</code> 全量回退（严格限定缺失主语为 <code>session</code>/<code>thread</code>/<code>conversation</code>，排除权限/认证/429/API key/token 错误并覆盖 exit-0 协议错误）。<code>agy</code> 适配器按 Provider 身份拒绝任意未受控自定义 <code>args</code>（不依赖命令名 basename），合并 <code>permissionProfile.sandbox === 'read-only'</code> 与 <code>readOnlyWorkspace</code> 取最严只读姿态（<code>--sandbox --mode plan</code>）；可写工作区仅支持 <code>approval !== 'on-request'</code>（<code>--mode accept-edits</code>），当可写节点声明 <code>approval === 'on-request'</code> 时按 fail-closed 拒绝（<code>AGY_APPROVAL_UNSUPPORTED</code>，因 <code>agy --mode</code> 仅支持 <code>plan</code>/<code>accept-edits</code>/<code>auto</code> 而无独立逐项审批标志，不留继承外部自动编辑配置的窗口）；可写 <code>--add-dir</code> 统一 <code>realpathSync</code> 祖先规范化并按平台路径分隔符逐段校验无 <code>..</code> 穿越与软链逃逸。需明确：<code>agy</code> CLI 自身未提供细粒度工具拒绝列表与独立网络出口阻断参数，相关策略属于提示与上层网关边界而非 OS 沙箱。所有 Provider 探测与 preflight 均按 Provider 精确隔离环境变量并通过 <code>passthroughEnvSchema</code> 拦截 <code>NODE_OPTIONS</code> 等保留变量（AGY 仅放行基础变量、<code>GOOGLE_API_KEY</code> 及 <code>AGY_*</code>/<code>ANTIGRAVITY_*</code>/<code>GEMINI_*</code>）。<code>workspace: none</code> 只读节点统一采用严格 stdout-only 纯 Markdown + 末尾专用 <code>```tekon-handoff</code> 围栏契约（不读取输出目录残留文件，绝不触碰正文普通 <code>```json</code> 块；纯交接块无正文或缺失必选产物时返回失败诊断，合法短正文按非空正常固化）；Web 管理端以纯 React 虚拟 DOM 安全渲染 Markdown（禁止原始 HTML 与 <code>javascript:</code>/<code>data:</code> 协议链接）。</li>
+<li>1. <strong>双表回溯与审计链覆盖</strong>：保持历史 <code>role_runs</code> 外键与恢复约束不变，Schema v9 增量引入 <code>execution_attempts</code>（<code>kind = node | planning | followup | repair | external</code>，允许 <code>node_id = null</code>）、<code>provider_invocations</code>、<code>blueprint_versions</code>、<code>external_tasks</code> 与 <code>evidence_items</code>。每次执行落盘 <code>.tekon/runs/&lt;runId&gt;/attempts/&lt;attemptId&gt;/prompt.redacted.md</code> 与 <code>context-manifest.json</code>（位于 4 段 <code>outputDir</code> 之外，保住 Codex 路径合同）。工作台关键决策经 <code>audit_events</code> 哈希链留档，<code>audit.verifyDetailed(runId)</code> 区分链完整但零覆盖（<code>coverageStatus: &#x27;empty&#x27;</code>）与有效覆盖（<code>&#x27;present&#x27;</code>）。</li>
+<li>2. <strong>上下文效率与增量复用</strong>：同角色默认无状态（<code>auto</code> 走稳定前缀以命中 Provider Prompt Cache）；仅 <code>contextMode: &#x27;reuse&#x27;</code> 且同时满足匹配键（driver/model/effort/systemPromptHash/workspaceMode）一致、非 <code>worktree</code>、5 分钟 TTL 与无中途压缩/返工四条件时走 Delta Prompt。Claude 与 Codex 的缓存命中率统一归一至 <code>[0, 100]</code>，并保留 <code>cacheWriteTokens</code> 与 <code>costUsd</code>；适配器 <code>--resume</code> 回退收窄至显式 <code>session_not_found</code> 失败。</li>
+<li>3. <strong>只读沙箱、源码快照与确认点 CAS</strong>：<code>workspace: &#x27;none&#x27;</code> 节点由适配器强制只读沙箱（Codex <code>--sandbox read-only</code>，Claude 禁用 <code>Edit</code>/<code>Write</code>/<code>NotebookEdit</code> 且 Bash 白名单收敛至 <code>git status/diff/log</code>，AGY <code>--sandbox --mode plan</code>）；上游 <code>worktree</code> 节点提升提交后记录 <code>workflow_instances.source_commit</code>，下游只读节点自动挂载该提交的 detached 只读工作树并在 <code>finally</code> 释放。<code>approveCheckpoint</code> 按 <code>decision_version</code> / <code>expectedNodeId</code> / <code>expectedAttemptGeneration</code> 做 CAS 校验，过期拒绝为 <code>CHECKPOINT_STALE</code>（HTTP 409）。</li>
+<li>4. <strong>跨 Agent 外部任务交接（P1-A）</strong>：沿用封闭 <code>workflow_instances.status = &#x27;paused&#x27;</code>，扩展 <code>pause_reason = &#x27;awaiting_external&#x27;</code>。能力路由遵循「本机确定性模拟器 CLI（<code>xcrun</code>/<code>idb</code>/<code>adb</code>/<code>hdc</code>） &gt; 本机 Agent 能力 &gt; 外部交接」。<code>external_tasks</code> 经 <code>offered → submitted → verified → completed</code>（或 <code>rejected</code>/<code>expired</code>/<code>cancelled</code>）流转，回传强制验证 <code>handoffToken</code> 的 SHA-256 恒时比对、有效期、输入指纹/提交绑定、幂等键与凭据扫描；二进制证据经 <code>EvidenceStore</code> 落盘 <code>.tekon/runs/&lt;runId&gt;/evidence/&lt;sha256&gt;.&lt;ext&gt;</code>（拒软链/越界，单文件 ≤20MB、单次 ≤50MB）。</li>
+<li>5. <strong>原生 Antigravity（<code>agy</code>）适配器与只读输出契约（v0.43.0）</strong>：<code>agy</code> 注册为内置 Provider，默认采用 <code>--input-format stream-json --output-format stream-json</code> 经 stdin 传入 prompt 以避免大上下文触发 argv <code>E2BIG</code>（历史 <code>arg-append</code> 快照路径按完整 <code>-p=&lt;prompt&gt;</code>+NUL 强制 96 KiB 跨平台 UTF-8 字节上限预检，超限报 <code>AGY_PROMPT_TOO_LARGE</code> 且不静默截断），支持 6 档 <code>--effort</code>、<code>--model</code>、<code>--resume</code> 与基于结构化错误/stderr 的 <code>session_not_found</code> 全量回退（严格限定缺失主语为 <code>session</code>/<code>thread</code>/<code>conversation</code>，排除权限/认证/429/API key/token 错误并覆盖 exit-0 协议错误）。<code>agy</code> 适配器按 Provider 身份拒绝任意未受控自定义 <code>args</code>（不依赖命令名 basename），合并 <code>permissionProfile.sandbox === &#x27;read-only&#x27;</code> 与 <code>readOnlyWorkspace</code> 取最严只读姿态（<code>--sandbox --mode plan</code>）；可写工作区仅支持 <code>approval !== &#x27;on-request&#x27;</code>（<code>--mode accept-edits</code>），当可写节点声明 <code>approval === &#x27;on-request&#x27;</code> 时按 fail-closed 拒绝（<code>AGY_APPROVAL_UNSUPPORTED</code>，因 <code>agy --mode</code> 仅支持 <code>plan</code>/<code>accept-edits</code>/<code>auto</code> 而无独立逐项审批标志，不留继承外部自动编辑配置的窗口）；可写 <code>--add-dir</code> 统一 <code>realpathSync</code> 祖先规范化并按平台路径分隔符逐段校验无 <code>..</code> 穿越与软链逃逸。需明确：<code>agy</code> CLI 自身未提供细粒度工具拒绝列表与独立网络出口阻断参数，相关策略属于提示与上层网关边界而非 OS 沙箱。所有 Provider 探测与 preflight 均按 Provider 精确隔离环境变量并通过 <code>passthroughEnvSchema</code> 拦截 <code>NODE_OPTIONS</code> 等保留变量（AGY 仅放行基础变量、<code>GOOGLE_API_KEY</code> 及 <code>AGY_*</code>/<code>ANTIGRAVITY_*</code>/<code>GEMINI_*</code>）。<code>workspace: none</code> 只读节点统一采用严格 stdout-only 纯 Markdown + 末尾专用 ```<code> </code>`<code>tekon-handoff </code>``<code> 围栏契约（不读取输出目录残留文件，绝不触碰正文普通 </code>``<code> </code>`<code>json </code>``<code> 块；纯交接块无正文或缺失必选产物时返回失败诊断，合法短正文按非空正常固化）；Web 管理端以纯 React 虚拟 DOM 安全渲染 Markdown（禁止原始 HTML 与 </code>javascript:<code>/</code>data:` 协议链接）。</li>
 </ol>
-<footer>Markdown SHA-256: 30a8328689b537662fd2247d05c2ef81634a197e6882a79c18fa546e530662eb</footer></main></body></html>
+<h2>11. M1a ADE 核心闭环合同（v0.44.0 / Schema v10）</h2>
+<ol>
+<li>1. <strong>多项目 Hub、作用域令牌与统一鉴权</strong>：<code>~/.tekon/hub/hub.sqlite</code> 维护 <code>projects</code>、<code>principals</code> 与 <code>hub_settings</code>，通过 Hub 单实例锁（<code>hub.lock</code>）防止并发损坏。所有项目与角色数据读取 RPC（含旧版 <code>project.list/overview/detail</code>、<code>role.list/get</code>）统一升级为 <code>auth: &#x27;session&#x27;</code>，<code>auth: &#x27;token&#x27;</code> Body Token 归一化为受限 Principal 后走统一 <code>authorizePrincipalForProcedure</code> 校验，匿名回环白名单仅保留 <code>project.health</code>、<code>workflow.list</code>、<code>workflow.plan</code>。历史 <code>.tekon/web-session.json</code> 令牌仅限默认项目，不通过 <code>isHubGlobalAdmin()</code>；本地逃生舱与高危设置固定要求 <code>ownerSessionOnly</code>。每次 RPC 与定时 SSE 均复核仓库物理身份与令牌吊销状态；测试运行环境（<code>VITEST=true</code> / <code>NODE_ENV=test</code>）自动将 <code>userHome</code> 隔离至仓库临时目录，避免污染用户 <code>~/.tekon/hub/hub.sqlite</code>。</li>
+<li>2. <strong>L1 统一工具链与角色 Persona</strong>：<code>~/.tekon/tools/tools.lock.json</code> 统一登记受管 Skills 与 MCP，安装/更新/删除均校验受管根目录及路径组件拒绝符号链接与目录逃逸。MCP 运行时准入冻结允许列表，容灾切换不得扩大已挂载 MCP；Codex 隔离 <code>CODEX_HOME</code> 在私有系统临时目录（<code>0o700</code>）按 <code>try/finally</code> 创建并销毁，绝不写入 <code>outputDir</code>。</li>
+<li>3. <strong>自动容灾与无损脏工作树保护</strong>：<code>archiveAndResetDirtyWorktree()</code> 对 <code>git status --porcelain=v1 -uall -z</code> 原始路径字节流、已提交/暂存/未暂存 Diff 以及未跟踪文件执行严格 UTF-8 校验（<code>fatal: true, ignoreBOM: true</code>，保留 BOM 与 POSIX 权限位），遇二进制、符号链接、非 UTF-8 路径/内容、超 2 MiB 或 <code>opened_tree_digest</code> 变化时按 fail-closed 拒绝重置并保留现场；重置前原子落盘脱敏补丁及 <code>0o600</code> 本地无损恢复快照（<code>.recovery.local.json</code>）。<code>releaseLease()</code> 默认启用脏保护（与 <code>cleanupRun()</code> 共用 <code>isWorktreeDirtyForCleanup()</code> <code>-uall -z</code> 检测），<code>cleanupRun()</code> 在 <code>rev-list</code> 失败或存在未提升提交时按 fail-closed 保留节点分支。</li>
+<li>4. <strong>Code Diff 行级审阅、单飞返工与并行 DAG</strong>：Schema v10 新增 <code>diff_review_batches</code> / <code>diff_review_comments</code> 及相关状态列；<code>git-diff.ts</code> 仅按前两个 <code>\t</code> 分割以完整保留含制表符文件名；<code>commitDiffReviewBatch</code> 校验幂等语义一致性（<code>action</code>/<code>targetNodeId</code>/<code>scopeKind</code>），<code>executeReworkFromNode</code> 以同步进程内单飞锁 + 单 SQLite 事务条件 CAS 绑定 <code>triggered_attempt_generation</code>，<code>rollbackDiffReviewBatch</code> 严禁回滚已生效批次。DAG 准入使用单遍 Glob 静态写域互斥检查（保留 POSIX 反斜杠字面量）；多层未汇合分支后继（如 <code>A -&gt; C -&gt; Merge &lt;- B</code>）延迟提升并由 Fan-in 裁剪冗余祖先分支，在 detached 临时工作树顺序合并并拒绝清理含未暂存人工修改的工作树（<code>MERGE_WORKTREE_DIRTY</code> / <code>MERGE_WORKTREE_EXISTS</code>），最终通过前强制全量祖先复核。</li>
+<li>5. <strong>检查点原子性与外部交接确定性产物</strong>：串行、并行与外部交接的 <code>confirmAfter</code> 节点在人工批准前统一保持 <code>status = &#x27;paused&#x27;</code> 且 <code>pause_reason = &#x27;confirm_checkpoint&#x27;</code>，审批与 <code>decision_version</code> CAS 在单一事务内原子提交，<code>retryNode</code> / <code>reworkFromNode</code> 显式阻断绕过未审批确认点与未解决合并冲突。外部交接提交时清洗调用方传入的 <code>__verified*</code> 保留键并原子预分配确定性产物 ID（<code>artifact_ext_&lt;externalTaskId&gt;</code>），崩溃恢复重放按三重绑定（<code>pause_reason</code> / <code>current_node_id</code> / <code>attempt_generation</code>）及预分配 ID 精确幂等补齐，免疫时钟回拨与跨 attempt 误认领。</li>
+</ol><footer>Source: tekon-runtime-contract.md · SHA-256: <code>f00b93bfbf73bbfe64258af465a33f769babc8ad5222d270e66603a145e4f2c8</code></footer></main></body></html>
