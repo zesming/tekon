@@ -188,6 +188,7 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   'push.unsubscribe': { requiredScope: 'read', requiresProject: false },
   'inbox.list': { requiredScope: 'read', requiresProject: false },
   'im.status': { requiredScope: 'read', requiresProject: false },
+  'im.updateConfig': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
   'im.listBindings': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
   'im.bind': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
   'im.unbind': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },

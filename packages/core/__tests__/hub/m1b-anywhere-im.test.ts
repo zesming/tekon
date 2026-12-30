@@ -37,6 +37,7 @@ import {
   readDeliveryDeclaration,
   findDeviceByPrincipalId,
   generateE2ERelayKeyPair,
+  getHubSettings,
   httpsPostPinnedPublicIp,
   isLarkConsumerReadyStderrLine,
   isPrivateOrRestrictedIp,
@@ -46,6 +47,7 @@ import {
   listHubDevices,
   listImBindings,
   listImTaskRoutes,
+  listLarkCliProfiles,
   listPasskeyCredentials,
   listPushSubscriptions,
   migrateDatabase,
@@ -62,6 +64,7 @@ import {
   touchDeviceLastSeenByPrincipal,
   unbindImAccount,
   unregisterPushSubscription,
+  updateHubSettings,
   verifyAppShellIntegrity,
   verifyHubAuditChain,
   verifyStepUpAssertion,
@@ -2050,6 +2053,261 @@ process.exit(0);
       }
       if (prevEnvProfile === undefined) delete process.env.TEKON_LARK_PROFILE;
       else process.env.TEKON_LARK_PROFILE = prevEnvProfile;
+    }
+  });
+
+  it('B8: persists validated HubSettings larkProfile/larkAutoStart and lists sanitized lark-cli profiles', async () => {
+    const fakeHome = makeTmp('tekon-m1b-lark-cfg-');
+    const db = openHubDatabase({ userHome: fakeHome });
+    try {
+      const owner = createOwnerLocalPrincipal();
+      expect(getHubSettings(db).larkAutoStart).toBe(false);
+      expect(getHubSettings(db).larkProfile).toBeUndefined();
+
+      const updated = updateHubSettings(
+        db,
+        { larkProfile: 'tekon', larkAutoStart: true },
+        owner,
+      );
+      expect(updated.larkProfile).toBe('tekon');
+      expect(updated.larkAutoStart).toBe(true);
+      expect(getHubSettings(db)).toMatchObject({ larkProfile: 'tekon', larkAutoStart: true });
+
+      expect(() => updateHubSettings(db, { larkProfile: '--evil' }, owner)).toThrow(
+        /LARK_INVALID_PROFILE/u,
+      );
+
+      const cleared = updateHubSettings(db, { larkProfile: '', larkAutoStart: false }, owner);
+      expect(cleared.larkProfile).toBeUndefined();
+      expect(cleared.larkAutoStart).toBe(false);
+
+      // MF-04: Corrupted DB records (`larkAutoStart: "false"` / `{}`, invalid `larkProfile: "--evil"`) MUST fail closed!
+      expect(() =>
+        updateHubSettings(db, { larkAutoStart: 'true' as unknown as boolean }, owner),
+      ).toThrow(/LARK_INVALID_CONFIG/u);
+
+      db.prepare(
+        `insert into hub_settings (key, value_json, updated_at) values (?, ?, ?)
+         on conflict(key) do update set value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      ).run(
+        'hub.preferences',
+        JSON.stringify({ larkProfile: '--evil', larkAutoStart: 'false', maxHubConcurrency: 4 }),
+        new Date().toISOString(),
+      );
+      const corrupted = getHubSettings(db);
+      expect(corrupted.larkAutoStart).toBe(false);
+      expect(corrupted.larkProfile).toBeUndefined();
+      expect(corrupted.larkProfileError).toContain('LARK_INVALID_PROFILE');
+
+      // Unrelated settings update MUST be rejected on corrupted row rather than silently washing away error!
+      expect(() => updateHubSettings(db, { maxHubConcurrency: 6 }, owner)).toThrow(
+        /HUB_SETTINGS_CORRUPTED/u,
+      );
+      expect(getHubSettings(db).larkProfileError).toContain('LARK_INVALID_PROFILE');
+
+      // Explicit valid larkProfile repair by Owner clears larkProfileError cleanly
+      const repaired = updateHubSettings(db, { larkProfile: 'tekon', larkAutoStart: true }, owner);
+      expect(repaired.larkProfile).toBe('tekon');
+      expect(repaired.larkProfileError).toBeUndefined();
+      expect(getHubSettings(db).larkProfileError).toBeUndefined();
+
+      // MF-R2-01 + MF-R3-01 + MF-R4-01 + MF-R5-01: Unparseable / non-object / explicit null / hostile sibling field rows
+      // (even WITHOUT larkProfile!) MUST ALL report larkProfileError, force larkAutoStart=false, reject non-repair
+      // writes & non-Owner repair (no actor / issued-token / worker), and leave the raw corrupted row untouched!
+      const nonOwnerTok = issueScopedToken(db, {
+        label: 'Read Only Core',
+        scopes: ['read'],
+        projectIds: ['*'],
+        issuer: owner,
+      });
+      const workerPrincipal = {
+        ...owner,
+        id: 'worker_principal_test',
+        kind: 'worker' as const,
+      };
+      const ownerSessionPrincipal = {
+        ...owner,
+        id: 'owner_session_test',
+        kind: 'owner-session' as const,
+      };
+      for (const badJson of [
+        '{',
+        'null',
+        '[]',
+        JSON.stringify({ larkProfile: null, larkAutoStart: true }),
+        JSON.stringify({ larkProfile: '--evil', maxHubConcurrency: { toString: null } }),
+        JSON.stringify({ maxHubConcurrency: { toString: null }, larkAutoStart: true }),
+      ]) {
+        db.prepare(
+          `insert into hub_settings (key, value_json, updated_at) values (?, ?, ?)
+           on conflict(key) do update set value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        ).run('hub.preferences', badJson, new Date().toISOString());
+        const readBad = getHubSettings(db);
+        expect(readBad.larkProfile).toBeUndefined();
+        expect(readBad.larkAutoStart).toBe(false);
+        expect(readBad.larkProfileError).toContain('LARK_INVALID_PROFILE');
+
+        // Ordinary write (no larkProfile) rejected for everyone & corrupted state stays intact on re-read
+        expect(() => updateHubSettings(db, { larkAutoStart: true })).toThrow(/HUB_SETTINGS_CORRUPTED/u);
+        expect(() => updateHubSettings(db, { larkAutoStart: true }, nonOwnerTok.principal)).toThrow(
+          /HUB_SETTINGS_CORRUPTED/u,
+        );
+        expect(() => updateHubSettings(db, { maxHubConcurrency: 6 }, owner)).toThrow(
+          /HUB_SETTINGS_CORRUPTED/u,
+        );
+        const afterOrdinaryReject = getHubSettings(db);
+        expect(afterOrdinaryReject.larkProfile).toBeUndefined();
+        expect(afterOrdinaryReject.larkAutoStart).toBe(false);
+        expect(afterOrdinaryReject.larkProfileError).toContain('LARK_INVALID_PROFILE');
+
+        // Explicit empty-string repair requires Owner principal in Core itself (no actor / issued-token / worker all rejected)
+        expect(() => updateHubSettings(db, { larkProfile: '' })).toThrow(/OWNER_SESSION_REQUIRED/u);
+        expect(() => updateHubSettings(db, { larkProfile: '' }, nonOwnerTok.principal)).toThrow(
+          /OWNER_SESSION_REQUIRED/u,
+        );
+        expect(() => updateHubSettings(db, { larkProfile: '' }, workerPrincipal)).toThrow(
+          /OWNER_SESSION_REQUIRED/u,
+        );
+        // Raw corrupted row MUST remain completely untouched after rejected repairs
+        const rawAfterReject = db
+          .prepare('select value_json from hub_settings where key = ?')
+          .get('hub.preferences') as { value_json: string };
+        expect(rawAfterReject.value_json).toBe(badJson);
+        const readAfterReject = getHubSettings(db);
+        expect(readAfterReject.larkAutoStart).toBe(false);
+        expect(readAfterReject.larkProfileError).toContain('LARK_INVALID_PROFILE');
+      }
+      // owner-session explicit empty-string repair recovers corrupted row cleanly
+      const recoveredSession = updateHubSettings(
+        db,
+        { larkProfile: '', larkAutoStart: false },
+        ownerSessionPrincipal,
+      );
+      expect(recoveredSession.larkProfile).toBeUndefined();
+      expect(recoveredSession.larkAutoStart).toBe(false);
+      expect(recoveredSession.larkProfileError).toBeUndefined();
+      const persistedAfterSession = getHubSettings(db);
+      expect(persistedAfterSession.larkProfile).toBeUndefined();
+      expect(persistedAfterSession.larkAutoStart).toBe(false);
+      expect(persistedAfterSession.larkProfileError).toBeUndefined();
+
+      // owner-local explicit named profile update also works cleanly
+      const recoveredLocal = updateHubSettings(db, { larkProfile: 'bot_a', larkAutoStart: false }, owner);
+      expect(recoveredLocal.larkProfile).toBe('bot_a');
+      expect(recoveredLocal.larkProfileError).toBeUndefined();
+
+      // MF-R3-02 + MF-R4-02: Dual concurrent stop() awaits in-flight slow sendStatusCard(), AND a failing outbound
+      // send produces ZERO unhandledRejection events!
+      const slowSendStub = join(fakeHome, 'slow-send-lark.mjs');
+      const sendDoneFile = join(fakeHome, 'send-done.flag');
+      writeFileSync(
+        slowSendStub,
+        `#!/usr/bin/env node
+import { writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('oc_chat_fail')) {
+  setTimeout(() => process.exit(1), 40);
+} else if (args.includes('+messages-send')) {
+  setTimeout(() => {
+    writeFileSync(${JSON.stringify(sendDoneFile)}, 'done', 'utf8');
+    process.stdout.write(JSON.stringify({ ok: true, data: { message_id: 'om_slow_1' } }));
+    process.exit(0);
+  }, 220);
+} else {
+  process.exit(0);
+}
+`,
+        { mode: 0o755 },
+      );
+      const slowSendAdapter = new LarkCliImAdapter({ bin: slowSendStub, profile: 'bot_a' });
+      let sendFinished = false;
+      const sendPromise = slowSendAdapter
+        .sendStatusCard('oc_chat_slow', {
+          projectId: 'p1',
+          projectName: 'P1',
+          runId: 'run_slow',
+          title: 'Slow',
+          status: 'running',
+          summaryMarkdown: 'ok',
+          webDeepLink: 'https://tekon.local/',
+        })
+        .then(() => {
+          sendFinished = true;
+        });
+      // Fire TWO concurrent stop() calls while outbound sendStatusCard is still running (220ms)
+      let stopADoneBeforeSend = false;
+      let stopBDoneBeforeSend = false;
+      const stopWaitA = slowSendAdapter.stop().then(() => {
+        if (!sendFinished) stopADoneBeforeSend = true;
+      });
+      const stopWaitB = slowSendAdapter.stop().then(() => {
+        if (!sendFinished) stopBDoneBeforeSend = true;
+      });
+      await Promise.all([sendPromise, stopWaitA, stopWaitB]);
+      expect(sendFinished).toBe(true);
+      expect(stopADoneBeforeSend).toBe(false);
+      expect(stopBDoneBeforeSend).toBe(false);
+      expect(existsSync(sendDoneFile)).toBe(true);
+
+      // MF-R4-02: Failing outbound send + concurrent stop() MUST NOT trigger unhandledRejection!
+      const unhandledReasons: unknown[] = [];
+      const onUnhandled = (reason: unknown) => {
+        unhandledReasons.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const failingSend = slowSendAdapter.sendText('oc_chat_fail', 'fail me');
+        const caughtSend = failingSend.catch((err) => err as Error);
+        await Promise.all([caughtSend, slowSendAdapter.stop(), slowSendAdapter.stop()]);
+        const sendErr = await caughtSend;
+        expect(sendErr).toBeInstanceOf(Error);
+        expect((sendErr as Error).message).toContain('LARK_SEND_FAILED');
+        await new Promise((r) => setTimeout(r, 40));
+        expect(unhandledReasons).toEqual([]);
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+
+      // MF-R2-03: Dual SQLite connections (simulating CLI + Web Hub) preserve distinct field updates & atomic audit chain!
+      const dbPeer = openHubDatabase({ userHome: fakeHome });
+      try {
+        updateHubSettings(db, { larkProfile: 'bot_b' }, owner);
+        updateHubSettings(dbPeer, { larkAutoStart: true }, owner);
+        const merged = getHubSettings(db);
+        expect(merged.larkProfile).toBe('bot_b');
+        expect(merged.larkAutoStart).toBe(true);
+        expect(verifyHubAuditChain(db).valid).toBe(true);
+      } finally {
+        dbPeer.close();
+      }
+
+      // listLarkCliProfiles projects ONLY safe fields, strips user/secrets, rejects unsafe profile names!
+      const profListStub = join(fakeHome, 'profile-list-lark.mjs');
+      writeFileSync(
+        profListStub,
+        `#!/usr/bin/env node
+process.stdout.write(JSON.stringify([
+  { name: 'default_app', appId: 'cli_aaa', brand: 'feishu', active: true, user: 'Sensitive Name', appSecret: 'sec_123' },
+  { name: 'tekon', appId: 'cli_bbb', brand: 'feishu', active: false },
+  { name: 'tekon', appId: 'cli_dup', brand: 'feishu', active: false },
+  { name: '--evil', appId: 'cli_bad' },
+  { name: 'bad\\nname', appId: 'cli_bad2' }
+]));
+`,
+        { mode: 0o755 },
+      );
+      const profiles = await listLarkCliProfiles({ bin: profListStub });
+      expect(profiles).toEqual([
+        { name: 'default_app', appId: 'cli_aaa', brand: 'feishu', active: true },
+        { name: 'tekon', appId: 'cli_bbb', brand: 'feishu', active: false },
+      ]);
+      expect(JSON.stringify(profiles)).not.toContain('Sensitive Name');
+      expect(JSON.stringify(profiles)).not.toContain('sec_123');
+
+      // Missing binary fails open to empty list
+      expect(await listLarkCliProfiles({ bin: join(fakeHome, 'missing-lark-cli') })).toEqual([]);
+    } finally {
+      db.close();
     }
   });
 });

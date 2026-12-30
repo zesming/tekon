@@ -389,8 +389,29 @@ export function AnywhereSettingsPanel({
   const [imStatus, setImStatus] = useState<{
     larkCli: Record<string, unknown>;
     larkGateway: { running: boolean; connected: boolean; lastError: string | null };
+    config?: {
+      profile: string | null;
+      autoStart: boolean;
+      effectiveProfile: string | null;
+      profileSource: 'env' | 'settings' | 'default';
+    };
+    availableProfiles?: Array<{
+      name: string;
+      appId?: string;
+      brand?: string;
+      active?: boolean;
+    }>;
     bindingCount: number;
   } | null>(null);
+  const [imConfigProfile, setImConfigProfile] = useState('');
+  const [imConfigAutoStart, setImConfigAutoStart] = useState(false);
+  const [imConfigLoaded, setImConfigLoaded] = useState(false);
+  const [imLoadError, setImLoadError] = useState<string | null>(null);
+  const [imProfileDirty, setImProfileDirty] = useState(false);
+  const [imAutoStartDirty, setImAutoStartDirty] = useState(false);
+  const imProfileDirtyRef = useRef(false);
+  const imAutoStartDirtyRef = useRef(false);
+  const [imConfigBusy, setImConfigBusy] = useState(false);
   const [imBindings, setImBindings] = useState<ImBindingItem[]>([]);
   const [principals, setPrincipals] = useState<PrincipalOption[]>([]);
   const [bindOpenId, setBindOpenId] = useState('');
@@ -426,7 +447,24 @@ export function AnywhereSettingsPanel({
         ? (devRes.value.devices as unknown as PairedDeviceItem[])
         : [],
     );
-    setImStatus(imStatRes.status === 'fulfilled' ? imStatRes.value : null);
+    if (imStatRes.status === 'fulfilled') {
+      const nextImStatus = imStatRes.value;
+      setImStatus(nextImStatus);
+      setImLoadError(null);
+      if (nextImStatus.config) {
+        setImConfigLoaded(true);
+        if (!imProfileDirtyRef.current) {
+          setImConfigProfile(nextImStatus.config.profile ?? '');
+        }
+        if (!imAutoStartDirtyRef.current) {
+          setImConfigAutoStart(Boolean(nextImStatus.config.autoStart));
+        }
+      }
+    } else {
+      setImLoadError(
+        imStatRes.reason instanceof Error ? imStatRes.reason.message : '加载飞书配置失败',
+      );
+    }
     setImBindings(
       imBindRes.status === 'fulfilled'
         ? (imBindRes.value.bindings as unknown as ImBindingItem[])
@@ -470,6 +508,15 @@ export function AnywhereSettingsPanel({
     loadSeqRef.current += 1;
     setDevices([]);
     setImStatus(null);
+    setImConfigProfile('');
+    setImConfigAutoStart(false);
+    setImConfigLoaded(false);
+    setImLoadError(null);
+    imProfileDirtyRef.current = false;
+    imAutoStartDirtyRef.current = false;
+    setImProfileDirty(false);
+    setImAutoStartDirty(false);
+    setImConfigBusy(false);
     setImBindings([]);
     setPrincipals([]);
     setBindPrincipalId('');
@@ -611,6 +658,58 @@ export function AnywhereSettingsPanel({
     } finally {
       if (authGen === authGenRef.current) {
         setPushBusy(false);
+      }
+    }
+  }
+
+  async function handleSaveImConfig() {
+    if (!imConfigLoaded || (!imProfileDirtyRef.current && !imAutoStartDirtyRef.current)) return;
+    const authGen = authGenRef.current;
+    // MF-02: Only submit fields the user actually edited so toggling autoStart NEVER overrides an active temp profile!
+    const payload: { profile?: string | null; autoStart?: boolean } = {};
+    if (imProfileDirtyRef.current) {
+      payload.profile = imConfigProfile.trim() ? imConfigProfile.trim() : null;
+    }
+    if (imAutoStartDirtyRef.current) {
+      payload.autoStart = imConfigAutoStart;
+    }
+    setImConfigBusy(true);
+    try {
+      const res = await rpc.call('im.updateConfig', payload);
+      if (authGen !== authGenRef.current) return;
+      // MF-03: Invalidate any older in-flight loadAll() response so it cannot overwrite the freshly saved result!
+      loadSeqRef.current += 1;
+      setImConfigProfile(res.config.profile ?? '');
+      setImConfigAutoStart(res.config.autoStart);
+      imProfileDirtyRef.current = false;
+      imAutoStartDirtyRef.current = false;
+      setImProfileDirty(false);
+      setImAutoStartDirty(false);
+      setImConfigLoaded(true);
+      setImLoadError(null);
+      setImStatus((prev) => ({
+        larkCli: res.larkCli,
+        larkGateway: res.larkGateway,
+        config: res.config,
+        availableProfiles: res.availableProfiles,
+        bindingCount: prev?.bindingCount ?? imBindings.length,
+      }));
+      if (res.restartError) {
+        onNotify(`配置已保存，但自动重启飞书网关失败：${res.restartError}`);
+      } else if (res.restarted) {
+        onNotify(`飞书配置已保存并自动切换至 ${res.config.effectiveProfile ?? '默认配置'}`);
+      } else {
+        onNotify(
+          `飞书配置已保存（Profile: ${res.config.profile ?? '默认配置'} · 自动启动: ${res.config.autoStart ? '开' : '关'}）`,
+        );
+      }
+    } catch (err) {
+      if (authGen === authGenRef.current) {
+        onNotify(err instanceof Error ? err.message : '保存飞书配置失败');
+      }
+    } finally {
+      if (authGen === authGenRef.current) {
+        setImConfigBusy(false);
       }
     }
   }
@@ -777,6 +876,13 @@ export function AnywhereSettingsPanel({
 
   const larkCli = imStatus?.larkCli ?? {};
   const larkReady = Boolean(larkCli.installed && larkCli.botReady);
+  const availableLarkProfiles = imStatus?.availableProfiles ?? [];
+  const effectiveLarkProfile = imStatus?.config?.effectiveProfile ?? null;
+  const larkAppName = typeof larkCli.appName === 'string' && larkCli.appName.trim() ? larkCli.appName.trim() : null;
+  const larkDiagnosticErr =
+    (typeof larkCli.error === 'string' && larkCli.error.trim()) ||
+    imStatus?.larkGateway.lastError ||
+    null;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }} data-testid="anywhere-settings-panel">
@@ -943,27 +1049,181 @@ export function AnywhereSettingsPanel({
       {/* ── 3. Feishu / Lark IM Gateway ── */}
       <div className="wb-card" data-testid="feishu-im-card">
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <strong style={{ fontSize: 13.5 }}>飞书 / Lark 双向控制（出站 WebSocket）</strong>
             <span className={`wb-tb-tag ${larkReady ? 'wb-tag-ok' : ''}`} data-testid="lark-cli-status-badge">
-              lark-cli: {larkReady ? 'Bot 已就绪' : larkCli.installed ? '未完成 Bot 认证' : '未安装'}
+              lark-cli:{' '}
+              {imStatus === null
+                ? '检测中…'
+                : larkReady
+                  ? 'Bot 已就绪'
+                  : larkCli.installed
+                    ? '未完成 Bot 认证'
+                    : '未安装'}
+            </span>
+            <span className="wb-tb-tag wb-mono" data-testid="lark-active-profile-badge">
+              {effectiveLarkProfile ? `Profile: ${effectiveLarkProfile}` : '默认 Profile'}
+              {larkAppName ? ` · ${larkAppName}` : ''}
             </span>
             <span className="wb-tb-tag">
-              网关：{imStatus?.larkGateway.running ? '运行中' : '已停止'}
+              网关：{imStatus?.larkGateway.running ? (imStatus.larkGateway.connected ? '已连接' : '启动中') : '已停止'}
             </span>
           </div>
           <button
             type="button"
             className={`wb-btn wb-btn-xs ${imStatus?.larkGateway.running ? '' : 'wb-btn-primary'}`}
-            disabled={imBusy || !larkReady}
+            disabled={imBusy || imConfigBusy || (!imStatus?.larkGateway.running && !larkReady)}
             onClick={() => void handleToggleLarkGateway()}
           >
             {imStatus?.larkGateway.running ? '停止飞书网关' : '启动飞书网关'}
           </button>
         </div>
 
+        {/* Quick Feishu Profile & Auto-Start Config */}
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-end',
+            gap: 10,
+            flexWrap: 'wrap',
+            padding: '10px 12px',
+            borderRadius: 8,
+            background: 'var(--bg-subtle, rgba(127,127,127,0.06))',
+            marginBottom: 10,
+          }}
+          data-testid="feishu-quick-config"
+        >
+          <div className="wb-f-grp" style={{ flex: '1 1 220px', marginBottom: 0 }}>
+            <label htmlFor="im-lark-profile">飞书 Profile（隔离多机器人）</label>
+            <select
+              id="im-lark-profile"
+              className="wb-select"
+              data-testid="lark-profile-select"
+              disabled={!imConfigLoaded || imConfigBusy || imBusy}
+              value={imConfigProfile}
+              onChange={(e) => {
+                setImConfigProfile(e.target.value);
+                imProfileDirtyRef.current = true;
+                setImProfileDirty(true);
+              }}
+            >
+              <option value="">默认配置（跟随 lark-cli 当前活跃账号）</option>
+              {availableLarkProfiles.map((p) => (
+                <option key={p.name} value={p.name}>
+                  {p.name}
+                  {p.appId ? ` (${p.appId})` : ''}
+                  {p.active ? ' · 默认' : ''}
+                </option>
+              ))}
+              {imConfigProfile &&
+              !availableLarkProfiles.some((p) => p.name === imConfigProfile) ? (
+                <option value={imConfigProfile}>{imConfigProfile}（自定义）</option>
+              ) : null}
+            </select>
+          </div>
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 6,
+              fontSize: 12.5,
+              height: 32,
+              cursor: !imConfigLoaded || imConfigBusy || imBusy ? 'not-allowed' : 'pointer',
+              userSelect: 'none',
+            }}
+          >
+            <input
+              type="checkbox"
+              data-testid="lark-autostart-checkbox"
+              disabled={!imConfigLoaded || imConfigBusy || imBusy}
+              checked={imConfigAutoStart}
+              onChange={(e) => {
+                setImConfigAutoStart(e.target.checked);
+                imAutoStartDirtyRef.current = true;
+                setImAutoStartDirty(true);
+              }}
+            />
+            <span>启动 <code className="wb-mono">tekon ui</code> 时自动连接</span>
+          </label>
+          <button
+            type="button"
+            className="wb-btn wb-btn-xs wb-btn-primary"
+            style={{ height: 32 }}
+            data-testid="lark-config-save-btn"
+            disabled={!imConfigLoaded || imConfigBusy || imBusy || (!imProfileDirty && !imAutoStartDirty)}
+            onClick={() => void handleSaveImConfig()}
+          >
+            {imConfigBusy ? '保存中…' : '保存配置'}
+          </button>
+          {imLoadError && !imConfigLoaded ? (
+            <button
+              type="button"
+              className="wb-btn wb-btn-xs"
+              style={{ height: 32 }}
+              data-testid="lark-config-retry-btn"
+              onClick={() => void loadAll()}
+            >
+              重试加载
+            </button>
+          ) : null}
+        </div>
+
+        {larkDiagnosticErr ? (
+          <div
+            style={{
+              fontSize: 12,
+              color: 'var(--danger, #d93025)',
+              marginBottom: 8,
+              lineHeight: 1.5,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+            }}
+            data-testid="lark-diagnostic-error"
+          >
+            <span>当前诊断：{larkDiagnosticErr}</span>
+            {larkDiagnosticErr.includes('LARK_INVALID_PROFILE') ? (
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs"
+                disabled={imConfigBusy || imBusy}
+                data-testid="lark-reset-default-btn"
+                onClick={async () => {
+                  const authGen = authGenRef.current;
+                  setImConfigBusy(true);
+                  try {
+                    const res = await rpc.call('im.updateConfig', { profile: null });
+                    if (authGen !== authGenRef.current) return;
+                    loadSeqRef.current += 1;
+                    setImConfigProfile('');
+                    imProfileDirtyRef.current = false;
+                    setImProfileDirty(false);
+                    setImStatus((prev) => ({
+                      larkCli: res.larkCli,
+                      larkGateway: res.larkGateway,
+                      config: res.config,
+                      availableProfiles: res.availableProfiles,
+                      bindingCount: prev?.bindingCount ?? imBindings.length,
+                    }));
+                    onNotify('已重置为默认飞书 Profile');
+                  } catch (err) {
+                    if (authGen === authGenRef.current) {
+                      onNotify(err instanceof Error ? err.message : '重置失败');
+                    }
+                  } finally {
+                    if (authGen === authGenRef.current) setImConfigBusy(false);
+                  }
+                }}
+              >
+                重置为默认配置
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         <div style={{ fontSize: 12, color: 'var(--text-s)', marginBottom: 10, lineHeight: 1.55 }}>
-          通过本机 <code className="wb-mono">lark-cli</code> 出站长连接接收指令与卡片回调，无需暴露公网 Webhook。
+          开启自动连接后，日常只需执行 <code className="wb-mono">tekon ui</code> 即可自动接入所选机器人（临时指定可用 <code className="wb-mono">tekon ui --lark tekon</code> 或 <code className="wb-mono">--no-lark</code>）。
           支持 <code className="wb-mono">/list /status /run /pause /resume /approve /steer</code>；
           <strong>创建 PR、Push、Merge 与宿主逃生舱在 IM 中硬拒绝</strong>，仅提供安全深链跳转 Web/PWA 强认证完成。
         </div>

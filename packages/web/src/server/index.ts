@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import {
   acquireHubLock,
   createOwnerSessionPrincipal,
+  getHubSettings,
   TEKON_CORE_VERSION,
   type HubLockHandle,
 } from '@tekon/core';
@@ -80,8 +81,23 @@ const ownerSession = createOwnerSessionPrincipal(server.hub.hubDb, {
   projectIds: ['*'],
 });
 
-// Optional: auto-start Feishu/Lark outbound WebSocket IM gateway when --im-lark is enabled
-if (process.env.TEKON_IM_LARK === '1') {
+// Auto-start Feishu/Lark outbound WebSocket IM gateway when --lark / --im-lark is enabled
+// OR persisted HubSettings.larkAutoStart is enabled (unless explicitly suppressed via --no-lark / TEKON_IM_LARK=0).
+// SF-R2-04: Compute auto-start decision and skip reason in one unified branch so logs never contradict action.
+const savedHubSettings = getHubSettings(server.hub.hubDb);
+const hasEnvProfileOverride = process.env.TEKON_LARK_PROFILE !== undefined;
+const forceEnableLark = process.env.TEKON_IM_LARK === '1';
+const forceDisableLark = process.env.TEKON_IM_LARK === '0';
+const blockedByCorruptSavedProfile = !hasEnvProfileOverride && Boolean(savedHubSettings.larkProfileError);
+const shouldAutoStartLark =
+  !forceDisableLark &&
+  (forceEnableLark || (savedHubSettings.larkAutoStart === true && !blockedByCorruptSavedProfile));
+if (!forceDisableLark && !forceEnableLark && savedHubSettings.larkAutoStart === true && blockedByCorruptSavedProfile) {
+  console.warn(
+    `Tekon Feishu IM gateway auto-start skipped due to invalid persisted profile: ${savedHubSettings.larkProfileError}`,
+  );
+}
+if (shouldAutoStartLark) {
   try {
     const larkRes = await server.hub.dispatchHubProcedure({
       path: 'im.startLark',

@@ -490,7 +490,13 @@ export function ToolsSettingsPanel({ onNotify }: { onNotify: (msg: string) => vo
             className="wb-btn wb-btn-xs wb-btn-primary"
             onClick={async () => {
               try {
-                await rpc.call('hub.updateSettings', settings);
+                // MF-02: Only submit escape-hatch & concurrency fields owned by this panel (NEVER touch larkProfile/larkAutoStart!)
+                await rpc.call('hub.updateSettings', {
+                  idePreset: settings.idePreset,
+                  terminalPreset: settings.terminalPreset,
+                  sshHostAlias: settings.sshHostAlias ?? '',
+                  maxHubConcurrency: settings.maxHubConcurrency ?? 4,
+                });
                 onNotify('已保存逃生舱与并发设置');
               } catch (err) {
                 onNotify(err instanceof Error ? err.message : '保存设置失败');

@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -13,6 +13,7 @@ import {
   issueScopedToken,
   listHubAuditEvents,
   migrateDatabase,
+  openHubDatabase,
   openTekonDatabase,
   verifyHubAuditChain,
 } from '@tekon/core';
@@ -518,5 +519,383 @@ describe('M1b Anywhere Control Web API (Hardened Round 3)', () => {
       body: JSON.stringify({ path: 'im.stopLark' }),
     });
     expect(stopRes.status).toBe(200);
-  });
+
+    // v0.48.0: im.updateConfig validates input, rejects non-owner tokens, recovers invalid env override & persists settings!
+    const badUpdateRes = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerSess.plaintextToken}`,
+      },
+      body: JSON.stringify({ path: 'im.updateConfig', input: { profile: '--evil', autoStart: true } }),
+    });
+    expect(badUpdateRes.status).toBe(400);
+    expect(await badUpdateRes.text()).toContain('LARK_INVALID_PROFILE');
+
+    // Recover by saving a valid profile + autoStart via im.updateConfig
+    const updateRes = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerSess.plaintextToken}`,
+      },
+      body: JSON.stringify({ path: 'im.updateConfig', input: { profile: 'tekon', autoStart: true } }),
+    });
+    expect(updateRes.status).toBe(200);
+    const updateBody = (await updateRes.json()) as {
+      result: {
+        config: {
+          profile: string | null;
+          autoStart: boolean;
+          effectiveProfile: string | null;
+          profileSource: string;
+        };
+        availableProfiles: Array<{ name: string }>;
+        restarted: boolean;
+        restartError: string | null;
+      };
+    };
+    expect(updateBody.result.config).toEqual({
+      profile: 'tekon',
+      autoStart: true,
+      effectiveProfile: 'tekon',
+      profileSource: 'settings',
+    });
+    expect(Array.isArray(updateBody.result.availableProfiles)).toBe(true);
+    expect(updateBody.result.restarted).toBe(false);
+    expect(updateBody.result.restartError).toBeNull();
+
+    // Non-owner scoped token is forbidden from updating IM config
+    const scopedTok = issueScopedToken(server.hub.hubDb, {
+      label: 'Scoped Admin',
+      scopes: ['read', 'operate', 'approve', 'admin'],
+      projectIds: ['*'],
+      issuer: createOwnerLocalPrincipal(),
+    });
+    const deniedUpdate = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${scopedTok.plaintextToken}`,
+      },
+      body: JSON.stringify({ path: 'im.updateConfig', input: { autoStart: false } }),
+    });
+    expect(deniedUpdate.status).toBe(403);
+
+    // Clearing profile resets back to default
+    const clearRes = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerSess.plaintextToken}`,
+      },
+      body: JSON.stringify({ path: 'im.updateConfig', input: { profile: null, autoStart: false } }),
+    });
+    expect(clearRes.status).toBe(200);
+    const clearBody = (await clearRes.json()) as {
+      result: { config: { profile: string | null; autoStart: boolean; effectiveProfile: string | null; profileSource: string } };
+    };
+    expect(clearBody.result.config).toEqual({
+      profile: null,
+      autoStart: false,
+      effectiveProfile: null,
+      profileSource: 'default',
+    });
+
+    // SF-05: Non-owner `read` token receives empty availableProfiles list!
+    const readOnlyTok = issueScopedToken(server.hub.hubDb, {
+      label: 'Read Only',
+      scopes: ['read'],
+      projectIds: ['*'],
+      issuer: createOwnerLocalPrincipal(),
+    });
+    const readImStatus = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${readOnlyTok.plaintextToken}`,
+      },
+      body: JSON.stringify({ path: 'im.status' }),
+    });
+    expect(readImStatus.status).toBe(200);
+    const readImBody = (await readImStatus.json()) as {
+      result: { availableProfiles: unknown[] };
+    };
+    expect(readImBody.result.availableProfiles).toEqual([]);
+
+    // MF-01: Concurrent interleaved `im.updateConfig` + `hub.updateSettings` MUST keep persisted DB & runtime profile identical!
+    const [rA, rB] = await Promise.all([
+      fetch(`${server.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${ownerSess.plaintextToken}`,
+        },
+        body: JSON.stringify({ path: 'im.updateConfig', input: { profile: 'prof_alpha', autoStart: true } }),
+      }),
+      fetch(`${server.url}/api/rpc`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${ownerSess.plaintextToken}`,
+        },
+        body: JSON.stringify({ path: 'hub.updateSettings', input: { larkProfile: 'prof_beta' } }),
+      }),
+    ]);
+    expect(rA.status).toBe(200);
+    expect(rB.status).toBe(200);
+    const afterRaceRes = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerSess.plaintextToken}`,
+      },
+      body: JSON.stringify({ path: 'im.status' }),
+    });
+    const afterRaceBody = (await afterRaceRes.json()) as {
+      result: { config: { profile: string | null; effectiveProfile: string | null } };
+    };
+    expect(afterRaceBody.result.config.profile).toBe(afterRaceBody.result.config.effectiveProfile);
+    expect(['prof_alpha', 'prof_beta']).toContain(afterRaceBody.result.config.profile);
+  }, 20_000);
+
+  it('MF-02 & MF-04: preserves temp env profile when updating unrelated settings/autoStart and fails closed on corrupted persisted larkProfile', async () => {
+    // 1) MF-02: Temporary env profile `temp_bot` MUST survive unrelated `hub.updateSettings` and `im.updateConfig({ autoStart: true })`!
+    const home1 = makeTmp('tekon-m1b-mf02-home-');
+    const repo1 = makeTmp('tekon-m1b-mf02-repo-');
+    initGitRepo(repo1);
+    const srv1 = await createWebServer({
+      projectRoot: repo1,
+      port: 0,
+      userHome: home1,
+      env: { TEKON_LARK_PROFILE: 'temp_bot' },
+    });
+    servers.push(srv1);
+    await srv1.listen();
+    const owner1 = createOwnerSessionPrincipal(srv1.hub.hubDb, { label: 'Owner1', projectIds: ['*'] });
+
+    const updOther = await fetch(`${srv1.url}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${owner1.plaintextToken}` },
+      body: JSON.stringify({ path: 'hub.updateSettings', input: { maxHubConcurrency: 6 } }),
+    });
+    expect(updOther.status).toBe(200);
+
+    const updAuto = await fetch(`${srv1.url}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${owner1.plaintextToken}` },
+      body: JSON.stringify({ path: 'im.updateConfig', input: { autoStart: true } }),
+    });
+    expect(updAuto.status).toBe(200);
+    const updAutoBody = (await updAuto.json()) as {
+      result: { config: { profile: string | null; autoStart: boolean; effectiveProfile: string | null; profileSource: string } };
+    };
+    expect(updAutoBody.result.config).toEqual({
+      profile: null,
+      autoStart: true,
+      effectiveProfile: 'temp_bot',
+      profileSource: 'env',
+    });
+
+    // 2) MF-04: Corrupted persisted `larkProfile: "--evil"` in hub.sqlite MUST fail closed on startup (never fall back to default bot!)
+    const home2 = makeTmp('tekon-m1b-mf04-home-');
+    const repo2 = makeTmp('tekon-m1b-mf04-repo-');
+    initGitRepo(repo2);
+    const preDb = openHubDatabase({ userHome: home2 });
+    preDb
+      .prepare(
+        `insert into hub_settings (key, value_json, updated_at) values (?, ?, ?)
+         on conflict(key) do update set value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run(
+        'hub.preferences',
+        JSON.stringify({ larkProfile: '--evil', larkAutoStart: true }),
+        new Date().toISOString(),
+      );
+    preDb.close();
+
+    const srv2 = await createWebServer({
+      projectRoot: repo2,
+      port: 0,
+      userHome: home2,
+    });
+    servers.push(srv2);
+    await srv2.listen();
+    const owner2 = createOwnerSessionPrincipal(srv2.hub.hubDb, { label: 'Owner2', projectIds: ['*'] });
+
+    const corruptStatusRes = await fetch(`${srv2.url}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${owner2.plaintextToken}` },
+      body: JSON.stringify({ path: 'im.status' }),
+    });
+    expect(corruptStatusRes.status).toBe(200);
+    const corruptStatus = (await corruptStatusRes.json()) as {
+      result: {
+        larkCli: { botReady: boolean; error?: string };
+        larkGateway: { lastError: string | null };
+      };
+    };
+    expect(corruptStatus.result.larkCli.botReady).toBe(false);
+    expect(corruptStatus.result.larkCli.error).toContain('LARK_INVALID_PROFILE');
+    expect(corruptStatus.result.larkGateway.lastError).toContain('LARK_INVALID_PROFILE');
+
+    const corruptStartRes = await fetch(`${srv2.url}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${owner2.plaintextToken}` },
+      body: JSON.stringify({ path: 'im.startLark' }),
+    });
+    expect(corruptStartRes.status).toBeGreaterThanOrEqual(400);
+    expect(await corruptStartRes.text()).toContain('LARK_INVALID_PROFILE');
+
+    // Owner repairs corrupted persisted profile cleanly via im.updateConfig
+    const repairRes = await fetch(`${srv2.url}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${owner2.plaintextToken}` },
+      body: JSON.stringify({ path: 'im.updateConfig', input: { profile: 'tekon' } }),
+    });
+    expect(repairRes.status).toBe(200);
+    const repairBody = (await repairRes.json()) as {
+      result: { config: { profile: string | null; effectiveProfile: string | null } };
+    };
+    expect(repairBody.result.config.profile).toBe('tekon');
+    expect(repairBody.result.config.effectiveProfile).toBe('tekon');
+
+    // 3) MF-R2-01: Truncated JSON `{` in hub.preferences MUST ALSO fail closed on Web startup!
+    const home3 = makeTmp('tekon-m1b-mfr201-home-');
+    const repo3 = makeTmp('tekon-m1b-mfr201-repo-');
+    initGitRepo(repo3);
+    const preDb3 = openHubDatabase({ userHome: home3 });
+    preDb3
+      .prepare(
+        `insert into hub_settings (key, value_json, updated_at) values ('hub.preferences', '{', ?)
+         on conflict(key) do update set value_json = excluded.value_json, updated_at = excluded.updated_at`,
+      )
+      .run(new Date().toISOString());
+    preDb3.close();
+    const srv3 = await createWebServer({ projectRoot: repo3, port: 0, userHome: home3 });
+    servers.push(srv3);
+    await srv3.listen();
+    const owner3 = createOwnerSessionPrincipal(srv3.hub.hubDb, { label: 'Owner3', projectIds: ['*'] });
+    const truncStart = await fetch(`${srv3.url}/api/rpc`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${owner3.plaintextToken}` },
+      body: JSON.stringify({ path: 'im.startLark' }),
+    });
+    expect(truncStart.status).toBeGreaterThanOrEqual(400);
+    expect(await truncStart.text()).toContain('LARK_INVALID_PROFILE');
+
+    // 4) MF-R2-02: Live hot-switch prof_a -> prof_b while prof_a teardown is delayed + concurrent im.sendTest!
+    // Verifies old bot exits before new bot starts AND concurrent sendTest routes strictly to prof_b (NEVER prof_a)!
+    const home4 = makeTmp('tekon-m1b-hotswitch-home-');
+    const repo4 = makeTmp('tekon-m1b-hotswitch-repo-');
+    const binDir4 = makeTmp('tekon-m1b-fake-lark-bin-');
+    const logPath4 = join(home4, 'hot-switch.jsonl');
+    initGitRepo(repo4);
+    const fakeLarkBin = join(binDir4, 'lark-cli');
+    writeFileSync(
+      fakeLarkBin,
+      `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const pIdx = args.indexOf('--profile');
+const prof = pIdx >= 0 ? args[pIdx + 1] : '';
+appendFileSync(${JSON.stringify(logPath4)}, JSON.stringify({ ev: 'spawn', prof, args }) + '\\n');
+if (args[0] === 'profile' && args[1] === 'list') {
+  process.stdout.write(JSON.stringify([{ name: 'prof_a', appId: 'cli_a' }, { name: 'prof_b', appId: 'cli_b' }]));
+  process.exit(0);
+} else if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, brand: 'feishu', appId: 'cli_' + prof, identities: { bot: { available: true, status: 'ready', openId: 'ou_' + prof, appName: prof } } }));
+  process.exit(0);
+} else if (args.includes('+messages-send')) {
+  process.stdout.write(JSON.stringify({ ok: true, data: { message_id: 'om_' + prof } }));
+  process.exit(0);
+} else {
+  process.stderr.write('[event] ready\\n');
+  if (prof === 'prof_a') {
+    process.on('SIGTERM', () => {
+      setTimeout(() => {
+        appendFileSync(${JSON.stringify(logPath4)}, JSON.stringify({ ev: 'exit_a', prof }) + '\\n');
+        process.exit(0);
+      }, 200);
+    });
+  } else {
+    process.on('SIGTERM', () => process.exit(0));
+  }
+  process.stdin.resume();
+  setInterval(() => {}, 10000);
+}
+`,
+      { mode: 0o755 },
+    );
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${binDir4}:${prevPath ?? ''}`;
+    try {
+      const srv4 = await createWebServer({
+        projectRoot: repo4,
+        port: 0,
+        userHome: home4,
+        env: { TEKON_LARK_PROFILE: 'prof_a' },
+      });
+      servers.push(srv4);
+      await srv4.listen();
+      const owner4 = createOwnerSessionPrincipal(srv4.hub.hubDb, { label: 'Owner4', projectIds: ['*'] });
+
+      // Start live gateway on prof_a
+      const startA = await fetch(`${srv4.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${owner4.plaintextToken}` },
+        body: JSON.stringify({ path: 'im.startLark' }),
+      });
+      expect(startA.status).toBe(200);
+
+      // Fire hot-switch prof_a -> prof_b AND concurrently call im.sendTest 30ms later while prof_a is mid-SIGTERM!
+      const switchPromise = fetch(`${srv4.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${owner4.plaintextToken}` },
+        body: JSON.stringify({ path: 'im.updateConfig', input: { profile: 'prof_b' } }),
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const sendDuringSwitchPromise = fetch(`${srv4.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${owner4.plaintextToken}` },
+        body: JSON.stringify({ path: 'im.sendTest', input: { chatId: 'oc_hot_switch_target' } }),
+      });
+      const [switchRes, sendRes] = await Promise.all([switchPromise, sendDuringSwitchPromise]);
+      expect(switchRes.status).toBe(200);
+      const switchBody = (await switchRes.json()) as {
+        result: { restarted: boolean; restartError: string | null; config: { effectiveProfile: string | null } };
+      };
+      expect(switchBody.result.restarted).toBe(true);
+      expect(switchBody.result.restartError).toBeNull();
+      expect(switchBody.result.config.effectiveProfile).toBe('prof_b');
+
+      expect(sendRes.status).toBe(200);
+      const sendBody = (await sendRes.json()) as { result: { messageId?: string; sent: boolean } };
+      // MUST have waited and sent via prof_b — NEVER prof_a!
+      expect(sendBody.result.sent).toBe(true);
+      expect(sendBody.result.messageId).toBe('om_prof_b');
+
+      // Stop gateway cleanly
+      const stopB = await fetch(`${srv4.url}/api/rpc`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${owner4.plaintextToken}` },
+        body: JSON.stringify({ path: 'im.stopLark' }),
+      });
+      expect(stopB.status).toBe(200);
+
+      // Verify prof_a consumers exited BEFORE prof_b consumers started!
+      const events = readFileSync(logPath4, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { ev: string; prof: string; args?: string[] });
+      const lastExitA = events.map((e) => e.ev).lastIndexOf('exit_a');
+      const firstConsumeB = events.findIndex(
+        (e) => e.ev === 'spawn' && e.prof === 'prof_b' && e.args?.includes('consume'),
+      );
+      expect(lastExitA).toBeGreaterThan(-1);
+      expect(firstConsumeB).toBeGreaterThan(lastExitA);
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  }, 25_000);
 });

@@ -997,6 +997,8 @@ export const workbenchProcedureSpecs = {
         sshHostAlias: z.string().max(128).regex(/^[A-Za-z0-9._@-]*$/u, 'INVALID_SSH_ALIAS').optional(),
         maxHubConcurrency: z.number().int().min(1).max(16).optional(),
         maxDriverConcurrency: z.number().int().min(1).max(8).optional(),
+        larkProfile: z.string().max(64).nullable().optional(),
+        larkAutoStart: z.boolean().optional(),
       })
       .strict(),
     output: z.object({ settings: z.record(z.string(), z.unknown()) }),
@@ -1347,7 +1349,54 @@ export const workbenchProcedureSpecs = {
         connected: z.boolean(),
         lastError: z.string().nullable(),
       }),
+      config: z.object({
+        profile: z.string().nullable(),
+        autoStart: z.boolean(),
+        effectiveProfile: z.string().nullable(),
+        profileSource: z.enum(['env', 'settings', 'default']),
+      }),
+      availableProfiles: z.array(
+        z.object({
+          name: z.string(),
+          appId: z.string().optional(),
+          brand: z.string().optional(),
+          active: z.boolean().optional(),
+        }),
+      ),
       bindingCount: z.number(),
+    }),
+  },
+  'im.updateConfig': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        profile: z.string().max(64).nullable().optional(),
+        autoStart: z.boolean().optional(),
+      })
+      .strict(),
+    output: z.object({
+      config: z.object({
+        profile: z.string().nullable(),
+        autoStart: z.boolean(),
+        effectiveProfile: z.string().nullable(),
+        profileSource: z.enum(['env', 'settings', 'default']),
+      }),
+      larkCli: z.record(z.string(), z.unknown()),
+      larkGateway: z.object({
+        running: z.boolean(),
+        connected: z.boolean(),
+        lastError: z.string().nullable(),
+      }),
+      availableProfiles: z.array(
+        z.object({
+          name: z.string(),
+          appId: z.string().optional(),
+          brand: z.string().optional(),
+          active: z.boolean().optional(),
+        }),
+      ),
+      restarted: z.boolean(),
+      restartError: z.string().nullable(),
     }),
   },
   'im.listBindings': {
