@@ -442,4 +442,81 @@ describe('M1b Anywhere Control Web API (Hardened Round 3)', () => {
     }
     expect(lastStatus).toBe(429);
   });
+
+  it('isolates invalid TEKON_LARK_PROFILE to IM diagnostics without crashing Hub startup (SF-01)', async () => {
+    const fakeHome = makeTmp('tekon-m1b-badprof-home-');
+    const repo = makeTmp('tekon-m1b-badprof-repo-');
+    initGitRepo(repo);
+
+    const server = await createWebServer({
+      projectRoot: repo,
+      port: 0,
+      userHome: fakeHome,
+      env: { TEKON_LARK_PROFILE: '--evil' },
+    });
+    servers.push(server);
+    await server.listen();
+
+    const ownerSess = createOwnerSessionPrincipal(server.hub.hubDb, {
+      label: 'Owner SF01',
+      projectIds: ['*'],
+    });
+
+    // Hub still boots and serves im.status with LARK_INVALID_PROFILE diagnostic
+    const statusRes = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerSess.plaintextToken}`,
+      },
+      body: JSON.stringify({ path: 'im.status' }),
+    });
+    expect(statusRes.status).toBe(200);
+    const statusBody = (await statusRes.json()) as {
+      result: {
+        larkCli: { installed: boolean; botReady: boolean; error?: string };
+        larkGateway: { running: boolean; connected: boolean; lastError: string | null };
+      };
+    };
+    expect(statusBody.result.larkCli.installed).toBe(false);
+    expect(statusBody.result.larkCli.botReady).toBe(false);
+    expect(statusBody.result.larkCli.error).toContain('LARK_INVALID_PROFILE');
+    expect(statusBody.result.larkGateway.running).toBe(false);
+    expect(statusBody.result.larkGateway.lastError).toContain('LARK_INVALID_PROFILE');
+
+    // Attempting to start Lark gateway or send test card with invalid profile fails closed with LARK_INVALID_PROFILE
+    const startRes = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerSess.plaintextToken}`,
+      },
+      body: JSON.stringify({ path: 'im.startLark' }),
+    });
+    expect(startRes.status).toBeGreaterThanOrEqual(400);
+    const startText = await startRes.text();
+    expect(startText).toContain('LARK_INVALID_PROFILE');
+
+    const sendTestRes = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerSess.plaintextToken}`,
+      },
+      body: JSON.stringify({ path: 'im.sendTest', input: { chatId: 'oc_123' } }),
+    });
+    expect(sendTestRes.status).toBeGreaterThanOrEqual(400);
+    expect(await sendTestRes.text()).toContain('LARK_INVALID_PROFILE');
+
+    // Stopping Lark gateway and shutting down Hub cleanly succeed under invalid profile
+    const stopRes = await fetch(`${server.url}/api/rpc`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        authorization: `Bearer ${ownerSess.plaintextToken}`,
+      },
+      body: JSON.stringify({ path: 'im.stopLark' }),
+    });
+    expect(stopRes.status).toBe(200);
+  });
 });

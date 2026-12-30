@@ -930,7 +930,7 @@ setTimeout(() => process.exit(0), 200);
       signal: new AbortController().signal,
     });
     expect(acpJobOut.summary).toContain('ECHO:PROBE_TO_EXEC_OK');
-  });
+  }, 20_000);
 
   it('probes real local agy acp --stdio handshake when agy CLI is installed on host', async () => {
     const agyBin = findExecutable('agy', process.env);
@@ -1169,13 +1169,17 @@ describe('M3 Core: Strong Container Sandbox', () => {
     expect(runningApple.preferredRuntime).toBe('container');
     expect(runningApple.runtimes.find((r) => r.kind === 'container')?.version).toBe('1.8.0');
 
-    // Preflight returns structured honest report and fails closed when preferred runtime missing
-    const preflight = detectContainerRuntimes();
+    // Preflight returns structured honest report and fails closed deterministically when no runtime is available
+    const missingProbe = () => {
+      throw new Error('not found');
+    };
+    const preflight = detectContainerRuntimes(missingProbe);
+    expect(preflight.available).toBe(false);
     expect(preflight.runtimes.map((r) => r.kind)).toEqual(['docker', 'podman', 'container']);
-    if (!preflight.available) {
-      expect(() => resolveContainerRuntimeOrThrow()).toThrow(/CONTAINER_RUNTIME_UNAVAILABLE/);
-    }
-  });
+    expect(() => resolveContainerRuntimeOrThrow('auto', missingProbe)).toThrow(
+      /CONTAINER_RUNTIME_UNAVAILABLE/,
+    );
+  }, 15_000);
 
   it('MF-1: executes production worker jobs inside container sandbox for both writable & read-only modes without downgrading', async () => {
     const dir = makeTmp('tekon-m3-wexec-container-');

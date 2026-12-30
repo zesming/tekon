@@ -25,12 +25,13 @@ function initGitRepo(dir: string): void {
   execFileSync('git', ['commit', '-m', 'init'], { cwd: dir, stdio: 'ignore' });
 }
 
-function runCli(args: string[], opts: { cwd: string; userHome: string }) {
+function runCli(args: string[], opts: { cwd: string; userHome: string; extraEnv?: Record<string, string> }) {
   const res = spawnSync(process.execPath, [cliPath, ...args], {
     cwd: opts.cwd,
     env: {
       ...process.env,
       TEKON_HOME_OVERRIDE: opts.userHome,
+      ...opts.extraEnv,
     },
     encoding: 'utf8',
     timeout: 30_000,
@@ -64,6 +65,64 @@ describe('M1b CLI real-process E2E: pair, device, im, remote TLS guard', () => {
     const badUi = runCli(['ui', '--repo', repo, '--host', '0.0.0.0'], { cwd: repo, userHome });
     expect(badUi.status).not.toBe(0);
     expect(badUi.stderr).toContain('REMOTE_TLS_REQUIRED');
+
+    // Invalid --im-lark-profile MUST fail closed immediately in `tekon ui`!
+    const badUiProfile = runCli(['ui', '--repo', repo, '--im-lark-profile=--evil'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(badUiProfile.status).not.toBe(0);
+    expect(badUiProfile.stderr).toContain('LARK_INVALID_PROFILE');
+
+    // Invalid TEKON_LARK_PROFILE with --im-lark MUST also fail closed in `tekon ui`!
+    const badUiEnvProfile = runCli(['ui', '--repo', repo, '--im-lark'], {
+      cwd: repo,
+      userHome,
+      extraEnv: { TEKON_LARK_PROFILE: '--evil' },
+    });
+    expect(badUiEnvProfile.status).not.toBe(0);
+    expect(badUiEnvProfile.stderr).toContain('LARK_INVALID_PROFILE');
+
+    // Invalid --profile in `tekon im status` MUST report LARK_INVALID_PROFILE (both JSON and text!)
+    const badImProfile = runCli(['im', 'status', '--profile=--evil', '--json'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(badImProfile.status).toBe(0);
+    const badImParsed = JSON.parse(badImProfile.stdout) as {
+      larkCli: { installed: boolean; botReady: boolean; error?: string };
+    };
+    expect(badImParsed.larkCli.installed).toBe(false);
+    expect(badImParsed.larkCli.botReady).toBe(false);
+    expect(badImParsed.larkCli.error).toContain('LARK_INVALID_PROFILE');
+
+    const badImText = runCli(['im', 'status'], {
+      cwd: repo,
+      userHome,
+      extraEnv: { TEKON_LARK_PROFILE: '--evil' },
+    });
+    expect(badImText.status).toBe(0);
+    expect(badImText.stdout).toContain('larkCli.error=LARK_INVALID_PROFILE');
+
+    // Explicit --profile overrides invalid TEKON_LARK_PROFILE!
+    const overrideImProfile = runCli(['im', 'status', '--profile', 'good_override', '--json'], {
+      cwd: repo,
+      userHome,
+      extraEnv: { TEKON_LARK_PROFILE: '--evil' },
+    });
+    expect(overrideImProfile.status).toBe(0);
+    const overrideParsed = JSON.parse(overrideImProfile.stdout) as {
+      larkCli: { profile?: string; error?: string };
+    };
+    expect(overrideParsed.larkCli.error ?? '').not.toContain('LARK_INVALID_PROFILE');
+
+    // SF-01-R3: Control chars in `tekon im send-test --chat` MUST NOT be silently trimmed away!
+    const badChatTarget = runCli(['im', 'send-test', '--chat', '\toc_123'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(badChatTarget.status).not.toBe(0);
+    expect(badChatTarget.stderr).toContain('LARK_INVALID_TARGET');
 
     // 1) tekon pair create --json
     const pairRes = runCli(
