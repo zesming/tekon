@@ -26,7 +26,7 @@ export interface SanitizedProbeCatalog {
 export const PROBE_CATALOG_FRESHNESS_MS = 10 * 60 * 1000;
 
 export function supportsReadOnlySandbox(driver: string): boolean {
-  return driver === 'claude-code' || driver === 'codex' || driver === 'agy';
+  return driver === 'claude-code' || driver === 'codex' || driver === 'agy' || driver === 'acp';
 }
 
 export function supportsDynamicMcp(driver: string): boolean {

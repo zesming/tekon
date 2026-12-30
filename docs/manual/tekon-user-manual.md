@@ -1375,3 +1375,44 @@ WantedBy=default.target
      tekon tool sync                  # 默认仅预览；需本机 allowedInstallSpecs 或本地锁匹配 4 元组后加 --apply 安装
      tekon tool remove ripgrep
      ```
+
+### 13.11 M3 开放 Agent 生态（ACP）、强容器沙箱、团队 RBAC 与治理（v0.47.0）
+
+1. **开放 Agent 生态（ACP JSON-RPC 2.0）与实时流式 Steer**：
+   - Tekon 内置标准 ACP stdio 协议客户端（`acp` 驱动），支持任意实现 ACP 协议的外部 Agent（本机已实测 `agy acp --stdio` — Antigravity ACP Server `1.6.5`）。
+   - 自定义 ACP 服务端声明**仅从用户级 `~/.tekon/agents.yaml` 的 `acpAgents` 段加载**（绝不读取项目仓库内 `.tekon/config.yaml` 防仓库 RCE）；在 Web「设置 → 生态与治理」（`/settings/ecosystem`）可一键点击「探测握手」校验 `protocolVersion: 1` 及能力清单。
+   - 只读节点运行 ACP Agent 时，任何服务端回调写操作（如 `fs/write_text_file`、`terminal/create`）统一以 `-32001 READ_ONLY_SANDBOX_DENIED` 拒绝；非正常结束（`cancelled`、`refusal`、`max_tokens`）绝不按成功放行。
+   - 当 ACP 服务端协商声明 `steer: true` 并对 `session/steer` 返回显式确认时，`task.steer` 将直接实时注入当前运行轮次；并行多节点运行需显式指定 `nodeId`，且定向约束严格隔离于目标节点（不泄露至兄弟/下游节点或全局压缩摘要）。
+2. **强容器沙箱隔离（Docker / Podman / Apple `container`）**：
+   - 在 Worker 本机 `~/.tekon/worker.yaml` 中设置 `sandboxMode: container` 与 `containerImage`（以及可选 `containerRuntime` / `allowContainerNetwork: false`），生产执行器将在硬化 OCI 容器内执行（`--rm`、`--init`、`--network=none`、`--read-only`、受限 `noexec,nosuid` `/tmp`、`--cap-drop=ALL`、`--security-opt=no-new-privileges:true`、严格拦截敏感目录挂载与 `TEKON_*`/`AWS_*`/`OPENAI_*` 等高敏宿主环境变量）。
+   - 宿主机未安装可用容器运行时时，按 **fail-closed** 拒绝执行（`CONTAINER_RUNTIME_UNAVAILABLE`），绝不静默降级至宿主机进程；`sandboxMode: container` 与 `readOnly: true` 严格正交（只读容器以 `:ro` 挂载工作区并通过 stdin 传 Prompt）。
+3. **多用户团队 RBAC（5 角色模型）**：
+   - 支持 `owner`、`admin`、`maintainer`、`operator`、`viewer` 五级角色与项目级覆盖，严格防提权；多项目成员令牌自动取各项目**最小有效角色**；禁用用户原子吊销其全部关联令牌并立即切断活跃 SSE：
+     ```bash
+     tekon user create alice --name "Alice Chen" --role operator
+     tekon user grant alice --project <projectId> --role maintainer
+     tekon user token-create alice --projects <projectId> --ttl 30
+     tekon user list
+     tekon user revoke alice --project <projectId>
+     tekon user disable alice
+     ```
+4. **跨任务项目记忆（Project Memory）与 Eval 模型推荐**：
+   - 在 Web「设置 → 生态与治理」或 CLI 管理跨任务沉淀的架构规则、代码规范、避坑指南与决策（自动执行凭据扫描拦截敏感信息，上限 8 KiB/条）；节点执行前冻结注入置顶及高相关记忆，并随 Prompt/Manifest 证据一并落盘及复用至容灾切换：
+     ```bash
+     tekon memory add --category architecture --title "WriteQueue 序列化" --content "所有 SQLite 写操作必须经 WriteQueue" --pin
+     tekon memory list
+     tekon memory pin <memoryId> [--unpin]
+     tekon memory remove <memoryId>
+     tekon eval recommend [--role developer] [--json]
+     ```
+5. **脱敏只读 Run 证据包导出与 3 态可恢复生命周期留存清理**：
+   - 导出单事务一致快照并经二次脱敏、源摘要校验与大小写无关安全命名的只读 Run 证据包（含 `manifest.json` SHA-256 清单），并支持离线完整性校验：
+     ```bash
+     tekon export <runId> --out ./evidence-bundle
+     tekon export verify ./evidence-bundle
+     ```
+   - 生命周期留存清理默认 **Dry-Run**，硬保护活跃任务、未释放/人工编辑过（`human_touched`）的 worktree、待处理外部交接及最近 `keepMinRuns >= 1` 个终态任务；执行 `--apply` 时通过 SQLite `retention_locks` 互斥锁与 3 态隔离协议（`quarantined -> purged_pending_rm -> purged`）安全回收 `.tekon/runs/<runId>` 产物目录，**永久保留 `audit_events` 哈希链**：
+     ```bash
+     tekon retention status --days 30 --keep 10
+     tekon retention apply --days 30 --keep 10 --apply
+     ```

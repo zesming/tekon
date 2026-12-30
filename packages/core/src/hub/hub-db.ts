@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { openTekonDatabase, type TekonDatabase } from '../db/connection.js';
 
-export const HUB_SCHEMA_VERSION = 3;
+export const HUB_SCHEMA_VERSION = 4;
 
 export function resolveTekonHome(userHome?: string): string {
   const base = userHome ?? process.env.TEKON_USER_HOME ?? homedir();
@@ -337,6 +337,32 @@ export function migrateHubDatabase(db: TekonDatabase): void {
         created_at text not null
       );
       create index if not exists idx_hub_worker_artifacts_job on hub_worker_artifacts(job_id);
+
+      -- Hub Schema v4 (M3: Multi-User Team RBAC)
+      create table if not exists hub_users (
+        id text primary key,
+        username text not null unique,
+        display_name text not null,
+        email text,
+        global_role text not null default 'viewer',
+        status text not null default 'active',
+        created_by_principal_id text,
+        created_at text not null,
+        updated_at text not null,
+        disabled_at text
+      );
+      create index if not exists idx_hub_users_status on hub_users(status, global_role);
+
+      create table if not exists hub_project_memberships (
+        user_id text not null references hub_users(id) on delete cascade,
+        project_id text not null,
+        role text not null,
+        granted_by_principal_id text,
+        created_at text not null,
+        updated_at text not null,
+        primary key (user_id, project_id)
+      );
+      create index if not exists idx_hub_project_memberships_project on hub_project_memberships(project_id);
     `);
 
     const addColumnIfMissing = (table: string, col: string, ddl: string) => {
@@ -359,6 +385,8 @@ export function migrateHubDatabase(db: TekonDatabase): void {
     addColumnIfMissing('hub_worker_jobs', 'approved_attempt', 'integer');
     addColumnIfMissing('hub_worker_jobs', 'internal_handoff_token', 'text');
     addColumnIfMissing('hub_worker_artifacts', 'attempt', 'integer not null default 1');
+    addColumnIfMissing('hub_principals', 'user_id', 'text');
+    addColumnIfMissing('hub_audit_events', 'user_id', 'text');
 
     db.prepare(
       'insert or ignore into hub_schema_migrations (version, applied_at) values (?, ?)',

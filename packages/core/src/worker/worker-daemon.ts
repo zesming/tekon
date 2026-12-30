@@ -20,6 +20,13 @@ import { ensurePrivateDir, resolveTekonHome } from '../hub/hub-db.js';
 import { createProviderAdapterResolver } from '../runtime/provider-resolver.js';
 import { commandPolicySchema } from '../types/config.js';
 import {
+  assertSafeContainerWorkspace,
+  assertSafeOciImage,
+  executeInHardenedContainer,
+  resolveContainerRuntimeOrThrow,
+  type ContainerExecutionRunner,
+} from './container-sandbox.js';
+import {
   assertStrictPrivateFile,
   verifyWorkerJobEnvelope,
   type WorkerJobEnvelope,
@@ -352,6 +359,10 @@ export function createProductionWorkerExecutor(options: {
   fetchGitBundle?: (
     job: WorkerJobExecutionInput,
   ) => Promise<{ base64: string; sha256: string; headCommit: string } | null>;
+  /** Injectable container execution runner (defaults to real hardened OCI runtime). */
+  containerRunner?: ContainerExecutionRunner;
+  /** Injectable container runtime probe runner (used by container-mode tests). */
+  containerProbeRunner?: (bin: string, args: string[]) => string;
 }): (input: WorkerJobExecutionInput) => Promise<WorkerJobExecutionOutput> {
   return async (job: WorkerJobExecutionInput): Promise<WorkerJobExecutionOutput> => {
     if (job.signal.aborted) {
@@ -419,13 +430,86 @@ export function createProductionWorkerExecutor(options: {
         workspacePath = extracted.destDir;
       }
 
+      const effectiveReadOnly =
+        options.policy.readOnly || options.policy.sandboxMode === 'read-only' || !job.requiresWrite;
+
+      if (options.policy.sandboxMode === 'container') {
+        // M3 Strong Sandbox (P0-MF1): Execute strictly INSIDE the hardened OCI container — NEVER fall through to host process!
+        const runtimeKind = resolveContainerRuntimeOrThrow(
+          options.policy.containerRuntime ?? 'auto',
+          options.containerProbeRunner,
+        );
+        const safeWs = assertSafeContainerWorkspace(workspacePath);
+        if (!options.policy.containerImage) {
+          throw new Error(
+            'CONTAINER_IMAGE_REQUIRED: 已启用强容器沙箱（sandboxMode: container），但未配置 containerImage。',
+          );
+        }
+        const safeImage = assertSafeOciImage(options.policy.containerImage);
+
+        const containerCommand =
+          driver === 'claude-code'
+            ? ['claude', '-p']
+            : driver === 'codex'
+              ? ['codex', 'exec', '-']
+              : driver === 'agy'
+                ? ['agy', 'chat', '-']
+                : driver === 'mock'
+                  ? ['cat']
+                  : null;
+        if (!containerCommand) {
+          throw new Error(
+            `CONTAINER_DRIVER_UNSUPPORTED: 强容器沙箱暂不支持执行器 '${driver}'，拒绝降级至宿主机进程。`,
+          );
+        }
+
+        const runner = options.containerRunner ?? executeInHardenedContainer;
+        const containerRes = await runner(
+          {
+            runtime: runtimeKind,
+            image: safeImage,
+            hostWorkspaceDir: safeWs,
+            command: containerCommand,
+            readOnlyWorkspace: effectiveReadOnly,
+            networkMode: options.policy.allowContainerNetwork ? 'restricted' : 'none',
+          },
+          {
+            stdinText: prompt,
+            signal: job.signal,
+            timeoutMs: 30 * 60 * 1000,
+          },
+        );
+        if (containerRes.cancelled || job.signal.aborted) {
+          throw new Error('WORKER_JOB_ABORTED: 容器任务在执行期间被中断。');
+        }
+        if (containerRes.timedOut) {
+          throw new Error('CONTAINER_EXEC_TIMEOUT: 容器强沙箱任务执行超时。');
+        }
+        if (containerRes.exitCode !== 0) {
+          throw new Error(
+            `CONTAINER_EXEC_FAILED: 容器执行失败 (exit=${containerRes.exitCode}): ${containerRes.stderr.trim().slice(0, 400)}`,
+          );
+        }
+        const outText = containerRes.stdout.trim();
+        if (!outText) {
+          throw new Error(`CONTAINER_EXEC_EMPTY: 容器内执行器 ${driver} 未返回有效输出。`);
+        }
+        return {
+          summary: outText.slice(0, 600),
+          documentContent: outText,
+          extra: {
+            sandboxMode: 'container',
+            containerRuntime: runtimeKind,
+            readOnlyWorkspace: effectiveReadOnly,
+          },
+        };
+      }
+
       const resolver = createProviderAdapterResolver({
         repoPath: workspacePath,
         defaultDriver: driver,
       });
       const resolved = resolver.resolve(driver);
-      const effectiveReadOnly =
-        options.policy.readOnly || options.policy.sandboxMode === 'read-only' || !job.requiresWrite;
 
       const roleId = typeof job.payload.roleId === 'string' ? job.payload.roleId : 'worker';
       const outputDir = join(workDir, 'output');
@@ -565,7 +649,12 @@ export class TekonWorkerDaemon {
       ? {
           ...basePolicy,
           readOnly: basePolicy.readOnly || ec.readOnly,
-          sandboxMode: basePolicy.readOnly || ec.readOnly ? 'read-only' : basePolicy.sandboxMode,
+          sandboxMode:
+            basePolicy.sandboxMode === 'container'
+              ? 'container'
+              : basePolicy.readOnly || ec.readOnly
+                ? 'read-only'
+                : basePolicy.sandboxMode,
           maxConcurrency: Math.min(basePolicy.maxConcurrency, ec.maxConcurrency),
         }
       : basePolicy;

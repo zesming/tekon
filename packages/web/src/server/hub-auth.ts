@@ -211,6 +211,26 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   'tool.addCli': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
   'tool.removeCli': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
   'tool.syncPlan': { requiredScope: 'read', requiresProject: false },
+
+  // M3: Open Ecosystem (ACP), Container Sandbox, Multi-User RBAC, Memory, Eval, Export & Retention
+  'acp.list': { requiredScope: 'read', requiresProject: false },
+  'acp.probe': { requiredScope: 'operate', ownerSessionOnly: true, requiresProject: false },
+  'sandbox.preflight': { requiredScope: 'read', requiresProject: false },
+  'user.list': { requiredScope: 'admin', requiresProject: false },
+  'user.create': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'user.grantProjectRole': { requiredScope: 'admin', requiresProject: false },
+  'user.revokeProjectRole': { requiredScope: 'admin', requiresProject: false },
+  'user.disable': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'user.issueToken': { requiredScope: 'admin', requiresProject: false },
+  'memory.list': { requiredScope: 'read', requiresProject: true },
+  'memory.add': { requiredScope: 'operate', requiresProject: true },
+  'memory.togglePin': { requiredScope: 'operate', requiresProject: true },
+  'memory.remove': { requiredScope: 'operate', requiresProject: true },
+  'eval.recommendModels': { requiredScope: 'read', requiresProject: true },
+  'export.runBundle': { requiredScope: 'operate', ownerSessionOnly: true, requiresProject: true },
+  'export.verifyBundle': { requiredScope: 'read', ownerSessionOnly: true, requiresProject: false },
+  'retention.plan': { requiredScope: 'read', requiresProject: true },
+  'retention.apply': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: true },
 };
 
 export function resolveProcedurePolicy(path: string): ProcedureAuthPolicy {

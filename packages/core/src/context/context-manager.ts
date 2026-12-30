@@ -911,7 +911,9 @@ export function createContextManager(
         (e) =>
           e.status === 'active' &&
           e.kind !== 'goal' &&
-          e.kind !== 'compaction_summary',
+          e.kind !== 'compaction_summary' &&
+          // R5-2: Exclude node-targeted steer constraints from global compaction_summary so they NEVER leak to other nodes!
+          !(e.kind === 'constraint' && e.nodeId !== null),
       );
       // Preserve the 2 most recent non-goal entries + all goals & pinned docs
       const toCompact =

@@ -1,5 +1,16 @@
 # 变更日志
 
+## 0.47.0 — 2026-12-30
+
+- **ADE M3 收官里程碑 — 开放 Agent 生态（ACP）、强容器沙箱、多用户团队 RBAC、项目记忆、Eval 模型推荐、脱敏导出与可恢复留存清理（并关闭 Issue #50）**：
+  - **开放 Agent 生态（ACP JSON-RPC 2.0）与实时流式 Mid-Turn Steer（#14）**：新增通用 ACP NDJSON stdio 适配器（`acp-adapter.ts`）并注册内置 `acp` 驱动，实测本机 `agy acp --stdio`（Antigravity ACP Server `1.6.5`）握手通过；`probeAcpAgent` 与执行路径共享 `validateAcpInitResponse()` 严格校验 `protocolVersion === 1`，强制校验真实 `sessionId` 与 `stopReason`（`cancelled`/`refusal`/`max_tokens` 绝不按成功放行），只读节点以 `-32001 READ_ONLY_SANDBOX_DENIED` 拒绝服务端写操作回调，自定义 ACP 声明仅从用户级 `~/.tekon/agents.yaml` 加载；新增 `ActiveTurnSteerHub`（`turn-steer.ts`），仅在协商 `steer: true` 并获 `session/steer` 显式 ACK 时实时投递；`task.steer` 支持可选 `nodeId`，并行多节点缺省 `nodeId` 返回 `STEER_NODE_REQUIRED`，定向注入禁止静默扩大为全局队列，且在 `buildNodeContextPackage` 与 `compactContext` 中严格隔离节点专属约束。
+  - **强容器沙箱隔离（Docker / Podman / Apple `container`）**：新增 `container-sandbox.ts` 与 `createProductionWorkerExecutor` 独立容器执行分支（`--rm`、`--init`、`--network=none`、`--read-only`、`noexec,nosuid` `/tmp`、`--cap-drop=ALL`、`--security-opt=no-new-privileges:true`、阻断敏感目录/软链挂载及 `TEKON_*`/`AWS_*`/`OPENAI_*` 等高敏宿主环境变量），与 `readOnly: true` 严格正交（`:ro` 挂载并通过 stdin 传入 Prompt）；宿主机未安装容器运行时按 fail-closed 拒跑绝不降级至宿主机进程；HTTP 预检采用非阻塞缓存异步探测（`detectContainerRuntimesAsync`）。
+  - **Hub Schema v4 多用户团队 RBAC**：`hub.sqlite` 幂等升级至 Schema v4（新增 `hub_users`、`hub_project_memberships` 及 `user_id` 关联列）；新增 5 角色模型（`owner`/`admin`/`maintainer`/`operator`/`viewer`）与项目级覆盖，严格防提权与最后活跃 Owner 保护；多项目令牌自动取各项目最小角色；禁用用户原子吊销其全部关联 Principal/Worker 并切断活跃 SSE，并在 `verifyPrincipalToken` / `isPrincipalActive` 实时复核用户状态。
+  - **Project Schema v11 跨任务项目记忆与 Eval 模型推荐**：`tekon.sqlite` 幂等升级至 Schema v11（新增 `project_memory_entries`、`retention_purges`、`retention_locks`）；跨任务项目记忆（`project-memory.ts`）写入前强制凭据扫描拦截敏感信息，节点执行前**先冻结注入记忆再落盘 Prompt/Manifest 证据**并一致复用至重试与模型容灾；`recommendModelsGroupedByRole` 采用全量无截断聚合 + 拉普拉斯平滑与实时熔断降权，先统计总样本数再按角色独立截取 Top-K。
+  - **脱敏只读 Run 证据包导出与 3 态可恢复生命周期留存清理（#18 / #33）**：`run-export.ts` 在单事务一致快照内解析生产 `ArtifactStore` 相对路径、校验原始 64 位 SHA-256 后执行二次脱敏与大小写无关防碰撞命名，生成 `manifest.json` 支持离线防篡改校验；`retention-policy.ts` 默认 Dry-Run，硬保护活跃任务、未释放/人工改动 worktree 与待处理交接，`--apply` 经 SQLite `retention_locks` 零竞态 `IMMEDIATE` 锁、`lstatSync` 严格 `ENOENT`（含根目录悬空软链拦截）与 3 态隔离协议（`quarantined -> purged_pending_rm -> purged`）安全回收产物目录并永久保留 `audit_events` 哈希链。
+  - **Web、CLI 与 Issue #50 安全依赖修补**：Web 新增「设置 → 生态与治理」（`/settings/ecosystem`）8 号页签（含显式目标项目选择器）；CLI 新增 `tekon user`、`tekon memory`、`tekon export`、`tekon retention` 与 `tekon eval recommend`；升级 `vite@^7.3.8`、`react-router@^7.18.5`、`semver@^7.8.6` 与 `pnpm.overrides["semver@^6.3.0"] = ">=6.3.2"`，生产依赖审计 0 已知漏洞通过（Fixes #50）。
+  - **独立对抗审查与验收**：经 Codex (`gpt-6.3-astra`) 6 轮连续对抗复审清零（9 Must Fix 逐轮收敛 `9 → 8 → 3 → 3 → 2 → 0`，最终 **`APPROVE / Must Fix: 0`**）、全仓自动化回归（301/301 文件 3,058 passed、Playwright 10/10、`audit-production` 0 漏洞）及内置浏览器 + 本机真实 `agy acp --stdio` 握手实测，完整证据归档于 [v0.47.0 M3 验收报告](docs/reviews/2026-12-30-v0.47.0-m3-acceptance.md)。
+
 ## 0.46.0 — 2026-12-29
 
 - **ADE M2 里程碑 — 跨 OS 分布式执行节点网（`tekon worker`）与 L2 工具同步**：

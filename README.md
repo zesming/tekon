@@ -1,10 +1,10 @@
 # 天工 Tekon
 
-**自托管的跨设备 × 跨 Agent 多角色工作流 ADE 控制面（当前基线 `v0.46.0`：M1a 本地 ADE 核心、M1b 随身控制/飞书 IM 与 M2 跨 OS 执行节点网 `tekon worker` + L2 工具同步均已落地，正在向 M3 ACP/强沙箱与团队 RBAC 演进）。**
+**自托管的跨设备 × 跨 Agent 多角色工作流 ADE 控制面（当前基线 `v0.47.0`：M1a 本地 ADE 核心、M1b 随身控制/飞书 IM、M2 跨 OS 执行节点网 `tekon worker` + L2 工具同步、以及 M3 开放 ACP 生态/强容器沙箱/团队 RBAC/项目记忆/Eval 模型推荐/脱敏导出与留存清理已全部落地）。**
 
-Tekon 将异构 Agent（原生支持 `claude-code`、`codex`、`agy` 及外部能力交接）按静态模板、并行 DAG 或动态蓝图编入可追溯的角色工作流：通过**单进程多项目 Hub 与作用域令牌**、**跨 OS 纯出站执行节点网（`tekon worker`，Ed25519 签名信封、本地策略硬上限、4 级能力路由与 Git Bundle 同步）**、**L1/L2 统一工具链与跨设备同步（`tools.lock.json` + `tekon tool sync`）**、**移动端 PWA 与零信任设备配对**、**Passkey 二次强认证与 RFC 8291 Web Push**、**飞书纯出站长连接 IM 网关**、**模型自动容灾与无损脏工作树重置**、**Code Diff 行级批注打回与 IDE/终端逃生舱**、**双层上下文传递**及**Schema v10 复盘与防篡改哈希审计链**实现受控交付。当前默认 `127.0.0.1` 本地 Hub 运行（远程暴露强制原生 TLS 或回环反代 HTTPS），push、创建 PR、合入和上线保留人工强认证控制；后续通用 ACP 适配、容器/microVM 强沙箱与多用户 RBAC（M3）规划见[ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md)。
+Tekon 将异构 Agent（原生支持 `claude-code`、`codex`、`agy`、开放 **ACP JSON-RPC 2.0 适配器** 及外部能力交接）按静态模板、并行 DAG 或动态蓝图编入可追溯的角色工作流：通过**单进程多项目 Hub 与多用户 5 角色团队 RBAC / 作用域令牌**、**跨 OS 纯出站执行节点网（`tekon worker`，支持 Ed25519 签名信封、本地策略硬上限、强容器沙箱 `docker/podman/container`、4 级能力路由与 Git Bundle 同步）**、**L1/L2 统一工具链与跨设备同步（`tools.lock.json` + `tekon tool sync`）**、**移动端 PWA 与零信任设备配对**、**Passkey 二次强认证与 RFC 8291 Web Push**、**飞书纯出站长连接 IM 网关**、**跨任务项目记忆与 Eval 贝叶斯模型推荐**、**实时流式 Mid-Turn Steer**、**模型自动容灾与无损脏工作树重置**、**Code Diff 行级批注打回与 IDE/终端逃生舱**、**脱敏只读 Run 证据包导出与可恢复留存清理**及**Schema v11 复盘与防篡改哈希审计链**实现受控交付。当前默认 `127.0.0.1` 本地 Hub 运行（远程暴露强制原生 TLS 或回环反代 HTTPS），push、创建 PR、合入和上线始终保留人工强认证控制；完整架构与演进记录见[ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md)。
 
-[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [现行产品范围](docs/product/tekon-current-product-scope.md) · [ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md) · [v0.46.0 M2 验收](docs/reviews/2026-12-29-v0.46.0-m2-acceptance.md) · [更新记录](CHANGELOG.md)
+[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [现行产品范围](docs/product/tekon-current-product-scope.md) · [ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md) · [v0.47.0 M3 验收](docs/reviews/2026-12-30-v0.47.0-m3-acceptance.md) · [更新记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -49,6 +49,7 @@ flowchart LR
 
 ### 多项目 Hub、ADE 核心能力与本机部署
 
+- **开放 Agent 生态（ACP）、强容器沙箱、团队 RBAC 与生命周期治理（M3）**：新增通用 ACP JSON-RPC 2.0 NDJSON 适配器（实测本机 `agy acp --stdio` 握手通过，仅加载用户级 `~/.tekon/agents.yaml` 受信声明，支持协商确认的实时流式 Mid-Turn Steer、只读 `-32001` 拒绝与异常 `stopReason` 拦截）；Worker 支持 `sandboxMode: 'container'` 强容器隔离（`docker`/`podman`/`container`，`--network=none`、`--read-only`、`--cap-drop=ALL`、敏感挂载/环境变量阻断、fail-closed 永不静默降级）；Hub 新增 5 角色团队 RBAC（`owner`/`admin`/`maintainer`/`operator`/`viewer`，多项目取最小角色、禁用原子吊销全部令牌，CLI `tekon user`）；新增跨任务项目记忆（`tekon memory`，自动凭据扫描与冻结注入）、Eval 贝叶斯模型推荐（`tekon eval recommend`）、脱敏只读 Run 证据包导出与 SHA-256 校验（`tekon export`）及 3 态可恢复生命周期留存清理（`tekon retention`，SQLite 原子锁、永久保留审计链）；Web 新增「设置 → 生态与治理」（`/settings/ecosystem`）8 号页签。
 - **跨 OS 分布式执行节点（`tekon worker`）与 L2 工具同步（M2）**：任何 macOS / Linux / Windows 机器均可零入站端口纯出站注册至 Hub（`tekon worker token-create` / `enroll` / `start` / `drain` / `resume` / `revoke`），Web 新增「设置 → 执行节点」7 号页签；所有任务信封经 Hub Ed25519 签名、受 Worker 本地 `~/.tekon/worker.yaml` 策略硬上限约束，支持 4 级能力路由（显式绑定 → 动态能力/OS/负载匹配 → 跨信任域显式审批 → 回退 P1-A 外部交接）、历史提交 Git Bundle 传输、独占租约与跨库三态故障收敛；`tekon tool list|add|remove|sync` 基于官方 `semver` 校验实现 L2 CLI 工具跨设备对齐与受授权包管理器委托安装。
 - **随身控制面（移动 PWA、零信任配对、Web Push、Passkey 与飞书 IM）**：支持 `tekon pair create` / `tekon device list|revoke` 与 Web「设置 → 设备与 IM」生成单次防提权配对链接（`#pair=` 自动兑换，随时吊销即刻断连）；响应式 PWA 提供跨项目「待我处理」收件箱、RFC 8291 `aes128gcm` 脱敏 Web Push 与 WebAuthn Passkey 二次强认证（保护远程创建 PR 等高危动作）；内置基于 `lark-cli` 的纯出站飞书 WebSocket IM 网关（`tekon im status|bind|unbind|send-test`），支持卡片轻量审批与边界约束注入，高危动作在 IM 硬拒绝。
 - **单进程多项目 Hub 与作用域令牌**：通过 `~/.tekon/hub/hub.sqlite` 统一纳管多个 Git 仓库，Web 左下角一键切换或注册项目；支持签发/吊销带权限域（`read/operate/approve/admin`）与项目范围的作用域令牌，本地逃生舱严格限制为 `ownerSessionOnly`。

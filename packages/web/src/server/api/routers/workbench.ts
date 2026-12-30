@@ -480,10 +480,14 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
           mapWorkbenchError(err);
         }
       },
-      async steer(input: { runId: string; note: string }) {
+      async steer(input: { runId: string; note: string; nodeId?: string }) {
         try {
           return {
-            task: await runtime.appendConstraint(input.runId, input.note),
+            task: await runtime.appendConstraint(
+              input.runId,
+              input.note,
+              input.nodeId ? { nodeId: input.nodeId } : undefined,
+            ),
           };
         } catch (err) {
           mapWorkbenchError(err);

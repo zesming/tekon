@@ -251,7 +251,8 @@ export function WorkbenchPage() {
     routeSettingsTab === 'tools' ||
     routeSettingsTab === 'tokens' ||
     routeSettingsTab === 'anywhere' ||
-    routeSettingsTab === 'workers'
+    routeSettingsTab === 'workers' ||
+    routeSettingsTab === 'ecosystem'
       ? routeSettingsTab
       : 'workflows';
 
@@ -1655,6 +1656,7 @@ export function WorkbenchPage() {
               roles={roles}
               workflows={workflows}
               projects={hubProjects}
+              activeProjectId={activeProjectId ?? undefined}
               prefs={prefs}
               onRefreshAgents={handleRefreshAgents}
               onReloadCatalog={loadCatalog}

@@ -1,6 +1,6 @@
 # Tekon 跨设备 × 跨 Agent ADE 产品蓝图
 
-维护日期：2026-12-29 · 对齐基线：`v0.43.0` · 状态：产品规划与演进蓝图
+维护日期：2026-12-30 · 对齐基线：`v0.47.0` · 状态：M0 / M1a / M1b / M2 / M3 全里程碑已落地（见[现行产品范围](tekon-current-product-scope.md)与[验收索引](../reviews/current.md)）
 
 > **边界声明**：本文定义 Tekon 向标准 **跨设备 × 跨 Agent ADE（Agentic Development Environment）** 演进的完整产品方案与分期路线。**本文不构成当前版本的能力承诺**；每项能力均明确标注状态（`已落地 v0.43` / `M1a` / `M1b` / `M2` / `M3`），当前已开放行为以[现行产品范围](tekon-current-product-scope.md)和[正式验收索引](../reviews/current.md)为准。行业对标事实与外部来源详见[2026-12-29 主流 ADE 生态调研](../research/2026-12-29-ade-landscape.md)。
 
@@ -186,11 +186,11 @@ flowchart LR
 
 | 里程碑 | 阶段主题 | 核心交付范围 | 阶段退出验收口径 |
 | --- | --- | --- | --- |
-| **`M0`（基线对齐）** | **产品口径对齐** | 刷新[现行产品范围](tekon-current-product-scope.md)至 `v0.43.0`；沉淀[ADE 生态调研](../research/2026-12-29-ade-landscape.md)与本产品蓝图，整合清理历史过程文档 | 文档事实与代码一致、链接完整、MD/HTML 同步 |
-| **`M1a`** | **标准 ADE 单机核心** | 单 Hub 多仓库注册与多主体范围令牌基础；**角色完整档案**（全局 `~/.tekon/roles/` + 项目覆盖、本机 Skills 统一注入与受控 MCP 按角色挂载）；**模型可用性容灾**（`fallbacks` 默认 `cross_provider` 自动切换、短时熔断、成本倍率上限、脏 `worktree` 归档脱敏 diff 后重置回 `baseHead` 重跑）；**工作区 Code Diff 审阅器（含行级批注打回）**；一键 `Open Worktree in IDE / Terminal` 逃生舱（宿主本地打开，移动端给出 `ssh://`/`vscode-remote` 深链）；无写冲突 **DAG 并行分支（Fan-out + 显式 Fan-in）**；动态蓝图扩展支持 Agent/模型推荐 | 单 Hub 管理 ≥2 个真实仓库；实测模拟主模型 429/不可用自动切 Backup 且脏 worktree 干净重置留档；浏览器内完成行级 Diff 批注打回与 DAG 并行评审合并；全量单测与 Playwright E2E 绿灯 |
-| **`M1b`** | **随身控制面（Anywhere Access）** | 二维码设备配对与可吊销分权令牌；响应式 **移动 PWA**（Needs-You 收件箱、Diff/Gate 摘要、Web Push［含 iOS 16.4+ 添加到主屏］）；私网（Tailscale/SSH）接入指引 + 可选零知识 E2E 中继；**IM 网关（飞书优先** + 通用 `IMChannelAdapter` 预留 Telegram/Slack）；风险分级审批与 Passkey step-up；跨控制入口节点边界约束注入（steer）及既有暂停/返工/追问延伸；审计事件带设备归因 | 真机手机经 PWA 完成旅程 A（含 step-up 确认）；飞书完成旅程 C 且高危动作在 IM 被硬拒；审计链含设备 ID 且完整校验通过 |
-| **`M2`** | **跨设备执行网（Worker Mesh）** | `tekon worker` 跨 OS 守护进程（macOS / Linux / Windows）；出站长连接、签名 Job 信封、心跳租约与本地策略上限；**三层工具环境统一管理**（`tekon skill/mcp/tool install\|update\|remove\|sync` 与 `tools.lock.json` 跨设备对齐，L2 委托系统包管理器，凭据留本机）；能力上报与 4 级能力路由（含动态选设备与跨信任边界审批）；仓库分支/Bundle 同步与二进制证据回传；Worker 自动认领 P1-A 交接包；失联/分区显式恢复 | ≥2 台跨 OS 真实设备（如 Mac + Linux/Win）经 `tool/skill/mcp sync` 拉齐环境并跑通旅程 B；人为断网模拟 Worker 失联 → `interrupted` → 恢复不重复执行 |
-| **`M3`** | **开放生态、强沙箱与团队** | **ACP（Agent Client Protocol）通用适配器**；容器/microVM 强隔离 Worker 档位；Hub 多用户 RBAC；跨 Run 项目记忆与基于 Eval 的模型/角色推荐；轮次中途流式 Steer（#14）；完整只读导出与生命周期清理（#18/#33） | 第三方 ACP Agent 无缝接入异构工作流；容器 Worker 阻断越界写与网络出口实测；多用户权限隔离验收通过 |
+| **`M0`（基线对齐）** ✅ `v0.43.1` | **产品口径对齐** | 刷新[现行产品范围](tekon-current-product-scope.md)至 `v0.43.0`；沉淀[ADE 生态调研](../research/2026-12-29-ade-landscape.md)与本产品蓝图，整合清理历史过程文档 | 文档事实与代码一致、链接完整、MD/HTML 同步 |
+| **`M1a`** ✅ `v0.44.0` | **标准 ADE 单机核心** | 单 Hub 多仓库注册与多主体范围令牌基础；**角色完整档案**（全局 `~/.tekon/roles/` + 项目覆盖、本机 Skills 统一注入与受控 MCP 按角色挂载）；**模型可用性容灾**（`fallbacks` 默认 `cross_provider` 自动切换、短时熔断、成本倍率上限、脏 `worktree` 归档脱敏 diff 后重置回 `baseHead` 重跑）；**工作区 Code Diff 审阅器（含行级批注打回）**；一键 `Open Worktree in IDE / Terminal` 逃生舱（宿主本地打开，移动端给出 `ssh://`/`vscode-remote` 深链）；无写冲突 **DAG 并行分支（Fan-out + 显式 Fan-in）**；动态蓝图扩展支持 Agent/模型推荐 | 单 Hub 管理 ≥2 个真实仓库；实测模拟主模型 429/不可用自动切 Backup 且脏 worktree 干净重置留档；浏览器内完成行级 Diff 批注打回与 DAG 并行评审合并；全量单测与 Playwright E2E 绿灯 |
+| **`M1b`** ✅ `v0.45.0` | **随身控制面（Anywhere Access）** | 二维码设备配对与可吊销分权令牌；响应式 **移动 PWA**（Needs-You 收件箱、Diff/Gate 摘要、Web Push［含 iOS 16.4+ 添加到主屏］）；私网（Tailscale/SSH）接入指引 + 可选零知识 E2E 中继；**IM 网关（飞书优先** + 通用 `IMChannelAdapter` 预留 Telegram/Slack）；风险分级审批与 Passkey step-up；跨控制入口节点边界约束注入（steer）及既有暂停/返工/追问延伸；审计事件带设备归因 | 真机手机经 PWA 完成旅程 A（含 step-up 确认）；飞书完成旅程 C 且高危动作在 IM 被硬拒；审计链含设备 ID 且完整校验通过 |
+| **`M2`** ✅ `v0.46.0` | **跨设备执行网（Worker Mesh）** | `tekon worker` 跨 OS 守护进程（macOS / Linux / Windows）；出站长连接、签名 Job 信封、心跳租约与本地策略上限；**三层工具环境统一管理**（`tekon skill/mcp/tool install\|update\|remove\|sync` 与 `tools.lock.json` 跨设备对齐，L2 委托系统包管理器，凭据留本机）；能力上报与 4 级能力路由（含动态选设备与跨信任边界审批）；仓库分支/Bundle 同步与二进制证据回传；Worker 自动认领 P1-A 交接包；失联/分区显式恢复 | ≥2 台跨 OS 真实设备（如 Mac + Linux/Win）经 `tool/skill/mcp sync` 拉齐环境并跑通旅程 B；人为断网模拟 Worker 失联 → `interrupted` → 恢复不重复执行 |
+| **`M3`** ✅ `v0.47.0` | **开放生态、强沙箱与团队** | **ACP（Agent Client Protocol）通用适配器**；容器/microVM 强隔离 Worker 档位；Hub 多用户 RBAC；跨 Run 项目记忆与基于 Eval 的模型/角色推荐；轮次中途流式 Steer（#14）；完整只读导出与生命周期清理（#18/#33） | 第三方 ACP Agent 无缝接入异构工作流；容器 Worker 阻断越界写与网络出口实测；多用户权限隔离验收通过 |
 
 ---
 

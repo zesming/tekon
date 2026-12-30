@@ -19,6 +19,7 @@ export interface HubPrincipal {
   id: string;
   kind: PrincipalKind;
   label: string;
+  userId?: string | null;
   scopes: PrincipalScope[];
   projectIds: string[]; // ['*'] means all Hub projects
   expiresAt: string;
@@ -52,6 +53,7 @@ function mapPrincipalRow(row: Record<string, unknown>): HubPrincipal {
     id: String(row.id),
     kind: String(row.kind) as PrincipalKind,
     label: String(row.label),
+    userId: row.user_id ? String(row.user_id) : null,
     scopes: JSON.parse(String(row.scopes_json ?? '[]')) as PrincipalScope[],
     projectIds: JSON.parse(String(row.project_ids_json ?? '[]')) as string[],
     expiresAt: String(row.expires_at),
@@ -131,6 +133,7 @@ export function issueScopedToken(
     projectIds: string[];
     ttlDays?: number;
     issuer: HubPrincipal;
+    userId?: string | null;
   },
 ): IssuedTokenResult {
   if (!hasScope(input.issuer, 'admin')) {
@@ -198,11 +201,12 @@ export function issueScopedToken(
 
   db.prepare(
     `insert into hub_principals
-     (id, kind, label, token_sha256, scopes_json, project_ids_json, expires_at, revoked_at, last_used_at, created_by_principal_id, created_at)
-     values (?, 'issued-token', ?, ?, ?, ?, ?, null, null, ?, ?)`,
+     (id, kind, label, user_id, token_sha256, scopes_json, project_ids_json, expires_at, revoked_at, last_used_at, created_by_principal_id, created_at)
+     values (?, 'issued-token', ?, ?, ?, ?, ?, ?, null, null, ?, ?)`,
   ).run(
     id,
     label,
+    input.userId ?? null,
     tokenHash,
     JSON.stringify(dedupScopes),
     JSON.stringify(dedupProjects.includes('*') ? ['*'] : dedupProjects),
@@ -248,6 +252,12 @@ export function verifyPrincipalToken(
   const principal = mapPrincipalRow(row);
   if (principal.revokedAt) return null;
   if (Date.now() >= Date.parse(principal.expiresAt)) return null;
+  if (principal.userId) {
+    const userRow = db
+      .prepare('select status from hub_users where id = ?')
+      .get(principal.userId) as { status?: string } | undefined;
+    if (!userRow || userRow.status !== 'active') return null;
+  }
 
   const now = new Date().toISOString();
   db.prepare('update hub_principals set last_used_at = ? where id = ?').run(
@@ -260,11 +270,18 @@ export function verifyPrincipalToken(
 export function isPrincipalActive(db: TekonDatabase, principalId: string): boolean {
   if (principalId === 'prn_owner_local') return true;
   const row = db
-    .prepare('select revoked_at, expires_at from hub_principals where id = ?')
-    .get(principalId) as { revoked_at: string | null; expires_at: string } | undefined;
+    .prepare('select revoked_at, expires_at, user_id from hub_principals where id = ?')
+    .get(principalId) as { revoked_at: string | null; expires_at: string; user_id?: string | null } | undefined;
   if (!row) return false;
   if (row.revoked_at) return false;
-  return Date.now() < Date.parse(row.expires_at);
+  if (Date.now() >= Date.parse(row.expires_at)) return false;
+  if (row.user_id) {
+    const userRow = db
+      .prepare('select status from hub_users where id = ?')
+      .get(row.user_id) as { status?: string } | undefined;
+    if (!userRow || userRow.status !== 'active') return false;
+  }
+  return true;
 }
 
 export function listHubPrincipals(
