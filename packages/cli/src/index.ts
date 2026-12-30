@@ -6,14 +6,17 @@ import { commandApproval, commandCancel, commandPause, commandResume, commandRet
 import { commandDelivery } from './commands/delivery.js';
 import { commandDemand } from './commands/draft.js';
 import { commandEval } from './commands/eval.js';
+import { commandExport } from './commands/export.js';
 import { commandHelp } from './commands/help.js';
 import { commandDoctor } from './commands/doctor.js';
 import { commandHandoff } from './commands/handoff.js';
 import { commandIm } from './commands/im.js';
 import { commandInit } from './commands/init.js';
 import { commandMcp } from './commands/mcp.js';
+import { commandMemory } from './commands/memory.js';
 import { commandDevice, commandPair } from './commands/pair.js';
 import { commandProject } from './commands/project.js';
+import { commandRetention } from './commands/retention.js';
 import { commandReview } from './commands/review.js';
 import { commandRole } from './commands/role.js';
 import { commandRun } from './commands/run.js';
@@ -24,6 +27,7 @@ import { commandProvider } from './commands/provider.js';
 import { commandToken } from './commands/token.js';
 import { commandTool } from './commands/tool.js';
 import { commandUi, commandUpdate } from './commands/ui.js';
+import { commandUser } from './commands/user.js';
 import { commandWorker } from './commands/worker.js';
 import { commandConstraints, commandWorkflow } from './commands/workflow.js';
 import { getVersion } from './lib/utils.js';
@@ -84,6 +88,27 @@ const COMMANDS: CommandMeta[] = [
     { name: 'add', description: '向 tools.lock.json 注册 L2 CLI 工具与包管理器委托' },
     { name: 'remove', description: '移除指定 L2 CLI 工具声明' },
     { name: 'sync', description: '对照 Hub tools.lock.json 计算差异并按需委托包管理器安装' },
+  ] },
+  { name: 'user', description: '管理多用户团队 RBAC 成员与角色派生令牌', group: '项目管理', subcommands: [
+    { name: 'list', description: '列出 Hub 团队成员及项目角色' },
+    { name: 'create', description: '创建团队成员（支持 owner/admin/maintainer/operator/viewer）' },
+    { name: 'grant', description: '为成员授予项目级 RBAC 角色' },
+    { name: 'revoke', description: '撤销成员的项目级角色' },
+    { name: 'disable', description: '禁用成员并原子吊销其全部令牌' },
+    { name: 'token-create', description: '按成员有效最小角色签发范围令牌' },
+  ] },
+  { name: 'memory', description: '管理跨任务项目记忆（架构/规范/避坑/决策）', group: '项目管理', subcommands: [
+    { name: 'list', description: '列出项目记忆条目' },
+    { name: 'add', description: '添加项目记忆（自动拦截敏感凭据）' },
+    { name: 'pin', description: '置顶或取消置顶记忆条目' },
+    { name: 'remove', description: '移除项目记忆条目' },
+  ] },
+  { name: 'export', description: '导出或校验脱敏只读 Run 证据包（含 SHA-256 manifest）', group: '审阅与评估', subcommands: [
+    { name: 'verify', description: '校验已导出 Run 证据包的 SHA-256 完整性' },
+  ] },
+  { name: 'retention', description: '评估或执行项目运行产物生命周期清理（永久保留审计链）', group: '审阅与评估', subcommands: [
+    { name: 'status', description: '预览可清理与受保护任务（Dry-Run）' },
+    { name: 'apply', description: '按策略清理超期终态产物目录（需显式 --apply）' },
   ] },
   { name: 'draft', description: '创建和管理需求草案', group: '项目管理', subcommands: [
     { name: 'new', description: '创建新的需求草案' },
@@ -155,6 +180,7 @@ const COMMANDS: CommandMeta[] = [
     { name: 'workflow-selection', description: '评估工作流选择合理性' },
     { name: 'approval-summary', description: '评估审批摘要质量' },
     { name: 'work-usability', description: '评估工作可用性' },
+    { name: 'recommend', description: '基于历史 Eval 数据按角色推荐最优模型' },
   ] },
   { name: 'log', description: '查看运行审计日志', group: '审阅与评估' },
   // 工具
@@ -208,6 +234,14 @@ export async function runCli(
         return await commandWorker(rest, io);
       case 'tool':
         return await commandTool(rest, io);
+      case 'user':
+        return await commandUser(rest, io);
+      case 'memory':
+        return await commandMemory(rest, io);
+      case 'export':
+        return await commandExport(rest, io);
+      case 'retention':
+        return await commandRetention(rest, io);
       case 'skill':
         return await commandSkill(rest, io);
       case 'mcp':

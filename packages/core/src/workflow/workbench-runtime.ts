@@ -48,6 +48,8 @@ import {
   type TrustedMcpEntry,
 } from '../tools/mcp-registry.js';
 import { ModelCircuitBreaker } from '../runtime/circuit-breaker.js';
+import { ActiveTurnSteerHub } from '../runtime/turn-steer.js';
+import { buildProjectMemoryContextBlock } from '../memory/project-memory.js';
 import {
   buildSanitizedProbeCatalog,
   supportsDynamicMcp,
@@ -501,7 +503,7 @@ export interface WorkbenchRuntime {
   pauseTask(runId: string): Promise<TaskDetailView>;
   resumeTask(runId: string): Promise<TaskDetailView>;
   cancelTask(runId: string): Promise<TaskDetailView>;
-  appendConstraint(runId: string, text: string): Promise<TaskDetailView>;
+  appendConstraint(runId: string, text: string, options?: { nodeId?: string }): Promise<TaskDetailView>;
   approveCheckpoint(
     runId: string,
     options?: ApproveCheckpointOptions,
@@ -619,6 +621,8 @@ export interface WorkbenchRuntime {
     runId: string,
     expectedDecisionVersion?: number,
   ): Promise<TaskDetailView>;
+  /** M3 (#14): 活跃 turn 实时流式 steer 注册中心。 */
+  liveSteerHub: ActiveTurnSteerHub;
   waitForIdle(runId?: string): Promise<void>;
   shutdown(): Promise<void>;
 }
@@ -703,6 +707,7 @@ export function createWorkbenchRuntime(
     repoPath,
   });
   const circuitBreaker = options.circuitBreaker ?? new ModelCircuitBreaker();
+  const liveSteerHub = new ActiveTurnSteerHub();
   const getHubSettings = options.getHubSettings ?? (() => DEFAULT_HUB_SETTINGS);
   const failoverBackoffBaseMs = options.failoverBackoffBaseMs ?? 2000;
 
@@ -2721,11 +2726,26 @@ export function createWorkbenchRuntime(
         return 'paused';
       }
 
+      // MF-8: Freeze Project Memory injection BEFORE persisting attempt evidence so recorded prompt,
+      // initial execution, resume fallback, and provider failover ALL use the exact same frozen prompt!
+      const memoryRes = buildProjectMemoryContextBlock(db, {
+        query: `${node.role} ${node.name ?? ''} ${node.prompt ?? ''}`,
+        maxEntries: 6,
+        maxBytes: 3200,
+      });
+      const frozenMemoryBlock = memoryRes.text;
+      const frozenMemorySha256 = frozenMemoryBlock
+        ? createHash('sha256').update(frozenMemoryBlock, 'utf8').digest('hex')
+        : null;
+      const effectiveFrozenPrompt = frozenMemoryBlock
+        ? `${prompt}\n\n---\n\n${frozenMemoryBlock}`
+        : prompt;
+
       // Persist redacted prompt & context manifest outside outputDir (preserves Codex 4-segment invariant!)
       const attemptArtifacts = persistAttemptArtifacts({
         runId,
         attemptId,
-        prompt,
+        prompt: effectiveFrozenPrompt,
         contextManifest: {
           runId,
           nodeId: node.id,
@@ -2737,6 +2757,8 @@ export function createWorkbenchRuntime(
           workspace: node.workspace,
           sourceCommit: effectiveSourceCommit,
           session: pkg.session,
+          projectMemoryIds: memoryRes.entryIds,
+          projectMemorySha256: frozenMemorySha256,
           documentRefs: pkg.documents.map((d) => ({
             id: d.id,
             docKey: d.docKey,
@@ -2964,9 +2986,13 @@ export function createWorkbenchRuntime(
         : undefined;
       const fallbackPrompt =
         fallbackBasePrompt !== undefined
-          ? isReadOnlyWorkspace && effectiveSourceCommit
-            ? `${fallbackBasePrompt}\n\n---\n\n> 代码快照绑定：当前只读工作区已检出上游提交 \`${effectiveSourceCommit}\`，请基于该提交审查源码。`
-            : fallbackBasePrompt
+          ? (() => {
+              const withSnap =
+                isReadOnlyWorkspace && effectiveSourceCommit
+                  ? `${fallbackBasePrompt}\n\n---\n\n> 代码快照绑定：当前只读工作区已检出上游提交 \`${effectiveSourceCommit}\`，请基于该提交审查源码。`
+                  : fallbackBasePrompt;
+              return frozenMemoryBlock ? `${withSnap}\n\n---\n\n${frozenMemoryBlock}` : withSnap;
+            })()
           : undefined;
       let activeDriver = driver;
       let activeModel = model;
@@ -2995,7 +3021,7 @@ export function createWorkbenchRuntime(
 
       let runInput: AgentRunInput = {
         roleConfig: { role: node.role, name: frozenRole.name },
-        prompt,
+        prompt: effectiveFrozenPrompt,
         worktreeLease: effectiveLease,
         outputDir,
         commandPolicy: defaultCommandPolicy(effectiveLease.worktreePath),
@@ -3014,6 +3040,13 @@ export function createWorkbenchRuntime(
         ...(fallbackPrompt ? { fallbackPrompt } : {}),
         ...(activeMountedMcps ? { mountedMcps: activeMountedMcps } : {}),
         onOutputLine,
+        onRegisterLiveSteer: (deliver) =>
+          liveSteerHub.register({
+            runId,
+            nodeId: node.id,
+            driver: activeDriver,
+            deliver,
+          }),
         allowGeneralFallback: true,
         readOnlyWorkspace: isReadOnlyWorkspace,
       };
@@ -3392,7 +3425,7 @@ export function createWorkbenchRuntime(
               activeAttemptId = `att_${randomUUID()}`;
               backoffAttempts = 0;
 
-              const statelessReplayPrompt = fallbackPrompt ?? prompt;
+              const statelessReplayPrompt = fallbackPrompt ?? effectiveFrozenPrompt;
               const nextOverrides = normalizeProviderOverrides(
                 activeModel,
                 activeEffort,
@@ -3423,8 +3456,10 @@ export function createWorkbenchRuntime(
                 db.prepare(
                   `insert into execution_attempts (
                      id, run_id, node_id, kind, role_id, attempt_generation, status,
-                     driver, model, effort, source_commit, fallback_of_attempt_id, fallback_reason, started_at
-                   ) values (?, ?, ?, 'node', ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)`,
+                     driver, model, effort, prompt_path, prompt_sha256,
+                     context_manifest_path, context_manifest_sha256,
+                     source_commit, fallback_of_attempt_id, fallback_reason, started_at
+                   ) values (?, ?, ?, 'node', ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
                 ).run(
                   activeAttemptId,
                   runId,
@@ -3434,6 +3469,10 @@ export function createWorkbenchRuntime(
                   activeDriver,
                   activeModel,
                   activeEffort,
+                  attemptArtifacts.promptPath,
+                  attemptArtifacts.promptSha256,
+                  attemptArtifacts.contextManifestPath,
+                  attemptArtifacts.contextManifestSha256,
                   effectiveSourceCommit,
                   prevAttemptId,
                   availCode,
@@ -5219,7 +5258,7 @@ export function createWorkbenchRuntime(
       return getTaskDetail(runId);
     },
 
-    async appendConstraint(runId, text) {
+    async appendConstraint(runId, text, options) {
       const content = text.trim();
       if (!content) {
         throw new Error('CONSTRAINT_EMPTY: 补充约束内容不能为空。');
@@ -5228,6 +5267,85 @@ export function createWorkbenchRuntime(
       assertWorkbenchOwnedTask(task);
       if (task.status === 'cancelled' || task.status === 'passed' || task.status === 'failed') {
         throw new Error('TASK_TERMINAL: 已结束任务不可补充约束，请改用追问或重试。');
+      }
+      // R2-6 + R3-3 + R4-3: Enforce strict disambiguation, reject whitespace-only nodeId, & targeted-node scope isolation!
+      const runningNodes = task.nodes.filter((n) => n.status === 'running');
+      if (options?.nodeId !== undefined && !options.nodeId.trim()) {
+        throw new Error('STEER_NODE_INVALID: nodeId 不能为空白字符。');
+      }
+      const requestedNodeId = options?.nodeId?.trim() || undefined;
+      if (requestedNodeId) {
+        const existsNode = task.nodes.find((n) => n.id === requestedNodeId);
+        if (!existsNode) {
+          throw new Error(`STEER_NODE_NOT_FOUND: 任务中不存在目标节点 '${requestedNodeId}'。`);
+        }
+        // R3-3: Explicit `nodeId` MUST target an actively running node (even if runningNodes.length === 0!)
+        if (task.status !== 'running' || existsNode.status !== 'running') {
+          throw new Error(
+            `STEER_NODE_NOT_RUNNING: 目标节点 '${requestedNodeId}' 当前状态为 '${existsNode.status}'（任务状态 '${task.status}'），仅可对运行中节点定向注入指令。`,
+          );
+        }
+        // Targeted mid-turn steer MUST be acknowledged live; NEVER silently widen to a run-wide queued constraint!
+        const liveDelivery = await liveSteerHub.tryDeliverLive(runId, content, requestedNodeId);
+        if (!liveDelivery.delivered) {
+          throw new Error(
+            `STEER_LIVE_UNSUPPORTED: 目标运行节点 '${requestedNodeId}' 未挂载支持实时确认的流式 Steer 通道，拒绝静默扩大为全局队列约束。`,
+          );
+        }
+        await contextManager.appendGeneralEntry({
+          runId,
+          nodeId: liveDelivery.nodeId ?? requestedNodeId,
+          kind: 'constraint',
+          content,
+          status: 'active',
+        });
+        await recordAudit(runId, 'workbench.steer.delivered_live', {
+          nodeId: liveDelivery.nodeId ?? requestedNodeId,
+          driver: liveDelivery.driver,
+          acknowledged: true,
+          targeted: true,
+          contentLength: content.length,
+        });
+        await emitEvent(task.sessionId, 'context/updated', {
+          runId,
+          mode: 'delivered_live',
+          nodeId: liveDelivery.nodeId ?? requestedNodeId,
+        });
+        return getTaskDetail(runId);
+      }
+
+      if (task.status === 'running' && runningNodes.length > 1) {
+        throw new Error(
+          `STEER_NODE_REQUIRED: 当前有 ${runningNodes.length} 个并行节点运行中（${runningNodes.map((n) => n.id).join(', ')}），请显式指定目标 nodeId。`,
+        );
+      }
+
+      // M3 (#14): Single running node without explicit nodeId — try acknowledged live steer first,
+      // otherwise cleanly fall back to run-level node-boundary queue!
+      if (task.status === 'running' && runningNodes.length === 1) {
+        const liveDelivery = await liveSteerHub.tryDeliverLive(runId, content, runningNodes[0]!.id);
+        if (liveDelivery.delivered) {
+          await contextManager.appendGeneralEntry({
+            runId,
+            nodeId: liveDelivery.nodeId ?? runningNodes[0]!.id,
+            kind: 'constraint',
+            content,
+            status: 'active',
+          });
+          await recordAudit(runId, 'workbench.steer.delivered_live', {
+            nodeId: liveDelivery.nodeId ?? runningNodes[0]!.id,
+            driver: liveDelivery.driver,
+            acknowledged: true,
+            targeted: false,
+            contentLength: content.length,
+          });
+          await emitEvent(task.sessionId, 'context/updated', {
+            runId,
+            mode: 'delivered_live',
+            nodeId: liveDelivery.nodeId ?? runningNodes[0]!.id,
+          });
+          return getTaskDetail(runId);
+        }
       }
       const lastNode = task.nodes[task.nodes.length - 1];
       if (
@@ -5245,7 +5363,11 @@ export function createWorkbenchRuntime(
         content,
         status: 'queued_next',
       });
-      await emitEvent(task.sessionId, 'context/updated', { runId });
+      await recordAudit(runId, 'workbench.steer.queued', {
+        nodeId: null,
+        contentLength: content.length,
+      });
+      await emitEvent(task.sessionId, 'context/updated', { runId, mode: 'queued_boundary' });
       return getTaskDetail(runId);
     },
 
@@ -6376,6 +6498,8 @@ export function createWorkbenchRuntime(
       launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
       return getTaskDetail(runId);
     },
+
+    liveSteerHub,
 
     async waitForIdle(runId) {
       if (runId) {

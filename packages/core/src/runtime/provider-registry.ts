@@ -1,3 +1,4 @@
+import { createAcpAdapter } from './acp-adapter.js';
 import { createAgyAdapter } from './agy-adapter.js';
 import { createClaudeCodeAdapter } from './claude-code-adapter.js';
 import { createCodexAdapter } from './codex-adapter.js';
@@ -52,7 +53,7 @@ export class ProviderSnapshotVersionError extends Error {
 
 export interface ProviderDefinition {
   /** Provider name (matches RunProviderConfig.provider). */
-  name: 'mock' | 'claude-code' | 'codex' | 'agy' | 'dsh-headless';
+  name: 'mock' | 'claude-code' | 'codex' | 'agy' | 'acp' | 'dsh-headless';
   /**
    * Current snapshot schema version. Bump when `summarizeAgentConfig`'s shape
    * changes in a way older code cannot parse. Persisted snapshots default to 1
@@ -243,6 +244,47 @@ const agyDefinition: ProviderDefinition = {
   },
 };
 
+const acpDefinition: ProviderDefinition = {
+  name: 'acp',
+  snapshotVersion: 1,
+  create(config) {
+    const providerConfig = applyProviderRuntimeOverrides(
+      defaultProviderConfig('acp', config.repoPath, {
+        approvalDefault: config.approvalDefault,
+      }),
+      config.runtime,
+    );
+    return {
+      adapter: createAcpAdapter(providerConfig, config.gateway),
+      provider: 'acp',
+      configSummary: {
+        ...summarizeAgentConfig(providerConfig),
+        schemaVersion: acpDefinition.snapshotVersion,
+      },
+    };
+  },
+  restore(input) {
+    assertSnapshotVersion(input.snapshot, this.snapshotVersion);
+    const parsed = agentAdapterConfigSchema.safeParse(
+      input.snapshot.configSummary,
+    );
+    if (!parsed.success || parsed.data.provider !== 'acp') {
+      throw new Error(
+        `Run ${input.snapshot.runId} has a non-replayable acp provider snapshot; it may be corrupted or from an incompatible version.`,
+      );
+    }
+    const config = applyProviderRuntimeOverrides(parsed.data, input.runtime);
+    return {
+      adapter: createAcpAdapter(config, input.gateway),
+      provider: 'acp',
+      configSummary: {
+        ...summarizeAgentConfig(config),
+        schemaVersion: acpDefinition.snapshotVersion,
+      },
+    };
+  },
+};
+
 const dshHeadlessDefinition: ProviderDefinition = {
   name: 'dsh-headless',
   snapshotVersion: 1,
@@ -347,6 +389,7 @@ const BUILT_IN: ProviderDefinition[] = [
   claudeCodeDefinition,
   codexDefinition,
   agyDefinition,
+  acpDefinition,
   dshHeadlessDefinition,
 ];
 

@@ -24,6 +24,7 @@ import {
   evaluateWorkflowSelection,
   migrateDatabase,
   readDraftShapeFile,
+  recommendModelsByEval,
   renderWorkUsabilityEvaluationReport,
   upsertWorkUsabilitySample,
   workUsabilitySampleSetSchema,
@@ -330,6 +331,43 @@ export async function commandEval(
               reportHtmlPath,
             }),
       );
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  if (subcommand === 'recommend') {
+    const args = parseArgs({
+      args: rest,
+      options: {
+        repo: { type: 'string' },
+        role: { type: 'string' },
+        limit: { type: 'string', default: '5' },
+        json: { type: 'boolean', default: false },
+      },
+      allowPositionals: true,
+    });
+    const repoPath = resolveProjectRepoPath(args.values.repo);
+    await ensureInitialized(repoPath, io);
+    const db = openProjectDb(repoPath);
+    migrateDatabase(db);
+    try {
+      const recommendations = recommendModelsByEval(db, {
+        roleId: args.values.role?.trim() || undefined,
+        limit: Math.max(1, Number(args.values.limit) || 5),
+      });
+      if (args.values.json) {
+        io.stdout.write(`${JSON.stringify({ recommendations }, null, 2)}\n`);
+      } else if (recommendations.length === 0) {
+        io.stdout.write('暂无足够的历史执行数据，运行任务后即可按角色输出模型推荐。\n');
+      } else {
+        for (const r of recommendations) {
+          io.stdout.write(
+            `role=${r.roleId}  ${r.driver}/${r.model}  passRate=${(r.passRate * 100).toFixed(1)}% (${r.passCount}/${r.sampleCount})  smoothed=${(r.smoothedPassRate * 100).toFixed(1)}%  avgMs=${r.avgDurationMs}  confidence=${r.confidence}\n`,
+          );
+        }
+      }
     } finally {
       db.close();
     }

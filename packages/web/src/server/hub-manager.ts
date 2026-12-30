@@ -5,53 +5,68 @@ import { basename, join, resolve } from 'node:path';
 import {
   addHubProject,
   addLockedCliTool,
+  addProjectMemory,
   addSkillFromDir,
   addTrustedMcpServer,
   appendHubAuditEvent,
+  applyRetentionPolicy,
   approveCrossBoundaryWorkerJob,
   bindImAccount,
   buildSanitizedPushPayload,
   canAccessProject,
   completePasskeyRegistration,
   computeLocalHostToolsSyncPlanAsync,
+  createHubUser,
   createImCommandRouter,
   createOwnerLocalPrincipal,
   createPairingSession,
   createPasskeyRegistrationChallenge,
   createStepUpChallenge,
   createWorkerEnrollment,
+  detectContainerRuntimesAsync,
+  disableHubUser,
   dispatchWebPushNotifications,
   doctorMcpServers,
   drainHubWorker,
   enqueueWorkerJob,
   ensureVapidKeyPair,
+  evaluateRetentionPlan,
+  exportReadOnlyRunBundle,
   findDeviceByPrincipalId,
   getHubProject,
   getHubProjectByPath,
   getHubSettings,
   getWorkerJob,
+  grantProjectRole,
   isGitRepoDir,
+  isHubGlobalAdmin,
   isPrincipalActive,
   issueScopedToken,
+  issueUserPrincipalToken,
   LarkCliImAdapter,
   listGlobalSkills,
   listHubDevices,
   listHubPrincipals,
   listHubProjects,
+  listHubUsers,
   listHubWorkers,
   listImBindings,
   listImTaskRoutes,
   listLockedCliTools,
   listPasskeyCredentials,
+  listProjectMemories,
   listTrustedMcpServers,
   listWorkerJobs,
+  loadTrustedAcpAgentSpecs,
   migrateDatabase,
   ModelCircuitBreaker,
   openHubDatabase,
   openTekonDatabase,
+  probeAcpAgent,
   probeLarkCliStatus,
   readToolsLock,
   rebindHubProjectPath,
+  recommendModelsGroupedByRole,
   reconcileWorkerJobHandoffFromProjectDb,
   redactSecrets,
   refreshHubProjectStatus,
@@ -59,6 +74,7 @@ import {
   removeGlobalSkill,
   removeHubProject,
   removeLockedCliTool,
+  removeProjectMemory,
   removeTrustedMcpServer,
   renameHubProject,
   resumeHubWorker,
@@ -66,23 +82,28 @@ import {
   revokeHubDevice,
   revokeHubPrincipal,
   revokeHubWorker,
+  revokeProjectRole,
   routeToWorker,
   sweepExpiredWorkerLeases,
+  togglePinProjectMemory,
   toPublicWorkerJobView,
   unbindImAccount,
   unregisterPushSubscription,
   updateHubSettings,
+  verifyExportedRunBundle,
   verifyStepUpAssertion,
   verifyWorkerJobArtifactRefs,
   type AgentDiscoveryRegistry,
   type CliToolPackageManager,
   type HubPrincipal,
   type HubProjectRecord,
+  type HubRbacRole,
   type HubSettings,
   type ImChannelKind,
   type ImCommandExecutor,
   type ImStatusCardPayload,
   type PrincipalScope,
+  type ProjectMemoryCategory,
   type ProviderAdapterResolver,
   type ReconcileHandoffOutcome,
   type TekonDatabase,
@@ -148,6 +169,13 @@ const HUB_NAMESPACES = new Set([
   'inbox',
   'im',
   'worker',
+  'acp',
+  'sandbox',
+  'user',
+  'memory',
+  'eval',
+  'retention',
+  'export',
 ]);
 
 export function isHubLevelProcedure(path: string): boolean {
@@ -165,7 +193,11 @@ function mapHubError(err: unknown): never {
     msg.startsWith('IM_BINDING_NOT_FOUND') ||
     msg.startsWith('STEP_UP_CREDENTIAL_NOT_FOUND') ||
     msg.startsWith('WORKER_NOT_FOUND') ||
-    msg.startsWith('WORKER_JOB_NOT_FOUND')
+    msg.startsWith('WORKER_JOB_NOT_FOUND') ||
+    msg.startsWith('USER_NOT_FOUND') ||
+    msg.startsWith('MEMORY_NOT_FOUND') ||
+    msg.startsWith('RUN_NOT_FOUND') ||
+    msg.startsWith('ACP_SPEC_NOT_FOUND')
   ) {
     throw new ApiError('NOT_FOUND', msg);
   }
@@ -178,12 +210,14 @@ function mapHubError(err: unknown): never {
     msg.startsWith('IM_OWNER_BINDING_FORBIDDEN') ||
     msg.startsWith('IM_HIGH_RISK_FORBIDDEN') ||
     msg.startsWith('STEP_UP_') ||
+    msg.startsWith('LAST_OWNER_PROTECTED') ||
     msg.startsWith('FORBIDDEN:')
   ) {
     throw new ApiError('FORBIDDEN', msg);
   }
   if (
     msg.startsWith('PROJECT_EXISTS') ||
+    msg.startsWith('USER_EXISTS') ||
     msg.startsWith('REPO_MISMATCH') ||
     msg.startsWith('PUSH_ENDPOINT_CONFLICT') ||
     msg.startsWith('WORKER_LEASE_LOST') ||
@@ -1672,6 +1706,218 @@ export async function createHubManager(
             }
             case 'worker.sweepLeases': {
               return sweepExpiredWorkerLeases(hubDb);
+            }
+
+            // ── M3: Open Ecosystem (ACP), Container Sandbox, Multi-User RBAC, Project Memory, Eval, Export & Retention ──
+            case 'acp.list': {
+              return { specs: loadTrustedAcpAgentSpecs(userHome) };
+            }
+            case 'acp.probe': {
+              const specs = loadTrustedAcpAgentSpecs(userHome);
+              const specId = typeof inp.specId === 'string' && inp.specId.trim() ? inp.specId.trim() : 'agy-acp';
+              const spec = specs.find((s) => s.id === specId);
+              if (!spec) {
+                throw new Error(`ACP_SPEC_NOT_FOUND: 未在 ~/.tekon/agents.yaml 或内置目录中找到 ACP 规格 '${specId}'。`);
+              }
+              const timeoutMs = typeof inp.timeoutMs === 'number' ? inp.timeoutMs : 8_000;
+              const probe = await probeAcpAgent(spec.command, spec.args, timeoutMs);
+              return { spec, probe };
+            }
+            case 'sandbox.preflight': {
+              return { preflight: await detectContainerRuntimesAsync() };
+            }
+            case 'user.list': {
+              const allUsers = listHubUsers(hubDb, {
+                includeDisabled: Boolean(inp.includeDisabled),
+              });
+              if (isHubGlobalAdmin(principal) && !principal.id.startsWith('prn_legacy_')) {
+                return { users: allUsers };
+              }
+              const allowed = new Set(principal.projectIds);
+              const scoped = allUsers
+                .map((u) => ({
+                  ...u,
+                  memberships: u.memberships.filter(
+                    (m) => allowed.has('*') || allowed.has(m.projectId),
+                  ),
+                }))
+                .filter((u) => u.memberships.length > 0);
+              return { users: scoped };
+            }
+            case 'user.create': {
+              const user = createHubUser(hubDb, {
+                username: String(inp.username ?? ''),
+                displayName: String(inp.displayName ?? ''),
+                email: typeof inp.email === 'string' ? inp.email : undefined,
+                globalRole: (typeof inp.globalRole === 'string' ? inp.globalRole : 'operator') as HubRbacRole,
+                actor: principal,
+              });
+              return { user };
+            }
+            case 'user.grantProjectRole': {
+              const user = grantProjectRole(hubDb, {
+                userId: String(inp.userId ?? ''),
+                projectId: String(inp.projectId ?? ''),
+                role: String(inp.role ?? '') as HubRbacRole,
+                actor: principal,
+              });
+              return { user };
+            }
+            case 'user.revokeProjectRole': {
+              const user = revokeProjectRole(hubDb, {
+                userId: String(inp.userId ?? ''),
+                projectId: String(inp.projectId ?? ''),
+                actor: principal,
+              });
+              return { user };
+            }
+            case 'user.disable': {
+              const targetUserId = String(inp.userId ?? '');
+              const linkedPrincipals = hubDb
+                .prepare('select id from hub_principals where user_id = ?')
+                .all(targetUserId) as Array<{ id: string }>;
+              const result = disableHubUser(hubDb, targetUserId, principal);
+              for (const lp of linkedPrincipals) {
+                closePrincipalStreams(lp.id);
+              }
+              return result;
+            }
+            case 'user.issueToken': {
+              return issueUserPrincipalToken(hubDb, {
+                userId: String(inp.userId ?? ''),
+                projectIds: Array.isArray(inp.projectIds)
+                  ? (inp.projectIds as string[])
+                  : [defaultProjectId],
+                label: typeof inp.label === 'string' ? inp.label : undefined,
+                ttlDays: typeof inp.ttlDays === 'number' ? inp.ttlDays : 30,
+                issuer: principal,
+              });
+            }
+            case 'memory.list':
+            case 'memory.add':
+            case 'memory.togglePin':
+            case 'memory.remove':
+            case 'eval.recommendModels':
+            case 'export.runBundle':
+            case 'retention.plan':
+            case 'retention.apply': {
+              const targetProj =
+                typeof inp.projectId === 'string' && inp.projectId.trim()
+                  ? inp.projectId.trim()
+                  : reqProjectId || defaultProjectId;
+              if (!canAccessProject(principal, targetProj)) {
+                throw new ApiError(
+                  'FORBIDDEN',
+                  `PROJECT_ACCESS_DENIED: 当前令牌无权访问项目 '${targetProj}'。`,
+                );
+              }
+              const proj = getHubProject(hubDb, targetProj);
+              if (!proj) {
+                throw new Error(`PROJECT_NOT_FOUND: 未找到项目 '${targetProj}'。`);
+              }
+              const dbDir = join(proj.repoPath, '.tekon');
+              if (!existsSync(dbDir)) mkdirSync(dbDir, { recursive: true });
+              const projDb = openTekonDatabase({ filename: join(dbDir, 'tekon.sqlite') });
+              try {
+                migrateDatabase(projDb);
+                if (path === 'memory.list') {
+                  return {
+                    entries: listProjectMemories(projDb, {
+                      category: typeof inp.category === 'string' ? (inp.category as ProjectMemoryCategory) : undefined,
+                      pinnedOnly: Boolean(inp.pinnedOnly),
+                      limit: typeof inp.limit === 'number' ? inp.limit : 100,
+                    }),
+                  };
+                }
+                if (path === 'memory.add') {
+                  return {
+                    entry: addProjectMemory(projDb, {
+                      category: String(inp.category ?? 'convention') as ProjectMemoryCategory,
+                      title: String(inp.title ?? ''),
+                      content: String(inp.content ?? ''),
+                      tags: Array.isArray(inp.tags) ? (inp.tags as string[]) : undefined,
+                      sourceRunId: typeof inp.sourceRunId === 'string' ? inp.sourceRunId : undefined,
+                      sourceNodeId: typeof inp.sourceNodeId === 'string' ? inp.sourceNodeId : undefined,
+                      pinned: Boolean(inp.pinned),
+                    }),
+                  };
+                }
+                if (path === 'memory.togglePin') {
+                  return {
+                    entry: togglePinProjectMemory(
+                      projDb,
+                      String(inp.id ?? ''),
+                      typeof inp.pinned === 'boolean' ? inp.pinned : undefined,
+                    ),
+                  };
+                }
+                if (path === 'memory.remove') {
+                  return { removed: removeProjectMemory(projDb, String(inp.id ?? '')) };
+                }
+                if (path === 'eval.recommendModels') {
+                  const limitPerRole =
+                    typeof inp.limitPerRole === 'number'
+                      ? Math.max(1, Math.min(10, inp.limitPerRole))
+                      : 3;
+                  return {
+                    report: recommendModelsGroupedByRole(projDb, {
+                      roleId: typeof inp.roleId === 'string' ? inp.roleId : undefined,
+                      limitPerRole,
+                      circuitBreaker,
+                    }),
+                  };
+                }
+                if (path === 'export.runBundle') {
+                  const res = exportReadOnlyRunBundle(projDb, {
+                    runId: String(inp.runId ?? ''),
+                    outDir: String(inp.outDir ?? ''),
+                    repoPath: proj.repoPath,
+                  });
+                  appendHubAuditEvent(hubDb, {
+                    type: 'hub.run.exported',
+                    principalId: principal.id,
+                    principalKind: principal.kind,
+                    projectId: targetProj,
+                    payload: { runId: res.manifest.runId, fileCount: res.manifest.files.length },
+                  });
+                  return { result: res };
+                }
+                if (path === 'retention.plan') {
+                  return {
+                    plan: evaluateRetentionPlan(projDb, proj.repoPath, {
+                      maxAgeDays: typeof inp.maxAgeDays === 'number' ? inp.maxAgeDays : undefined,
+                      keepMinRuns: typeof inp.keepMinRuns === 'number' ? inp.keepMinRuns : undefined,
+                    }),
+                  };
+                }
+                // retention.apply
+                const res = applyRetentionPolicy(projDb, proj.repoPath, {
+                  policy: {
+                    maxAgeDays: typeof inp.maxAgeDays === 'number' ? inp.maxAgeDays : undefined,
+                    keepMinRuns: typeof inp.keepMinRuns === 'number' ? inp.keepMinRuns : undefined,
+                  },
+                  apply: Boolean(inp.apply),
+                });
+                if (!res.dryRun) {
+                  appendHubAuditEvent(hubDb, {
+                    type: 'hub.retention.applied',
+                    principalId: principal.id,
+                    principalKind: principal.kind,
+                    projectId: targetProj,
+                    payload: {
+                      purgedCount: res.purgedRunIds.length,
+                      reclaimedBytes: res.reclaimedBytes,
+                    },
+                  });
+                }
+                return { result: res };
+              } finally {
+                projDb.markClosed();
+                projDb.close();
+              }
+            }
+            case 'export.verifyBundle': {
+              return { verification: verifyExportedRunBundle(String(inp.bundleDir ?? '')) };
             }
             default:
               throw new ApiError('NOT_FOUND', `Unknown Hub procedure: ${path}`);

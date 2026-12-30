@@ -78,6 +78,8 @@ export interface AgentRunInput {
   readOnlyWorkspace?: boolean;
   /** M1a (D2): 受控动态挂载的受信 MCP 服务器清单（已通过信任表与只读安全校验）。 */
   mountedMcps?: TrustedMcpEntry[];
+  /** M3 (#14): 流式执行器在 turn 进行中注册实时 mid-turn steer 回调，返回注销函数。 */
+  onRegisterLiveSteer?: (deliver: (instruction: string) => Promise<boolean>) => () => void;
 }
 
 /**
@@ -190,7 +192,7 @@ function boundRedactedText(
 }
 
 export interface AgentRunResult {
-  provider: 'mock' | 'claude-code' | 'codex' | 'agy' | 'dsh-headless' | 'custom';
+  provider: 'mock' | 'claude-code' | 'codex' | 'agy' | 'acp' | 'dsh-headless' | 'custom';
   exitCode: number | null;
   durationMs: number;
   outputFiles: string[];

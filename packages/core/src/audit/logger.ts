@@ -83,6 +83,62 @@ export function appendAuditEventTxn(
   return event;
 }
 
+export function verifyRunAuditChainSync(
+  db: TekonDatabase,
+  runId: string,
+): AuditVerifyDetailedResult {
+  const rows = db
+    .prepare(
+      `select id, run_id, type, payload, prev_hash, hash, created_at
+       from audit_events
+       where run_id = ?
+       order by created_at asc, id asc`,
+    )
+    .all(runId) as Array<{
+    id: string;
+    run_id: string;
+    type: string;
+    payload: string;
+    prev_hash: string | null;
+    hash: string;
+    created_at: string;
+  }>;
+  let prevHash: string | null = null;
+  for (const row of rows) {
+    if (row.prev_hash !== prevHash) {
+      return {
+        valid: false,
+        brokenEventId: row.id,
+        eventCount: rows.length,
+        coverageStatus: 'present',
+      };
+    }
+    const expectedHash = hashEvent({
+      id: row.id,
+      runId: row.run_id,
+      type: row.type,
+      payload: JSON.parse(row.payload) as Record<string, unknown>,
+      prevHash: row.prev_hash,
+      createdAt: row.created_at,
+    });
+    if (row.hash !== expectedHash) {
+      return {
+        valid: false,
+        brokenEventId: row.id,
+        eventCount: rows.length,
+        coverageStatus: 'present',
+      };
+    }
+    prevHash = row.hash;
+  }
+  return {
+    valid: true,
+    eventCount: rows.length,
+    coverageStatus: rows.length === 0 ? 'empty' : 'present',
+    headHash: prevHash,
+  };
+}
+
 export function createAuditLogger(options: {
   repositories: TekonRepositories;
   /**

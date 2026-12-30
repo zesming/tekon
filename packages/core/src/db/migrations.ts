@@ -1,6 +1,6 @@
 import type { TekonDatabase } from './connection.js';
 
-const WORK_USABLE_SCHEMA_VERSION = 10;
+const WORK_USABLE_SCHEMA_VERSION = 11;
 
 function assertIntegrityOk(db: TekonDatabase): void {
   const rows = db.pragma('integrity_check') as unknown;
@@ -622,6 +622,41 @@ export function migrateDatabase(db: TekonDatabase): void {
       );
       create index if not exists idx_diff_review_comments_run
         on diff_review_comments(run_id, status, file_path);
+
+      -- v11 (M3): Cross-Run Project Memory
+      create table if not exists project_memory_entries (
+        id text primary key,
+        category text not null,
+        title text not null,
+        content text not null,
+        tags_json text not null default '[]',
+        source_run_id text,
+        source_node_id text,
+        pinned integer not null default 0,
+        active integer not null default 1,
+        created_at text not null,
+        updated_at text not null
+      );
+      create index if not exists idx_project_memory_active_pinned
+        on project_memory_entries(active, pinned, updated_at);
+
+      -- v11 (M3): Recoverable & idempotent retention purge ledger + atomic SQLite lock
+      create table if not exists retention_purges (
+        run_id text primary key,
+        status text not null,
+        quarantine_path text,
+        reclaimed_bytes integer not null default 0,
+        policy_json text not null,
+        created_at text not null,
+        completed_at text
+      );
+
+      create table if not exists retention_locks (
+        id integer primary key check (id = 1),
+        pid integer not null,
+        token text not null,
+        acquired_at text not null
+      );
     `);
 
     addColumnIfMissing(db, 'audit_events', 'principal_id', 'text');

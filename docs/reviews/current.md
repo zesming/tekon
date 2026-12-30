@@ -1,10 +1,12 @@
 # Tekon 验收与发布证据索引
 
-维护日期：2026-12-29 · 当前版本以根 `package.json` 为准
+维护日期：2026-12-30 · 当前版本以根 `package.json` 为准
 
 这是 `docs/reviews/` 的固定入口。当前产品、交互和运行时口径见[文档总索引](../README.md)；本页只登记正式验收、发布证据和仍需人工判断的边界。历史过程报告不再作为第二套规范。
 
 ## 当前结论
+
+v0.47.0（**ADE M3 开放生态、强容器沙箱与团队治理 + Issue #50 依赖安全修补**：开放 ACP JSON-RPC 2.0 适配器与实测 `agy acp --stdio` 握手、协商确认的实时流式 Mid-Turn Steer 与跨节点/压缩隔离、Worker 强容器沙箱 `docker/podman/container` fail-closed 执行、Hub Schema v4 多用户 5 角色团队 RBAC、Project Schema v11 跨任务项目记忆与 Eval 全量贝叶斯模型推荐、单事务脱敏只读 Run 证据包导出与 SHA-256 校验、SQLite 锁 + 3 态可恢复生命周期留存清理、以及 Vite/React Router/semver 生产依赖 0 漏洞修补）已完成 **Codex `gpt-6.3-astra` 6 轮独立对抗复审（9 Must Fix 清零至 `APPROVE / Must Fix: 0`）**、全仓自动化回归（301/301 文件 3,058 passed、Playwright 10/10、`audit-production` 0 漏洞）及内置浏览器 + 本机真实 `agy acp --stdio` 全流程实测（结论 `PASS`），完整证据见[v0.47.0 M3 开放生态、强沙箱与团队治理验收归档](2026-12-30-v0.47.0-m3-acceptance.md)。
 
 v0.46.0（**ADE M2 跨 OS 分布式执行节点网与 L2 工具同步**：Hub Schema v3、专用 `worker` Principal 与控制面硬隔离、Ed25519 全字段签名信封、`~/.tekon/worker.yaml` 本地策略硬上限、4 级能力路由与跨信任域互斥审批、受控临时引用历史提交 Git Bundle 传输、独占租约与跨库三态故障收敛、以及基于官方 `semver` 与 4 元组安装白名单的 L2 CLI 工具同步）已完成 **Codex `gpt-6.3-astra` 7 轮独立对抗复审（27 Must Fix 清零至 `APPROVE / Must Fix: 0`）**、全仓自动化回归（298/298 文件 3,045 passed、Playwright 10/10）及内置浏览器 + 真实出站 macOS/arm64 `tekon worker` 守护进程全流程实测（结论 `PASS`），完整证据见[v0.46.0 M2 跨设备执行网与 L2 工具同步验收归档](2026-12-29-v0.46.0-m2-acceptance.md)。
 
@@ -30,7 +32,8 @@ v0.26.0 的 PR #35 已合并。遗留问题的发布影响及 v0.26.1 产物诊�
 
 | 记录 | 保留原因与证明范围 |
 | --- | --- |
-| [2026-12-29 v0.46.0 M2 跨设备执行网与 L2 工具同步验收（MD）](2026-12-29-v0.46.0-m2-acceptance.md) · [HTML](2026-12-29-v0.46.0-m2-acceptance.html) | 当前 v0.46.0 正式验收归档：记录 M2 交付、Codex `gpt-6.3-astra` 7 轮对抗复审清零（27 → `0` `APPROVE`）、全仓 298/298（3,045 passed）+ Playwright 10/10、内置浏览器与真实出站 macOS/arm64 `tekon worker` 全流程生命周期实测及安全边界说明。 |
+| [2026-12-30 v0.47.0 M3 开放生态、强沙箱与团队治理验收（MD）](2026-12-30-v0.47.0-m3-acceptance.md) · [HTML](2026-12-30-v0.47.0-m3-acceptance.html) | 当前 v0.47.0 正式验收归档：记录 M3 全量交付、Issue #50 生产依赖 0 漏洞修补、Codex `gpt-6.3-astra` 6 轮对抗复审清零（9 → `0` `APPROVE`）、全仓 301/301（3,058 passed）+ Playwright 10/10、内置浏览器 + 本机真实 `agy acp --stdio` 握手实测及测试边界说明。 |
+| [2026-12-29 v0.46.0 M2 跨设备执行网与 L2 工具同步验收（MD）](2026-12-29-v0.46.0-m2-acceptance.md) · [HTML](2026-12-29-v0.46.0-m2-acceptance.html) | v0.46.0 正式验收归档：记录 M2 交付、Codex `gpt-6.3-astra` 7 轮对抗复审清零（27 → `0` `APPROVE`）、全仓 298/298（3,045 passed）+ Playwright 10/10、内置浏览器与真实出站 macOS/arm64 `tekon worker` 全流程生命周期实测及安全边界说明。 |
 | [2026-12-29 v0.45.0 M1b 随身控制与飞书 IM 验收（MD）](2026-12-29-v0.45.0-m1b-acceptance.md) · [HTML](2026-12-29-v0.45.0-m1b-acceptance.html) | v0.45.0 正式验收归档：记录 M1b 交付、Codex `gpt-6.3-astra` 9 轮对抗复审清零（17 → `0` `APPROVE`）、全仓 295/295（3,039 passed）+ Playwright 10/10、内置浏览器桌面端与移动 PWA（`390×844`）真实配对/吊销/飞书 `lark-cli` 就绪实测及安全边界说明。 |
 | [2026-12-29 v0.44.0 M1a ADE 核心闭环验收（MD）](2026-12-29-v0.44.0-m1a-acceptance.md) · [HTML](2026-12-29-v0.44.0-m1a-acceptance.html) | v0.44.0 正式验收归档：记录 M1a D1–D6 交付、Codex `gpt-6.3-astra` 10 轮对抗复审清零（20 → `0` `APPROVE`）、全仓 291/291（3,028 passed）+ Playwright 10/10、真实自举运行 `run_4d5fd9d2-56a` 及内置浏览器全流程实测与边界说明。 |
 | [2026-12-29 v0.43.0 三端原生协同验收（MD）](2026-12-29-v0.43.0-native-tri-agent-acceptance.md) · [HTML](2026-12-29-v0.43.0-native-tri-agent-acceptance.html) | v0.43.0 正式验收归档：记录原生 Claude CLI（`9.0s` 零权限报错）+ 原生 ChatGPT Codex（`gpt-6.3-astra`）+ 原生 AGY Desktop（`agy 1.6.5` `stream-json` stdin）实机协同（`run_a77da32b-eb2`）、Web 安全 Markdown 富文本渲染、Codex `gpt-6.3-astra` 5 轮联审清零（`Must Fix: 0`）及 286/286 全量通过。 |

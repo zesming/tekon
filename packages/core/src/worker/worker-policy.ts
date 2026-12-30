@@ -29,7 +29,13 @@ export const workerPolicySchema = z
     /** Maximum concurrent jobs accepted by this Worker. */
     maxConcurrency: z.number().int().min(1).max(16).default(2),
     /** Local sandbox enforcement level reported to Hub. */
-    sandboxMode: z.enum(['host-process', 'read-only']).default('host-process'),
+    sandboxMode: z.enum(['host-process', 'read-only', 'container']).default('host-process'),
+    /** M3 Strong Sandbox: OCI image used when `sandboxMode: 'container'` (required when container mode is enabled). */
+    containerImage: z.string().min(1).max(256).optional(),
+    /** M3 Strong Sandbox: Preferred container runtime (`docker` | `podman` | `container`). */
+    containerRuntime: z.enum(['docker', 'podman', 'container']).optional(),
+    /** M3 Strong Sandbox: When false (default), container runs with `--network=none`. */
+    allowContainerNetwork: z.boolean().default(false),
     /** Explicit labels advertised to Hub router. */
     labels: z.array(z.string().min(1).max(48)).max(24).default([]),
   })
@@ -39,7 +45,7 @@ export type WorkerLocalPolicy = z.infer<typeof workerPolicySchema>;
 
 export interface WorkerPolicySummary {
   readOnly: boolean;
-  sandboxMode: 'host-process' | 'read-only';
+  sandboxMode: 'host-process' | 'read-only' | 'container';
   maxConcurrency: number;
   allowedExecutors: string[];
   allowedProjectCount: number;
@@ -74,7 +80,13 @@ export function loadWorkerLocalPolicy(options: {
   return {
     ...base,
     readOnly: effectiveReadOnly,
-    sandboxMode: effectiveReadOnly ? 'read-only' : base.sandboxMode,
+    // Keep container isolation orthogonal to readOnly workspace writability!
+    sandboxMode:
+      base.sandboxMode === 'container'
+        ? 'container'
+        : effectiveReadOnly
+          ? 'read-only'
+          : base.sandboxMode,
     maxConcurrency: Math.min(base.maxConcurrency, options.enforcedConstraints.maxConcurrency),
   };
 }
@@ -83,7 +95,12 @@ export function summarizeWorkerPolicy(policy: WorkerLocalPolicy): WorkerPolicySu
   const effectiveReadOnly = policy.readOnly || policy.sandboxMode === 'read-only';
   return {
     readOnly: effectiveReadOnly,
-    sandboxMode: effectiveReadOnly ? 'read-only' : policy.sandboxMode,
+    sandboxMode:
+      policy.sandboxMode === 'container'
+        ? 'container'
+        : effectiveReadOnly
+          ? 'read-only'
+          : policy.sandboxMode,
     maxConcurrency: policy.maxConcurrency,
     allowedExecutors: [...policy.allowedExecutors],
     allowedProjectCount: policy.allowedProjectIds.length,

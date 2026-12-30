@@ -18,6 +18,7 @@ import {
 } from './HubPanels.js';
 import { AnywhereSettingsPanel } from './AnywherePanels.js';
 import { WorkersSettingsPanel } from './WorkersPanel.js';
+import { EcosystemSettingsPanel } from './EcosystemPanel.js';
 
 type DiscoveredAgent = z.infer<typeof discoveredAgentSchema>;
 type AgentSnapshot = z.infer<typeof agentDiscoverySnapshotSchema>;
@@ -26,7 +27,7 @@ type WorkflowRecord = z.infer<typeof linearWorkflowRecordSchema>;
 type WorkflowNode = z.infer<typeof linearWorkflowNodeSchema>;
 type WorkbenchPrefs = z.infer<typeof workbenchPreferencesSchema>;
 
-export type SettingsTab = 'workflows' | 'roles' | 'agents' | 'tools' | 'tokens' | 'anywhere' | 'workers';
+export type SettingsTab = 'workflows' | 'roles' | 'agents' | 'tools' | 'tokens' | 'anywhere' | 'workers' | 'ecosystem';
 
 function isExecutableAgent(agent: DiscoveredAgent | undefined): boolean {
   return Boolean(agent && agent.status === 'ready' && agent.executable !== false);
@@ -112,6 +113,7 @@ export function SettingsView({
   roles,
   workflows,
   projects,
+  activeProjectId,
   prefs,
   onRefreshAgents,
   onReloadCatalog,
@@ -124,6 +126,7 @@ export function SettingsView({
   roles: RoleRecord[];
   workflows: WorkflowRecord[];
   projects: HubProjectItem[];
+  activeProjectId?: string;
   prefs: WorkbenchPrefs;
   onRefreshAgents: () => Promise<void>;
   onReloadCatalog: () => Promise<void>;
@@ -589,6 +592,15 @@ export function SettingsView({
           onClick={() => onTabChange('workers')}
         >
           执行节点
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'ecosystem'}
+          className={`wb-s-tab ${tab === 'ecosystem' ? 'active' : ''}`}
+          onClick={() => onTabChange('ecosystem')}
+        >
+          生态与治理
         </button>
       </div>
 
@@ -1352,6 +1364,15 @@ export function SettingsView({
           {/* ── Tab 7: Cross-Device Execution Mesh (Workers & L2 Tool Sync) ── */}
           {tab === 'workers' ? (
             <WorkersSettingsPanel projects={projects} onNotify={onNotify} />
+          ) : null}
+
+          {/* ── Tab 8: Open Ecosystem, Sandbox, Team RBAC, Memory & Lifecycle Governance ── */}
+          {tab === 'ecosystem' ? (
+            <EcosystemSettingsPanel
+              projects={projects}
+              activeProjectId={activeProjectId}
+              onNotify={onNotify}
+            />
           ) : null}
         </div>
       </div>

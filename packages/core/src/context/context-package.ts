@@ -271,9 +271,11 @@ export function buildNodeContextPackage(
 
   // Active general context vs queued constraints (exclude compacted & superseded)
   // T13: Isolated nodes (e.g. reviewer) never inherit peer handoffs or mounted traces!
+  // R4-3: Node-targeted constraints (`kind === 'constraint' && e.nodeId`) stay strictly scoped to their target node!
   const activeGeneral = input.generalEntries.filter((e) => {
     if (e.status !== 'active') return false;
     if (isIsolated && e.kind === 'handoff') return false;
+    if (e.kind === 'constraint' && e.nodeId && e.nodeId !== input.nodeId) return false;
     return true;
   });
   const queuedConstraints = input.generalEntries.filter(

@@ -1,6 +1,6 @@
 # Tekon 现行产品范围
 
-2026-12-29 · 适用 `v0.46.0`，当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [用户手册](../manual/tekon-user-manual.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [ADE 产品蓝图](tekon-ade-product-blueprint.md)
+2026-12-30 · 适用 `v0.47.0`，当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [用户手册](../manual/tekon-user-manual.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [ADE 产品蓝图](tekon-ade-product-blueprint.md)
 
 > 本文只记录已落地、有代码与验收证据支撑的能力和当前未开放项。Tekon 的长期定位（跨设备、跨 Agent 的多角色工作流 ADE）、分期路线与目标对象模型见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)，蓝图中的规划项不构成当前能力承诺。
 
@@ -8,13 +8,14 @@
 
 Tekon 面向需要把研发需求推进到可审阅交付材料的仓库维护者。用户提出目标、确认计划与风险，Tekon 按工作流把任务拆给不同角色，并为每个节点选择本机已安装的 Agent（Claude Code、Codex、Antigravity `agy` 等）执行；节点在隔离 worktree 或只读快照中运行，Tekon 收集 Artifact、Gate、交接文档、Audit、diff 和 PR 准备包。用户依据证据决定是否创建 PR、合入和上线。
 
-适合边界清楚、能用仓库命令验证的功能开发、缺陷修复、测试、文档和调研任务。自 `v0.46.0`（M2）起，单进程多项目 Hub 具备完整**随身控制面**（M1b）与**跨 OS 分布式执行节点网（`tekon worker`）+ L2 工具同步**（M2）；通用 ACP 适配、容器/microVM 强隔离 Worker 与多用户 RBAC 将在 M3 落地。
+适合边界清楚、能用仓库命令验证的功能开发、缺陷修复、测试、文档和调研任务。自 `v0.47.0`（M3）起，Tekon 已完整落地 ADE 蓝图全部四个阶段：**M1a 本地 ADE 核心**、**M1b 随身控制面与飞书 IM**、**M2 跨 OS 分布式执行节点网（`tekon worker`）+ L2 工具同步**，以及 **M3 开放 ACP 生态、强容器沙箱、多用户 5 角色 RBAC、跨任务项目记忆、Eval 模型推荐、实时流式 Steer、脱敏只读导出与可恢复留存清理**。
 
 ## 已开放的路径
 
 | 场景 | 用户操作与得到的结果 | 判断结果 |
 | --- | --- | --- |
 | 受控交付 Deliver | Web 入口或 `tekon run` 默认进入轻量 `lightweight-delivery`（plan→实现→人工确认）；`standard-delivery` 等其他内置或自定义模板需显式选择 | 审阅角色产物、Gate 和 diff；Run 通过不等于 PR/CI 已就绪。能否交付由冻结计划中的模板 `delivery:` 声明裁决：五个产代码模板可按自身声明走向 PR，轻量/plan-only/goal 没有声明，结构性不可交付、不会自动产出 PR，Web Prepare 按钮禁用并显示原因 |
+| 开放 ACP 生态、强容器沙箱、团队 RBAC 与治理（M3） | Web「设置 → 生态与治理」（`/settings/ecosystem`）或 CLI（`tekon user` / `memory` / `export` / `retention` / `eval recommend`）：一键探测本机 ACP 服务端握手（实测 `agy acp --stdio`）、查看容器强隔离预检、管理 5 角色团队成员及角色派生令牌、沉淀跨任务项目记忆、按 Eval 推荐模型、导出带 SHA-256 `manifest.json` 的脱敏只读 Run 证据包及执行 3 态可恢复生命周期留存清理 | 自定义 ACP 规格仅读取用户级 `~/.tekon/agents.yaml`；强容器模式（`sandboxMode: 'container'`）在无 Docker/Podman/Apple container 时按 fail-closed 拒跑绝不降级至宿主机；多项目成员令牌自动取最小角色且禁用原子吊销全部关联主体；实时流式 Steer 需经协议协商与显式 ACK 确认且定向约束严格隔离于目标节点；留存清理通过 SQLite `retention_locks` 互斥、3 态隔离提交并永久保留 `audit_events` 哈希链 |
 | 跨 OS 分布式执行节点与 L2 工具同步（M2） | 在任意 macOS / Linux / Windows 主机通过一次性注册码（`tekon worker token-create` / `enroll` / `start`）纯出站接入 Hub（零入站端口），Web「设置 → 执行节点」实时管理在线状态、排空/恢复/吊销、跨信任域审批与中断恢复；`tekon tool list\|add\|remove\|sync` 同步 L2 CLI 工具声明与官方 SemVer 约束校验 | 专用 `worker` Principal 硬隔离控制面 RPC 与 SSE；全部任务信封经 Hub Ed25519 签名并受 Worker 本地 `~/.tekon/worker.yaml` 策略硬上限约束；历史提交经受控临时引用打包传输（20 MiB 限流、SHA-256 校验、fail-closed）；租约过期安全转入 `interrupted` 永不静默重跑，恢复经 CLI/Web 共享跨库三态核验防重复提交；包管理器 `--apply` 安装严格绑定 4 元组白名单 |
 | 随身控制与飞书 IM（M1b） | `tekon pair create` / `tekon device list\|revoke` 或 Web「设置 → 设备与 IM」生成单次配对链接（`#pair=`），手机 PWA 自动兑换并在「待我处理」跨项目收件箱轻量审批/约束注入；Web Push 仅发脱敏标题与状态；`tekon im` 与飞书纯出站长连接支持指令与交互卡片 | 远程非回环监听强制原生 TLS，反代限回环 + HTTPS `--public-url`；远程高危动作（如创建 PR）须经服务端钉扎 `(projectId, action, resourceId)` 的 Passkey 二次强认证；IM 端硬拒绝高危动作且所有操作写入带 `deviceId`/`surface` 的审计链 |
 | 多项目 Hub 与作用域令牌 | 单 `tekon ui` 进程纳管 `~/.tekon/hub/hub.sqlite` 注册的多仓库（Web 切换器或 `tekon project add\|list\|remove`）；签发/吊销作用域令牌（`read/operate/approve/admin` + `projectIds` + `ownerSessionOnly`） | 跨项目请求必须携带有效 Principal 并通过物理仓库指纹校验；旧项目/角色数据接口统一要求 Session 鉴权；吊销后立即返回 401 并切断对应 SSE |
@@ -40,6 +41,7 @@ Profile `human-web` 保留人工点；`autonomous-delivery` 在常驻服务中�
 | `claude-code` | 原生 CLI；`workspace: none` 只读节点禁用 `Edit`/`Write`/`NotebookEdit`，Bash 只放行 `git status/diff/log`，采用 stdout + 末尾交接块输出契约 |
 | `codex` | 原生 CLI，默认输出 JSON；只读节点使用 `--sandbox read-only`；协议错误统一拦截，不降级为成功 |
 | `agy`（Antigravity） | 原生 CLI，经 stdin `stream-json` 传入 prompt；支持模型与 6 档 Effort；只读节点使用 `--sandbox --mode plan`，可写节点用 `--mode accept-edits --add-dir`（拒绝软链与越界目录）；非只读 `on-request` 审批桥尚未映射为交互弹窗，按 fail-closed 拒绝 |
+| `acp`（通用 ACP 协议） | 标准 JSON-RPC 2.0 NDJSON stdio 客户端（`initialize` 严格校验 `protocolVersion: 1`、`session/new`/`session/resume`、`session/prompt` 严格校验 `stopReason`、`session/cancel` 与协商确认的 `session/steer`）；只读节点以 `-32001 READ_ONLY_SANDBOX_DENIED` 拒绝服务端写操作回调；本机已实测 `agy acp --stdio`（Antigravity ACP Server 1.6.5） |
 | `dsh-headless` | 实验性，默认关闭，网络不受限，只能在 Goal 下使用，需显式确认 |
 | 自定义 Agent | 只能从 `~/.tekon/agents.yaml` 扩展；项目内 `.tekon/config.yaml` 不能注入可执行命令 |
 
@@ -53,15 +55,13 @@ push、创建 PR、合入、上线及高危动作保留人工控制。网络不�
 
 ## 尚未开放与独立工作项
 
-- **生态协议、强沙箱与团队多用户（M3）**：通用 ACP 适配器、容器/microVM 强隔离 Worker、多用户 RBAC、跨 Run 项目记忆与模型推荐尚未开放。方向见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)。
-- **轮次中途流式 Steer 与持续协作**：已开放节点边界约束注入（`task.steer` / `/steer`）及运行完成后多轮追问；轮次中途流式 steer、完整 Provider 增量流以及 Collaborate→Deliver 升级路径未开放（[SDK/ACP 集成 #14](https://github.com/zesming/tekon/issues/14)、[持续协作 #19](https://github.com/zesming/tekon/issues/19)）。
-- 完整只读导出、snapshot/manifest、retention/purge 和生命周期安全清理：[#18](https://github.com/zesming/tekon/issues/18)、[#33](https://github.com/zesming/tekon/issues/33)。当前 `clean` 只清理已结束运行的 worktree 和节点分支，不删除证据和审计；历史分页不等于完整导出。
-- DSH 新发行版本与完整依赖树的兼容性验收：[#17](https://github.com/zesming/tekon/issues/17)。tested CLI pin 保持 `0.1.2-alpha.3`，不代表整棵传递依赖树已锁定。
-- 全域权威事件日志、OS 级隔离以及所有外部副作用的硬 fencing。现有 SQLite owner fence 保护其覆盖的写入，但不能停止逃逸进程或撤回外部动作。
-- `roles/*/tools.yaml`、`permissionProfile` 和 workflow helper 主要提供角色提示和顶层命令策略，不是 Provider 内部工具限制或 OS 沙箱。`workspace: none` 的只读保护依赖各 Provider 的原生沙箱参数。Gateway/Human Gate 能约束 Tekon 管理的顶层动作，但现有验证不足以证明 Agent 在 Provider 内部自行调用 `git`、`gh` 或其他外部工具时会被完整阻断。
+- **持续协作升级路径与全域权威事件日志**：已开放节点边界约束注入、协商确认的 ACP 实时流式 Steer 与运行完成后多轮追问；完整 Collaborate→Deliver 升级路径（[#19](https://github.com/zesming/tekon/issues/19)）与全域权威事件日志（[#13](https://github.com/zesming/tekon/issues/13)）仍为独立工作项。
+- **DSH 新发行版本与完整依赖树验收**：[#17](https://github.com/zesming/tekon/issues/17)。tested CLI pin 保持 `0.1.2-alpha.3`，不代表整棵传递依赖树已锁定。
+- **宿主容器运行时前提**：强容器沙箱（`sandboxMode: 'container'`）依赖执行机已安装可用的 Docker、Podman 或 Apple `container` 运行时；未安装时按 fail-closed 拒绝降级执行（本次 macOS 验收宿主未安装容器守护进程，强容器执行路径已通过生产执行器集成测试验证，真实容器守护进程端到端压测待具备容器运行时的宿主机补齐）。
+- **外部副作用硬 fencing**：现有 SQLite owner fence 保护其覆盖的写入，但不能停止已逃逸进程或撤回外部动作。`roles/*/tools.yaml`、`permissionProfile` 和 workflow helper 主要提供角色提示和顶层命令策略；强隔离请使用 Worker `sandboxMode: 'container'`。
 
 ## 证据与发布口径
 
-[正式审阅入口](../reviews/current.md)记录各轮结论与边界。[v0.46.0 M2 跨设备执行网与 L2 工具同步验收](../reviews/2026-12-29-v0.46.0-m2-acceptance.md)覆盖 Codex `gpt-6.3-astra` 7 轮对抗复审清零（27 Must Fix → `0` `APPROVE`）、全仓自动化与 Playwright 回归、及内置浏览器 + 真实出站 macOS/arm64 `tekon worker` 全流程实测；[v0.45.0 M1b 随身控制与飞书 IM 验收](../reviews/2026-12-29-v0.45.0-m1b-acceptance.md)覆盖 Codex `gpt-6.3-astra` 9 轮对抗复审清零（`Must Fix: 0`）与移动端 PWA 实测；[v0.44.0 M1a ADE 核心闭环验收](../reviews/2026-12-29-v0.44.0-m1a-acceptance.md)覆盖 M1a D1–D6 与真实自举运行 `run_4d5fd9d2-56a`；[v0.43.0 三端原生协同验收](../reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md)覆盖三端原生协同实机运行 `run_a77da32b-eb2`；早期第 26/27 轮正式验收保留在[验收索引](../reviews/current.md#保留的正式验收与发布证据)。单元测试、真实 SQLite 竞争、真实进程 e2e、Chromium 交互和真实 Provider 任务各自证明的范围不同；mock 或只读 smoke 不能替代真实交付。没有 push/PR/CI 的样本不能宣称 readiness 全部通过；浏览器视口矩阵不等于读屏、其他 OS 或生产负载验收。
+[正式审阅入口](../reviews/current.md)记录各轮结论与边界。[v0.47.0 M3 开放生态、强沙箱与团队治理验收](../reviews/2026-12-30-v0.47.0-m3-acceptance.md)覆盖 Codex `gpt-6.3-astra` 6 轮对抗复审清零（9 → `0` `APPROVE`）、Issue #50 生产依赖审计清零、全仓自动化与 Playwright 回归及内置浏览器 + 本机真实 `agy acp --stdio` 握手实测；[v0.46.0 M2 跨设备执行网与 L2 工具同步验收](../reviews/2026-12-29-v0.46.0-m2-acceptance.md)覆盖 M2 全流程实测；[v0.45.0 M1b 随身控制与飞书 IM 验收](../reviews/2026-12-29-v0.45.0-m1b-acceptance.md)覆盖 M1b 桌面与移动 PWA 实测；[v0.44.0 M1a ADE 核心闭环验收](../reviews/2026-12-29-v0.44.0-m1a-acceptance.md)覆盖 M1a D1–D6 与真实自举运行 `run_4d5fd9d2-56a`；[v0.43.0 三端原生协同验收](../reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md)覆盖三端原生协同实机运行 `run_a77da32b-eb2`；早期第 26/27 轮正式验收保留在[验收索引](../reviews/current.md#保留的正式验收与发布证据)。单元测试、真实 SQLite 竞争、真实进程 e2e、Chromium 交互和真实 Provider 任务各自证明的范围不同；mock 或只读 smoke 不能替代真实交付。没有 push/PR/CI 的样本不能宣称 readiness 全部通过；浏览器视口矩阵不等于读屏、其他 OS 或生产负载验收。
 
 历史方案与过程记录不再作为当前能力承诺，需要时可从 Git 历史检索；正式验收和发布证据保留在 `docs/reviews/`。

@@ -1226,6 +1226,7 @@ export const workbenchProcedureSpecs = {
     input: z.object({
       runId: z.string().min(1),
       note: z.string().trim().min(1),
+      nodeId: z.string().min(1).optional(),
     }),
     output: z.object({ task: taskDetailViewSchema }),
   },
@@ -1528,5 +1529,173 @@ export const workbenchProcedureSpecs = {
     auth: 'session' as const,
     input: z.undefined().optional(),
     output: z.object({ plan: z.record(z.string(), z.unknown()) }),
+  },
+
+  // ── M3: Open Ecosystem (ACP), Strong Container Sandbox, Multi-User RBAC, Project Memory, Eval Recommender, Export & Retention ──
+  'acp.list': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ specs: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'acp.probe': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        specId: z.string().min(1).max(64).default('agy-acp'),
+        timeoutMs: z.number().int().min(500).max(30_000).optional(),
+      })
+      .optional(),
+    output: z.object({
+      spec: z.record(z.string(), z.unknown()),
+      probe: z.record(z.string(), z.unknown()),
+    }),
+  },
+  'sandbox.preflight': {
+    auth: 'session' as const,
+    input: z.undefined().optional(),
+    output: z.object({ preflight: z.record(z.string(), z.unknown()) }),
+  },
+  'user.list': {
+    auth: 'session' as const,
+    input: z.object({ includeDisabled: z.boolean().optional() }).optional(),
+    output: z.object({ users: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'user.create': {
+    auth: 'session' as const,
+    input: z.object({
+      username: z.string().min(2).max(48),
+      displayName: z.string().min(1).max(80),
+      email: z.string().max(120).optional(),
+      globalRole: z.enum(['owner', 'admin', 'maintainer', 'operator', 'viewer']).default('operator'),
+    }),
+    output: z.object({ user: z.record(z.string(), z.unknown()) }),
+  },
+  'user.grantProjectRole': {
+    auth: 'session' as const,
+    input: z.object({
+      userId: z.string().min(1),
+      projectId: z.string().min(1),
+      role: z.enum(['owner', 'admin', 'maintainer', 'operator', 'viewer']),
+    }),
+    output: z.object({ user: z.record(z.string(), z.unknown()) }),
+  },
+  'user.revokeProjectRole': {
+    auth: 'session' as const,
+    input: z.object({
+      userId: z.string().min(1),
+      projectId: z.string().min(1),
+    }),
+    output: z.object({ user: z.record(z.string(), z.unknown()) }),
+  },
+  'user.disable': {
+    auth: 'session' as const,
+    input: z.object({ userId: z.string().min(1) }),
+    output: z.object({
+      user: z.record(z.string(), z.unknown()),
+      revokedPrincipals: z.number(),
+    }),
+  },
+  'user.issueToken': {
+    auth: 'session' as const,
+    input: z.object({
+      userId: z.string().min(1),
+      projectIds: z.array(z.string().min(1)).min(1),
+      label: z.string().max(100).optional(),
+      ttlDays: z.number().int().min(1).max(90).optional(),
+    }),
+    output: z.object({
+      principal: z.record(z.string(), z.unknown()),
+      plaintextToken: z.string(),
+      effectiveRole: z.enum(['owner', 'admin', 'maintainer', 'operator', 'viewer']),
+    }),
+  },
+  'memory.list': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        projectId: z.string().min(1).optional(),
+        category: z.enum(['architecture', 'convention', 'pitfall', 'decision']).optional(),
+        pinnedOnly: z.boolean().optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      })
+      .optional(),
+    output: z.object({ entries: z.array(z.record(z.string(), z.unknown())) }),
+  },
+  'memory.add': {
+    auth: 'session' as const,
+    input: z.object({
+      projectId: z.string().min(1).optional(),
+      category: z.enum(['architecture', 'convention', 'pitfall', 'decision']),
+      title: z.string().min(1).max(160),
+      content: z.string().min(1).max(8192),
+      tags: z.array(z.string().min(1).max(40)).max(20).optional(),
+      sourceRunId: z.string().optional(),
+      sourceNodeId: z.string().optional(),
+      pinned: z.boolean().optional(),
+    }),
+    output: z.object({ entry: z.record(z.string(), z.unknown()) }),
+  },
+  'memory.togglePin': {
+    auth: 'session' as const,
+    input: z.object({
+      projectId: z.string().min(1).optional(),
+      id: z.string().min(1),
+      pinned: z.boolean().optional(),
+    }),
+    output: z.object({ entry: z.record(z.string(), z.unknown()) }),
+  },
+  'memory.remove': {
+    auth: 'session' as const,
+    input: z.object({
+      projectId: z.string().min(1).optional(),
+      id: z.string().min(1),
+    }),
+    output: z.object({ removed: z.boolean() }),
+  },
+  'eval.recommendModels': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        projectId: z.string().min(1).optional(),
+        roleId: z.string().min(1).optional(),
+        limitPerRole: z.number().int().min(1).max(10).optional(),
+      })
+      .optional(),
+    output: z.object({ report: z.record(z.string(), z.unknown()) }),
+  },
+  'export.runBundle': {
+    auth: 'session' as const,
+    input: z.object({
+      projectId: z.string().min(1).optional(),
+      runId: z.string().min(1),
+      outDir: z.string().min(1),
+    }),
+    output: z.object({ result: z.record(z.string(), z.unknown()) }),
+  },
+  'export.verifyBundle': {
+    auth: 'session' as const,
+    input: z.object({ bundleDir: z.string().min(1) }),
+    output: z.object({ verification: z.record(z.string(), z.unknown()) }),
+  },
+  'retention.plan': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        projectId: z.string().min(1).optional(),
+        maxAgeDays: z.number().int().min(1).max(3650).optional(),
+        keepMinRuns: z.number().int().min(1).max(1000).optional(),
+      })
+      .optional(),
+    output: z.object({ plan: z.record(z.string(), z.unknown()) }),
+  },
+  'retention.apply': {
+    auth: 'session' as const,
+    input: z.object({
+      projectId: z.string().min(1).optional(),
+      maxAgeDays: z.number().int().min(1).max(3650).optional(),
+      keepMinRuns: z.number().int().min(1).max(1000).optional(),
+      apply: z.boolean().default(false),
+    }),
+    output: z.object({ result: z.record(z.string(), z.unknown()) }),
   },
 } as const;

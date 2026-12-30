@@ -102,7 +102,12 @@ function mapWorkerRow(db: TekonDatabase, row: Record<string, unknown>): HubWorke
     },
     policySummary: {
       readOnly: Boolean(rawPolicy.readOnly),
-      sandboxMode: rawPolicy.sandboxMode === 'read-only' ? 'read-only' : 'host-process',
+      sandboxMode:
+        rawPolicy.sandboxMode === 'container'
+          ? 'container'
+          : rawPolicy.sandboxMode === 'read-only'
+            ? 'read-only'
+            : 'host-process',
       maxConcurrency: Number(rawPolicy.maxConcurrency ?? row.max_concurrency ?? 2),
       allowedExecutors: Array.isArray(rawPolicy.allowedExecutors) ? rawPolicy.allowedExecutors : [],
       allowedProjectCount: Number(rawPolicy.allowedProjectCount ?? 1),
