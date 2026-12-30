@@ -256,7 +256,7 @@ Hub 分两层：**主控 Agent**负责理解目标、拆解任务、建议委派
 | Hub→Worker git bundle | 下发代码上下文 | 现有能力，20 MiB 上限 |
 | **Worker→Hub 增量 git bundle** | 回传可写节点的代码改动（默认） | 只含 `sourceCommit..head`；基线必须等于 `sourceCommit`；只能快进到 `tekon/<run>/<node>`；按节点写域复核路径并做凭据扫描；之后走现有提升、Gate、Diff 审阅与人工 PR |
 | 预签名对象存储 URL | 超过 20 MiB 的录屏、数据集 | Hub 按任务签发短时效、只写一次的 URL，回传后校验 sha256；Worker 不持有长期 Drive/S3 凭据 |
-| 中转镜像仓库 | Worker 无法直连 Hub、跨组织协作 | 只能是独立镜像仓库：不跑 CI、不含生产 secrets、可整体吊销，不推主仓。GitHub 能否按 ref 限定写权限为推断，待核实官方文档 |
+| 中转镜像仓库 | Worker 无法直连 Hub、跨组织协作 | 只能是独立镜像仓库（关闭 CI/Actions、不含生产 secrets、可整体吊销，绝不推主仓）。GitHub 官方文档证实 [Deploy Key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys) 与 [Fine-grained PAT](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) 均为仓库级权限、不支持按 ref 授权；[Rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) 仅作用于 `refs/heads/*` 与 `refs/tags/*`（不支持自定义 `refs/tekon/*` 命名空间），因此隔离必须依赖独立中转仓（或自托管 bare 仓）并在镜像仓按需对默认分支加 Ruleset 保护 |
 | GitHub PR | 最终交付 | 由 Hub 在 Gate 通过后准备、人工批准创建；不作为节点间总线 |
 
 不把 PR 或云盘当节点间总线的原因：每台 Worker 都要持有写凭据，与“push / 创建 PR 由人工控制”的红线冲突；分支与草稿 PR 泛滥、触发 CI 成本、通知越过主控直达人；ref 可被强推、云盘文件可变，审计链会断。
