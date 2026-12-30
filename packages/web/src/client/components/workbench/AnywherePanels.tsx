@@ -6,7 +6,8 @@ import {
   getRpcSessionToken,
   rpc,
 } from '../../lib/rpc-client.js';
-import type { HubProjectItem } from './HubPanels.js';
+import { WbIcons } from './AgentIcon.js';
+import { TokensSettingsPanel, type HubProjectItem } from './HubPanels.js';
 
 export interface NeedsYouInboxItem {
   projectId: string;
@@ -262,38 +263,41 @@ export function NeedsYouInboxModal({
       >
         <div className="wb-modal-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <strong style={{ fontSize: 15 }}>待我处理（跨项目）</strong>
-            <span className="wb-badge-warn">{items.length}</span>
+            <strong style={{ fontSize: 14.5 }}>待处理</strong>
+            {items.length > 0 ? <span className="wb-badge-warn">{items.length}</span> : null}
           </div>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <div style={{ display: 'flex', gap: 4 }}>
             <button
               type="button"
-              className="wb-btn wb-btn-xs"
+              className="wb-icon-btn wb-icon-btn-sm"
               disabled={loading}
               onClick={() => void onRefresh()}
+              title="刷新"
+              aria-label="刷新"
             >
-              {loading ? '刷新中…' : '刷新'}
+              {WbIcons.reuse}
             </button>
             <button
               type="button"
-              className="wb-btn wb-btn-xs"
+              className="wb-icon-btn wb-icon-btn-sm"
               onClick={onClose}
+              title="关闭"
               aria-label="关闭待办收件箱"
             >
-              关闭
+              {WbIcons.stop}
             </button>
           </div>
         </div>
 
         <div className="wb-inbox-list">
           {partialErrors > 0 ? (
-            <div className="wb-pair-result" role="alert" style={{ marginBottom: 4 }}>
-              ⚠️ 有 {partialErrors} 个项目或任务暂不可达，以下列表可能不完整，请稍后刷新。
+            <div className="wb-action-strip" role="alert" style={{ marginLeft: 0, marginBottom: 4 }}>
+              <span className="wb-as-title">{partialErrors} 个项目暂不可达</span>
             </div>
           ) : null}
           {items.length === 0 && partialErrors === 0 ? (
-            <div className="wb-empty-note" style={{ padding: '28px 12px', textAlign: 'center' }}>
-              全部项目运行平稳，暂无需要人工确认或介入的任务。
+            <div className="wb-empty-note" style={{ padding: '24px 0', textAlign: 'center' }}>
+              暂无待处理任务
             </div>
           ) : items.length === 0 ? null : (
             items.map((item) => (
@@ -303,17 +307,15 @@ export function NeedsYouInboxModal({
                 data-testid={`inbox-item-${item.runId}`}
               >
                 <div className="wb-inbox-meta">
-                  <span className="wb-tb-tag">{item.projectName}</span>
+                  <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-s)' }}>{item.projectName}</span>
                   <span className="wb-badge-warn">{pauseReasonLabel(item.pauseReason)}</span>
-                  <span className="wb-mono" style={{ color: 'var(--text-t)', fontSize: 11 }}>
+                  <span className="wb-mono" style={{ color: 'var(--text-t)', marginLeft: 'auto' }}>
                     {new Date(item.updatedAt).toLocaleTimeString()}
                   </span>
                 </div>
                 <div className="wb-inbox-title">{item.title}</div>
                 {item.currentNodeName ? (
-                  <div style={{ fontSize: 12, color: 'var(--text-s)' }}>
-                    当前节点：{item.currentNodeName}
-                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--text-t)' }}>{item.currentNodeName}</div>
                 ) : null}
                 <div className="wb-inbox-actions">
                   {item.pauseReason === 'confirm_checkpoint' ? (
@@ -334,7 +336,7 @@ export function NeedsYouInboxModal({
                       onClose();
                     }}
                   >
-                    查看并处理
+                    打开
                   </button>
                 </div>
               </div>
@@ -352,11 +354,19 @@ export function NeedsYouInboxModal({
 
 export function AnywhereSettingsPanel({
   projects,
+  initialSubTab = 'feishu',
   onNotify,
 }: {
   projects: HubProjectItem[];
+  initialSubTab?: 'feishu' | 'devices' | 'tokens';
   onNotify: (msg: string) => void;
 }) {
+  const [subTab, setSubTab] = useState<'feishu' | 'devices' | 'tokens'>(initialSubTab);
+
+  useEffect(() => {
+    setSubTab(initialSubTab);
+  }, [initialSubTab]);
+
   // Pairing & devices
   const [devices, setDevices] = useState<PairedDeviceItem[]>([]);
   const [pairLabel, setPairLabel] = useState('iPhone PWA');
@@ -884,132 +894,434 @@ export function AnywhereSettingsPanel({
     imStatus?.larkGateway.lastError ||
     null;
 
+  const PAIR_SCOPE_LABELS: Record<'read' | 'operate' | 'approve', string> = {
+    read: '只读',
+    operate: '执行',
+    approve: '审批',
+  };
+
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }} data-testid="anywhere-settings-panel">
-      {/* ── 1. Zero-Trust Device Pairing ── */}
-      <div className="wb-card">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-          <strong style={{ fontSize: 13.5 }}>移动端 PWA 与零信任设备配对</strong>
-          <span className="wb-tb-tag">单次配对码 · 可随时吊销</span>
-        </div>
+    <div data-testid="anywhere-settings-panel">
+      <div className="wb-seg" role="tablist" aria-label="远程与 IM 分区">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'feishu'}
+          className={`wb-seg-btn ${subTab === 'feishu' ? 'active' : ''}`}
+          onClick={() => {
+            setSubTab('feishu');
+            void loadAll();
+          }}
+        >
+          飞书 IM
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'devices'}
+          className={`wb-seg-btn ${subTab === 'devices' ? 'active' : ''}`}
+          onClick={() => setSubTab('devices')}
+        >
+          设备与推送
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'tokens'}
+          className={`wb-seg-btn ${subTab === 'tokens' ? 'active' : ''}`}
+          onClick={() => setSubTab('tokens')}
+        >
+          访问令牌
+        </button>
+      </div>
 
-        <div className="wb-f-grid2" style={{ marginBottom: 10 }}>
-          <div className="wb-f-grp">
-            <label htmlFor="pair-label">设备备注</label>
-            <input
-              id="pair-label"
-              className="wb-input"
-              value={pairLabel}
-              onChange={(e) => setPairLabel(e.target.value)}
-              placeholder="例如：iPhone 16 Pro / iPad"
-            />
-          </div>
-          <div className="wb-f-grp">
-            <label htmlFor="pair-project">授权项目范围</label>
-            <select
-              id="pair-project"
-              className="wb-select"
-              value={pairProjectId}
-              onChange={(e) => setPairProjectId(e.target.value)}
-            >
-              <option value="*">全部已注册项目 (*)</option>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 10 }}>
-          {(['read', 'operate', 'approve'] as const).map((sc) => (
-            <label key={sc} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12.5 }}>
-              <input
-                type="checkbox"
-                checked={pairScopes.includes(sc)}
-                onChange={() => togglePairScope(sc)}
-              />
-              <span className="wb-mono">{sc}</span>
-            </label>
-          ))}
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5 }}>
-            <span>有效期(天)</span>
-            <input
-              type="number"
-              min={1}
-              max={90}
-              className="wb-input"
-              style={{ width: 68 }}
-              value={pairTtlDays}
-              onChange={(e) => setPairTtlDays(Math.max(1, Math.min(90, Number(e.target.value) || 30)))}
-            />
-          </label>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-primary"
-            disabled={creatingPair}
-            data-testid="create-pairing-btn"
-            onClick={() => void handleCreatePairing()}
-          >
-            {creatingPair ? '生成中…' : '生成一次性配对链接'}
-          </button>
-        </div>
-
-        {createdPair ? (
-          <div className="wb-pair-result" data-testid="pairing-result-box">
-            <div style={{ fontSize: 12, fontWeight: 600, marginBottom: 6 }}>
-              配对链接已生成（仅展示一次，到期时间：{new Date(createdPair.expiresAt).toLocaleTimeString()}）
+      {/* ── Sub 1: Feishu / Lark IM Gateway ── */}
+      {subTab === 'feishu' ? (
+        <div className="wb-card" data-testid="feishu-im-card">
+          <div className="wb-section">
+            <div className="wb-section-head">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                <span className="wb-section-title">飞书机器人</span>
+                <span
+                  className="wb-tb-status"
+                  style={{
+                    color: imStatus?.larkGateway.running
+                      ? 'var(--pass-t)'
+                      : larkReady
+                        ? 'var(--text-s)'
+                        : 'var(--pend-t)',
+                  }}
+                  data-testid="lark-cli-status-badge"
+                >
+                  <span
+                    className={`wb-s-dot ${
+                      imStatus?.larkGateway.running
+                        ? 'done'
+                        : larkReady
+                          ? 'paused'
+                          : 'confirm'
+                    }`}
+                  />
+                  {imStatus === null
+                    ? '检测中…'
+                    : imStatus.larkGateway.running
+                      ? imStatus.larkGateway.connected
+                        ? '已连接'
+                        : '启动中'
+                      : larkReady
+                        ? 'Bot 已就绪'
+                        : larkCli.installed
+                          ? '未认证'
+                          : '未安装 lark-cli'}
+                </span>
+                <span
+                  className="wb-mono"
+                  style={{ color: 'var(--text-t)' }}
+                  data-testid="lark-active-profile-badge"
+                >
+                  {effectiveLarkProfile ? `Profile: ${effectiveLarkProfile}` : '默认'}
+                  {larkAppName ? ` · ${larkAppName}` : ''}
+                </span>
+              </div>
+              <button
+                type="button"
+                className={`wb-btn wb-btn-xs ${imStatus?.larkGateway.running ? '' : 'wb-btn-primary'}`}
+                disabled={imBusy || imConfigBusy || (!imStatus?.larkGateway.running && !larkReady)}
+                onClick={() => void handleToggleLarkGateway()}
+              >
+                {imStatus?.larkGateway.running ? '停止' : '启动'}
+              </button>
             </div>
-            <div className="wb-mono" style={{ fontSize: 11.5, wordBreak: 'break-all', marginBottom: 6 }}>
-              配对码：{createdPair.pairingCode}
-            </div>
-            {createdPair.pairingUrl ? (
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                <code className="wb-mono" style={{ fontSize: 11, wordBreak: 'break-all', flex: 1 }}>
-                  {createdPair.pairingUrl}
-                </code>
+
+            <div className="wb-inline-bar" data-testid="feishu-quick-config">
+              <div className="wb-f-grp" style={{ flex: '1 1 220px', marginBottom: 0 }}>
+                <label htmlFor="im-lark-profile">Profile</label>
+                <select
+                  id="im-lark-profile"
+                  className="wb-select"
+                  data-testid="lark-profile-select"
+                  disabled={!imConfigLoaded || imConfigBusy || imBusy}
+                  value={imConfigProfile}
+                  onChange={(e) => {
+                    setImConfigProfile(e.target.value);
+                    imProfileDirtyRef.current = true;
+                    setImProfileDirty(true);
+                  }}
+                >
+                  <option value="">默认</option>
+                  {availableLarkProfiles.map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.name}
+                      {p.appId ? ` (${p.appId})` : ''}
+                      {p.active ? ' · 默认' : ''}
+                    </option>
+                  ))}
+                  {imConfigProfile &&
+                  !availableLarkProfiles.some((p) => p.name === imConfigProfile) ? (
+                    <option value={imConfigProfile}>{imConfigProfile}</option>
+                  ) : null}
+                </select>
+              </div>
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 12.5,
+                  height: 32,
+                  color: 'var(--text-s)',
+                  cursor: !imConfigLoaded || imConfigBusy || imBusy ? 'not-allowed' : 'pointer',
+                  userSelect: 'none',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  data-testid="lark-autostart-checkbox"
+                  disabled={!imConfigLoaded || imConfigBusy || imBusy}
+                  checked={imConfigAutoStart}
+                  onChange={(e) => {
+                    setImConfigAutoStart(e.target.checked);
+                    imAutoStartDirtyRef.current = true;
+                    setImAutoStartDirty(true);
+                  }}
+                />
+                <span>启动时自动连接</span>
+              </label>
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs wb-btn-primary"
+                style={{ height: 32 }}
+                data-testid="lark-config-save-btn"
+                disabled={!imConfigLoaded || imConfigBusy || imBusy || (!imProfileDirty && !imAutoStartDirty)}
+                onClick={() => void handleSaveImConfig()}
+              >
+                {imConfigBusy ? '保存中…' : '保存'}
+              </button>
+              {imLoadError && !imConfigLoaded ? (
                 <button
                   type="button"
                   className="wb-btn wb-btn-xs"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(createdPair.pairingUrl ?? createdPair.pairingCode);
-                    onNotify('已复制配对链接');
-                  }}
+                  style={{ height: 32 }}
+                  data-testid="lark-config-retry-btn"
+                  onClick={() => void loadAll()}
                 >
-                  复制链接
+                  重试
                 </button>
+              ) : null}
+            </div>
+
+            {larkDiagnosticErr ? (
+              <div
+                style={{
+                  fontSize: 12,
+                  color: 'var(--fail-t)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                }}
+                data-testid="lark-diagnostic-error"
+              >
+                <span>{larkDiagnosticErr}</span>
+                {larkDiagnosticErr.includes('LARK_INVALID_PROFILE') ? (
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs"
+                    disabled={imConfigBusy || imBusy}
+                    data-testid="lark-reset-default-btn"
+                    onClick={async () => {
+                      const authGen = authGenRef.current;
+                      setImConfigBusy(true);
+                      try {
+                        const res = await rpc.call('im.updateConfig', { profile: null });
+                        if (authGen !== authGenRef.current) return;
+                        loadSeqRef.current += 1;
+                        setImConfigProfile('');
+                        imProfileDirtyRef.current = false;
+                        setImProfileDirty(false);
+                        setImStatus((prev) => ({
+                          larkCli: res.larkCli,
+                          larkGateway: res.larkGateway,
+                          config: res.config,
+                          availableProfiles: res.availableProfiles,
+                          bindingCount: prev?.bindingCount ?? imBindings.length,
+                        }));
+                        onNotify('已重置为默认 Profile');
+                      } catch (err) {
+                        if (authGen === authGenRef.current) {
+                          onNotify(err instanceof Error ? err.message : '重置失败');
+                        }
+                      } finally {
+                        if (authGen === authGenRef.current) setImConfigBusy(false);
+                      }
+                    }}
+                  >
+                    重置默认
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>
-        ) : null}
 
-        <div style={{ marginTop: 12 }}>
-          <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-t)', marginBottom: 6 }}>
-            已配对设备 ({devices.length})
-          </div>
-          {devices.length === 0 ? (
-            <div className="wb-empty-note">暂无已配对远程设备。</div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {devices.map((dev) => (
-                <div
-                  key={dev.id}
-                  className="wb-step-row"
-                  style={{ marginBottom: 0 }}
-                  data-testid={`paired-device-${dev.id}`}
+          <div className="wb-section">
+            <div className="wb-section-head">
+              <span className="wb-section-title">白名单 ({imBindings.length})</span>
+            </div>
+
+            <div className="wb-f-grid2">
+              <div className="wb-f-grp">
+                <label htmlFor="im-openid">飞书 Open ID</label>
+                <input
+                  id="im-openid"
+                  className="wb-input"
+                  value={bindOpenId}
+                  onChange={(e) => setBindOpenId(e.target.value)}
+                  placeholder="ou_..."
+                />
+              </div>
+              <div className="wb-f-grp">
+                <label htmlFor="im-principal">授权令牌</label>
+                <select
+                  id="im-principal"
+                  className="wb-select"
+                  value={bindPrincipalId}
+                  onChange={(e) => setBindPrincipalId(e.target.value)}
                 >
-                  <div className="wb-step-main">
+                  {principals.length === 0 ? (
+                    <option value="">请先在「访问令牌」签发</option>
+                  ) : (
+                    principals.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.label}
+                      </option>
+                    ))
+                  )}
+                </select>
+              </div>
+              <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                <label htmlFor="im-chatid">群聊 ID（可选）</label>
+                <input
+                  id="im-chatid"
+                  className="wb-input"
+                  value={bindChatId}
+                  onChange={(e) => setBindChatId(e.target.value)}
+                  placeholder="oc_..."
+                />
+              </div>
+              <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                <label htmlFor="im-display">备注</label>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <input
+                    id="im-display"
+                    className="wb-input"
+                    value={bindDisplayName}
+                    onChange={(e) => setBindDisplayName(e.target.value)}
+                    placeholder="如：本人"
+                  />
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs"
+                    disabled={imBusy || !bindOpenId.trim() || !bindPrincipalId}
+                    onClick={() => void handleBindIm()}
+                  >
+                    绑定
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {imBindings.length > 0 ? (
+              <div className="wb-flat-list" style={{ marginTop: 12 }}>
+                {imBindings.map((b) => (
+                  <div key={b.id} className="wb-flat-row">
                     <div>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <strong style={{ fontSize: 13 }}>{dev.name}</strong>
-                        <span className="wb-tb-tag wb-mono">{dev.surface}</span>
-                        <span className="wb-mono" style={{ fontSize: 11, color: 'var(--text-t)' }}>
-                          {dev.scopes.join(', ')}
-                        </span>
-                      </div>
-                      <div className="wb-mono" style={{ fontSize: 11, color: 'var(--text-t)', marginTop: 2 }}>
-                        {dev.id} · 最近活跃：{dev.lastSeenAt ? new Date(dev.lastSeenAt).toLocaleString() : '刚配对'}
+                      <strong style={{ fontSize: 13 }}>{b.displayName}</strong>
+                      <span className="wb-mono" style={{ marginLeft: 8, color: 'var(--text-t)' }}>
+                        {b.externalUserId}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs wb-btn-danger"
+                      onClick={() => void handleUnbindIm(b.id)}
+                    >
+                      解绑
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : subTab === 'devices' ? (
+        <div className="wb-card">
+          {/* 1. Mobile Device Pairing */}
+          <div className="wb-section">
+            <div className="wb-section-head">
+              <span className="wb-section-title">设备配对</span>
+            </div>
+
+            <div className="wb-f-grid2">
+              <div className="wb-f-grp">
+                <label htmlFor="pair-label">设备名称</label>
+                <input
+                  id="pair-label"
+                  className="wb-input"
+                  value={pairLabel}
+                  onChange={(e) => setPairLabel(e.target.value)}
+                  placeholder="如：iPhone / iPad"
+                />
+              </div>
+              <div className="wb-f-grp">
+                <label htmlFor="pair-project">项目范围</label>
+                <select
+                  id="pair-project"
+                  className="wb-select"
+                  value={pairProjectId}
+                  onChange={(e) => setPairProjectId(e.target.value)}
+                >
+                  <option value="*">全部项目</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+              <div style={{ display: 'flex', gap: 12, fontSize: 12.5 }}>
+                {(['read', 'operate', 'approve'] as const).map((sc) => (
+                  <label key={sc} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
+                    <input
+                      type="checkbox"
+                      checked={pairScopes.includes(sc)}
+                      onChange={() => togglePairScope(sc)}
+                    />
+                    {PAIR_SCOPE_LABELS[sc]}
+                  </label>
+                ))}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--text-s)' }}>
+                  <span>有效期</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={90}
+                    className="wb-input"
+                    style={{ width: 64 }}
+                    value={pairTtlDays}
+                    onChange={(e) => setPairTtlDays(Math.max(1, Math.min(90, Number(e.target.value) || 30)))}
+                    aria-label="有效期天数"
+                  />
+                  <span>天</span>
+                </label>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs wb-btn-primary"
+                  disabled={creatingPair}
+                  data-testid="create-pairing-btn"
+                  onClick={() => void handleCreatePairing()}
+                >
+                  {creatingPair ? '生成中…' : '生成配对链接'}
+                </button>
+              </div>
+            </div>
+
+            {createdPair ? (
+              <div className="wb-pair-result" data-testid="pairing-result-box" style={{ marginTop: 10, marginBottom: 0 }}>
+                <div className="wb-mono" style={{ fontSize: 11.5, wordBreak: 'break-all' }}>
+                  {createdPair.pairingUrl || createdPair.pairingCode}
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(createdPair.pairingUrl ?? createdPair.pairingCode);
+                      onNotify('已复制配对链接');
+                    }}
+                  >
+                    复制链接
+                  </button>
+                  <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
+                    有效至 {new Date(createdPair.expiresAt).toLocaleTimeString()}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+
+            {devices.length > 0 ? (
+              <div className="wb-flat-list" style={{ marginTop: 12 }}>
+                {devices.map((dev) => (
+                  <div key={dev.id} className="wb-flat-row" data-testid={`paired-device-${dev.id}`}>
+                    <div>
+                      <strong style={{ fontSize: 13 }}>{dev.name}</strong>
+                      <div style={{ fontSize: 11.5, color: 'var(--text-t)', marginTop: 2 }}>
+                        {dev.surface} · {dev.scopes.map((s) => PAIR_SCOPE_LABELS[s as keyof typeof PAIR_SCOPE_LABELS] ?? s).join(' / ')}
+                        {dev.lastSeenAt ? ` · ${new Date(dev.lastSeenAt).toLocaleDateString()}` : ''}
                       </div>
                     </div>
                     <button
@@ -1020,321 +1332,57 @@ export function AnywhereSettingsPanel({
                       吊销
                     </button>
                   </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* ── 2. Web Push & PWA ── */}
-      <div className="wb-card">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
-          <strong style={{ fontSize: 13.5 }}>Web Push 推送通知</strong>
-          <button
-            type="button"
-            className={`wb-btn wb-btn-xs ${pushSubscribed ? '' : 'wb-btn-primary'}`}
-            disabled={!pushSupported || pushBusy}
-            onClick={() => void handleToggleWebPush()}
-          >
-            {!pushSupported ? '浏览器不支持' : pushSubscribed ? '取消订阅' : '开启本机推送'}
-          </button>
-        </div>
-        <div style={{ fontSize: 12, color: 'var(--text-s)', lineHeight: 1.55 }}>
-          推送仅包含任务标题、状态与安全跳转路径，<strong>绝不经过推送服务器传输代码、Prompt 或密钥</strong>。
-          iOS Safari（16.4+）请先点「分享 → 添加到主屏幕」后从主屏幕打开再开启推送。
-        </div>
-      </div>
-
-      {/* ── 3. Feishu / Lark IM Gateway ── */}
-      <div className="wb-card" data-testid="feishu-im-card">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-            <strong style={{ fontSize: 13.5 }}>飞书 / Lark 双向控制（出站 WebSocket）</strong>
-            <span className={`wb-tb-tag ${larkReady ? 'wb-tag-ok' : ''}`} data-testid="lark-cli-status-badge">
-              lark-cli:{' '}
-              {imStatus === null
-                ? '检测中…'
-                : larkReady
-                  ? 'Bot 已就绪'
-                  : larkCli.installed
-                    ? '未完成 Bot 认证'
-                    : '未安装'}
-            </span>
-            <span className="wb-tb-tag wb-mono" data-testid="lark-active-profile-badge">
-              {effectiveLarkProfile ? `Profile: ${effectiveLarkProfile}` : '默认 Profile'}
-              {larkAppName ? ` · ${larkAppName}` : ''}
-            </span>
-            <span className="wb-tb-tag">
-              网关：{imStatus?.larkGateway.running ? (imStatus.larkGateway.connected ? '已连接' : '启动中') : '已停止'}
-            </span>
-          </div>
-          <button
-            type="button"
-            className={`wb-btn wb-btn-xs ${imStatus?.larkGateway.running ? '' : 'wb-btn-primary'}`}
-            disabled={imBusy || imConfigBusy || (!imStatus?.larkGateway.running && !larkReady)}
-            onClick={() => void handleToggleLarkGateway()}
-          >
-            {imStatus?.larkGateway.running ? '停止飞书网关' : '启动飞书网关'}
-          </button>
-        </div>
-
-        {/* Quick Feishu Profile & Auto-Start Config */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'flex-end',
-            gap: 10,
-            flexWrap: 'wrap',
-            padding: '10px 12px',
-            borderRadius: 8,
-            background: 'var(--bg-subtle, rgba(127,127,127,0.06))',
-            marginBottom: 10,
-          }}
-          data-testid="feishu-quick-config"
-        >
-          <div className="wb-f-grp" style={{ flex: '1 1 220px', marginBottom: 0 }}>
-            <label htmlFor="im-lark-profile">飞书 Profile（隔离多机器人）</label>
-            <select
-              id="im-lark-profile"
-              className="wb-select"
-              data-testid="lark-profile-select"
-              disabled={!imConfigLoaded || imConfigBusy || imBusy}
-              value={imConfigProfile}
-              onChange={(e) => {
-                setImConfigProfile(e.target.value);
-                imProfileDirtyRef.current = true;
-                setImProfileDirty(true);
-              }}
-            >
-              <option value="">默认配置（跟随 lark-cli 当前活跃账号）</option>
-              {availableLarkProfiles.map((p) => (
-                <option key={p.name} value={p.name}>
-                  {p.name}
-                  {p.appId ? ` (${p.appId})` : ''}
-                  {p.active ? ' · 默认' : ''}
-                </option>
-              ))}
-              {imConfigProfile &&
-              !availableLarkProfiles.some((p) => p.name === imConfigProfile) ? (
-                <option value={imConfigProfile}>{imConfigProfile}（自定义）</option>
-              ) : null}
-            </select>
-          </div>
-          <label
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: 6,
-              fontSize: 12.5,
-              height: 32,
-              cursor: !imConfigLoaded || imConfigBusy || imBusy ? 'not-allowed' : 'pointer',
-              userSelect: 'none',
-            }}
-          >
-            <input
-              type="checkbox"
-              data-testid="lark-autostart-checkbox"
-              disabled={!imConfigLoaded || imConfigBusy || imBusy}
-              checked={imConfigAutoStart}
-              onChange={(e) => {
-                setImConfigAutoStart(e.target.checked);
-                imAutoStartDirtyRef.current = true;
-                setImAutoStartDirty(true);
-              }}
-            />
-            <span>启动 <code className="wb-mono">tekon ui</code> 时自动连接</span>
-          </label>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-primary"
-            style={{ height: 32 }}
-            data-testid="lark-config-save-btn"
-            disabled={!imConfigLoaded || imConfigBusy || imBusy || (!imProfileDirty && !imAutoStartDirty)}
-            onClick={() => void handleSaveImConfig()}
-          >
-            {imConfigBusy ? '保存中…' : '保存配置'}
-          </button>
-          {imLoadError && !imConfigLoaded ? (
-            <button
-              type="button"
-              className="wb-btn wb-btn-xs"
-              style={{ height: 32 }}
-              data-testid="lark-config-retry-btn"
-              onClick={() => void loadAll()}
-            >
-              重试加载
-            </button>
-          ) : null}
-        </div>
-
-        {larkDiagnosticErr ? (
-          <div
-            style={{
-              fontSize: 12,
-              color: 'var(--danger, #d93025)',
-              marginBottom: 8,
-              lineHeight: 1.5,
-              display: 'flex',
-              alignItems: 'center',
-              gap: 8,
-              flexWrap: 'wrap',
-            }}
-            data-testid="lark-diagnostic-error"
-          >
-            <span>当前诊断：{larkDiagnosticErr}</span>
-            {larkDiagnosticErr.includes('LARK_INVALID_PROFILE') ? (
-              <button
-                type="button"
-                className="wb-btn wb-btn-xs"
-                disabled={imConfigBusy || imBusy}
-                data-testid="lark-reset-default-btn"
-                onClick={async () => {
-                  const authGen = authGenRef.current;
-                  setImConfigBusy(true);
-                  try {
-                    const res = await rpc.call('im.updateConfig', { profile: null });
-                    if (authGen !== authGenRef.current) return;
-                    loadSeqRef.current += 1;
-                    setImConfigProfile('');
-                    imProfileDirtyRef.current = false;
-                    setImProfileDirty(false);
-                    setImStatus((prev) => ({
-                      larkCli: res.larkCli,
-                      larkGateway: res.larkGateway,
-                      config: res.config,
-                      availableProfiles: res.availableProfiles,
-                      bindingCount: prev?.bindingCount ?? imBindings.length,
-                    }));
-                    onNotify('已重置为默认飞书 Profile');
-                  } catch (err) {
-                    if (authGen === authGenRef.current) {
-                      onNotify(err instanceof Error ? err.message : '重置失败');
-                    }
-                  } finally {
-                    if (authGen === authGenRef.current) setImConfigBusy(false);
-                  }
-                }}
-              >
-                重置为默认配置
-              </button>
+                ))}
+              </div>
             ) : null}
           </div>
-        ) : null}
 
-        <div style={{ fontSize: 12, color: 'var(--text-s)', marginBottom: 10, lineHeight: 1.55 }}>
-          开启自动连接后，日常只需执行 <code className="wb-mono">tekon ui</code> 即可自动接入所选机器人（临时指定可用 <code className="wb-mono">tekon ui --lark tekon</code> 或 <code className="wb-mono">--no-lark</code>）。
-          支持 <code className="wb-mono">/list /status /run /pause /resume /approve /steer</code>；
-          <strong>创建 PR、Push、Merge 与宿主逃生舱在 IM 中硬拒绝</strong>，仅提供安全深链跳转 Web/PWA 强认证完成。
-        </div>
-
-        <div className="wb-f-grid2" style={{ marginBottom: 8 }}>
-          <div className="wb-f-grp">
-            <label htmlFor="im-openid">飞书用户 Open ID（白名单）</label>
-            <input
-              id="im-openid"
-              className="wb-input"
-              value={bindOpenId}
-              onChange={(e) => setBindOpenId(e.target.value)}
-              placeholder="ou_xxxxxxxxxxxxxxxx"
-            />
-          </div>
-          <div className="wb-f-grp">
-            <label htmlFor="im-principal">绑定最小权限 Token（禁止 Owner）</label>
-            <select
-              id="im-principal"
-              className="wb-select"
-              value={bindPrincipalId}
-              onChange={(e) => setBindPrincipalId(e.target.value)}
-            >
-              {principals.length === 0 ? (
-                <option value="">请先在「访问令牌」创建 issued-token</option>
-              ) : (
-                principals.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.label} ({p.scopes.join('/')})
-                  </option>
-                ))
-              )}
-            </select>
-          </div>
-          <div className="wb-f-grp">
-            <label htmlFor="im-chatid">可选默认 Chat ID</label>
-            <input
-              id="im-chatid"
-              className="wb-input"
-              value={bindChatId}
-              onChange={(e) => setBindChatId(e.target.value)}
-              placeholder="oc_xxxxxxxxxxxxxxxx（可选）"
-            />
-          </div>
-          <div className="wb-f-grp">
-            <label htmlFor="im-display">备注名称</label>
-            <input
-              id="im-display"
-              className="wb-input"
-              value={bindDisplayName}
-              onChange={(e) => setBindDisplayName(e.target.value)}
-              placeholder="例如：本人飞书"
-            />
-          </div>
-        </div>
-
-        <button
-          type="button"
-          className="wb-btn wb-btn-xs wb-btn-primary"
-          disabled={imBusy || !bindOpenId.trim() || !bindPrincipalId}
-          onClick={() => void handleBindIm()}
-        >
-          添加白名单绑定
-        </button>
-
-        {imBindings.length > 0 ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginTop: 10 }}>
-            {imBindings.map((b) => (
-              <div key={b.id} className="wb-step-row" style={{ marginBottom: 0 }}>
-                <div className="wb-step-main">
-                  <div>
-                    <strong style={{ fontSize: 12.5 }}>{b.displayName}</strong>
-                    <span className="wb-mono" style={{ marginLeft: 8, fontSize: 11, color: 'var(--text-t)' }}>
-                      {b.externalUserId} → {b.principalId}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-danger"
-                    onClick={() => void handleUnbindIm(b.id)}
-                  >
-                    解绑
-                  </button>
+          {/* 2. Web Push & Passkey (clean 2-row utility controls, zero explanatory prose) */}
+          <div className="wb-section">
+            <div className="wb-flat-list">
+              <div className="wb-flat-row">
+                <div>
+                  <strong style={{ fontSize: 13 }}>推送通知</strong>
+                  <span style={{ marginLeft: 8, fontSize: 12, color: 'var(--text-t)' }}>
+                    {!pushSupported ? '浏览器不支持' : pushSubscribed ? '已开启' : '未开启'}
+                  </span>
                 </div>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs"
+                  disabled={!pushSupported || pushBusy}
+                  onClick={() => void handleToggleWebPush()}
+                >
+                  {pushSubscribed ? '关闭' : '开启'}
+                </button>
               </div>
-            ))}
+              <div className="wb-flat-row">
+                <div>
+                  <strong style={{ fontSize: 13 }}>Passkey 二次认证</strong>
+                  <span style={{ marginLeft: 8, fontSize: 12, color: 'var(--text-t)' }}>
+                    已绑定 {passkeys.length} 枚
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs"
+                  disabled={passkeyBusy}
+                  data-testid="register-passkey-btn"
+                  onClick={() => void handleRegisterPasskey()}
+                >
+                  {passkeyBusy ? '验证中…' : '绑定本设备'}
+                </button>
+              </div>
+            </div>
           </div>
-        ) : null}
-      </div>
-
-      {/* ── 4. Passkey / WebAuthn Step-Up ── */}
-      <div className="wb-card">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <strong style={{ fontSize: 13.5 }}>Passkey / 生物识别二次强认证</strong>
-            <span className="wb-tb-tag">已注册 {passkeys.length} 枚</span>
-          </div>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-primary"
-            disabled={passkeyBusy}
-            data-testid="register-passkey-btn"
-            onClick={() => void handleRegisterPasskey()}
-          >
-            {passkeyBusy ? '验证中…' : '绑定本设备 Passkey'}
-          </button>
         </div>
-        <div style={{ fontSize: 12, color: 'var(--text-s)', lineHeight: 1.55 }}>
-          已配对远程设备触发高危操作（如创建 PR）时，需完成与具体 <code className="wb-mono">projectId + action + runId</code> 绑定的单次 WebAuthn Passkey 强认证。
-        </div>
-      </div>
+      ) : (
+        <TokensSettingsPanel
+          projects={projects}
+          onChanged={() => void loadAll()}
+          onNotify={onNotify}
+        />
+      )}
     </div>
   );
 }

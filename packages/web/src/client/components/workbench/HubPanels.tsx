@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '../../context/auth-context.js';
-import { rpc } from '../../lib/rpc-client.js';
+import { getRpcSessionToken, rpc } from '../../lib/rpc-client.js';
 import { WbIcons } from './AgentIcon.js';
 
 export interface HubProjectItem {
@@ -201,14 +201,17 @@ export function CircuitBreakerBanner({ onNotify }: { onNotify: (msg: string) => 
 }
 
 export function ToolsSettingsPanel({ onNotify }: { onNotify: (msg: string) => void }) {
+  const { token } = useAuth();
+  const authGenRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const [subTab, setSubTab] = useState<'skills' | 'mcps' | 'cli'>('skills');
   const [skills, setSkills] = useState<Array<{ id: string; name: string; description: string; charCount: number; drift: boolean }>>([]);
   const [mcps, setMcps] = useState<Array<{ id: string; name: string; command: string; args: string[]; envNames: string[]; readOnlySafe: boolean; configSha256: string }>>([]);
-  const [settings, setSettings] = useState<{
-    idePreset?: 'vscode' | 'cursor' | 'zed' | 'antigravity' | 'custom';
-    terminalPreset?: 'terminal' | 'iterm' | 'warp' | 'custom';
-    sshHostAlias?: string;
-    maxHubConcurrency?: number;
-  }>({});
+  const [cliTools, setCliTools] = useState<Array<{ id: string; binary: string; packageManager: string; packageName: string }>>([]);
+  const [syncInSync, setSyncInSync] = useState<boolean | null>(null);
+  const [missingCliCount, setMissingCliCount] = useState(0);
+  const [busyAction, setBusyAction] = useState(false);
+
   const [skillDir, setSkillDir] = useState('');
   const [skillId, setSkillId] = useState('');
   const [mcpId, setMcpId] = useState('');
@@ -216,306 +219,563 @@ export function ToolsSettingsPanel({ onNotify }: { onNotify: (msg: string) => vo
   const [mcpArgs, setMcpArgs] = useState('');
   const [mcpEnvs, setMcpEnvs] = useState('');
   const [mcpRoSafe, setMcpRoSafe] = useState(true);
+  const [newToolId, setNewToolId] = useState('');
+  const [newToolBin, setNewToolBin] = useState('');
+  const [newToolPm, setNewToolPm] = useState<'brew' | 'apt' | 'winget' | 'npm' | 'cargo' | 'manual'>('brew');
+  const [newToolPkg, setNewToolPkg] = useState('');
 
   const reload = useCallback(async () => {
-    try {
-      const [sRes, mRes, cfgRes] = await Promise.all([
-        rpc.call('tool.listSkills'),
-        rpc.call('tool.listMcps'),
-        rpc.call('hub.getSettings'),
-      ]);
-      setSkills(sRes.skills as typeof skills);
-      setMcps(mRes.servers as typeof mcps);
-      setSettings(cfgRes.settings as typeof settings);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : '加载工具库失败');
+    const authGen = authGenRef.current;
+    const seq = ++loadSeqRef.current;
+    const pinnedToken = getRpcSessionToken();
+    const [sRes, mRes, cRes, pRes] = await Promise.allSettled([
+      rpc.callWithOptions('tool.listSkills', undefined, { token: pinnedToken }),
+      rpc.callWithOptions('tool.listMcps', undefined, { token: pinnedToken }),
+      rpc.callWithOptions('tool.listCli', undefined, { token: pinnedToken }),
+      rpc.callWithOptions('tool.syncPlan', undefined, { token: pinnedToken }),
+    ]);
+    if (authGen !== authGenRef.current || seq !== loadSeqRef.current) return;
+    setSkills(sRes.status === 'fulfilled' ? (sRes.value.skills as typeof skills) : []);
+    setMcps(mRes.status === 'fulfilled' ? (mRes.value.servers as typeof mcps) : []);
+    setCliTools(cRes.status === 'fulfilled' ? (cRes.value.tools as typeof cliTools) : []);
+    if (pRes.status === 'fulfilled') {
+      const plan = pRes.value.plan as { inSync?: boolean; missingCliTools?: unknown[] };
+      setSyncInSync(Boolean(plan.inSync));
+      setMissingCliCount(Array.isArray(plan.missingCliTools) ? plan.missingCliTools.length : 0);
+    } else {
+      setSyncInSync(null);
+      setMissingCliCount(0);
     }
-  }, [onNotify]);
+  }, []);
 
   useEffect(() => {
+    authGenRef.current += 1;
+    loadSeqRef.current += 1;
+    setSkills([]);
+    setMcps([]);
+    setCliTools([]);
+    setSyncInSync(null);
+    setMissingCliCount(0);
+    setBusyAction(false);
     void reload();
-  }, [reload]);
+    return () => {
+      authGenRef.current += 1;
+      loadSeqRef.current += 1;
+    };
+  }, [reload, token]);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }} data-testid="tools-settings-panel">
-      {/* L1 Global Skills */}
-      <div className="wb-card">
-        <strong style={{ fontSize: 13.5, display: 'block', marginBottom: 8 }}>
-          L1 全局 Skill 库（~/.tekon/skills/）
-        </strong>
-        <div style={{ display: 'flex', gap: 8, marginBottom: 10, flexWrap: 'wrap' }}>
-          <input
-            className="wb-input"
-            style={{ flex: 2, minWidth: 200 }}
-            placeholder="本地 Skill 目录路径（含 SKILL.md）"
-            value={skillDir}
-            onChange={(e) => setSkillDir(e.target.value)}
-          />
-          <input
-            className="wb-input"
-            style={{ flex: 1, minWidth: 120 }}
-            placeholder="自定义 ID（可选）"
-            value={skillId}
-            onChange={(e) => setSkillId(e.target.value)}
-          />
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-primary"
-            disabled={!skillDir.trim()}
-            onClick={async () => {
-              try {
-                await rpc.call('tool.addSkill', {
-                  sourceDir: skillDir.trim(),
-                  id: skillId.trim() || undefined,
-                });
-                setSkillDir('');
-                setSkillId('');
-                await reload();
-                onNotify('已安装全局 Skill');
-              } catch (err) {
-                onNotify(err instanceof Error ? err.message : '安装失败');
-              }
-            }}
-          >
-            安装 Skill
-          </button>
-        </div>
-        {skills.length === 0 ? (
-          <div style={{ fontSize: 12, color: 'var(--text-t)' }}>暂无已安装的全局 Skill。</div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {skills.map((s) => (
-              <div key={s.id} className="wb-step-row" style={{ marginBottom: 0 }}>
-                <div className="wb-step-main">
+    <div data-testid="tools-settings-panel">
+      <div className="wb-seg" role="tablist" aria-label="工具分类">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'skills'}
+          className={`wb-seg-btn ${subTab === 'skills' ? 'active' : ''}`}
+          onClick={() => setSubTab('skills')}
+        >
+          Skills ({skills.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'mcps'}
+          className={`wb-seg-btn ${subTab === 'mcps' ? 'active' : ''}`}
+          onClick={() => setSubTab('mcps')}
+        >
+          MCP ({mcps.length})
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={subTab === 'cli'}
+          className={`wb-seg-btn ${subTab === 'cli' ? 'active' : ''}`}
+          onClick={() => setSubTab('cli')}
+        >
+          CLI 工具 ({cliTools.length})
+        </button>
+      </div>
+
+      {subTab === 'skills' ? (
+        <div className="wb-card">
+          <div className="wb-inline-bar">
+            <input
+              className="wb-input"
+              style={{ flex: 2, minWidth: 200 }}
+              placeholder="Skill 目录路径（含 SKILL.md）"
+              aria-label="Skill 目录路径"
+              value={skillDir}
+              onChange={(e) => setSkillDir(e.target.value)}
+            />
+            <input
+              className="wb-input"
+              style={{ flex: 1, minWidth: 120 }}
+              placeholder="名称（可选）"
+              aria-label="Skill ID"
+              value={skillId}
+              onChange={(e) => setSkillId(e.target.value)}
+            />
+            <button
+              type="button"
+              className="wb-btn wb-btn-xs wb-btn-primary"
+              disabled={busyAction || !skillDir.trim()}
+              onClick={async () => {
+                const authGen = authGenRef.current;
+                const pinnedToken = getRpcSessionToken();
+                setBusyAction(true);
+                try {
+                  await rpc.callWithOptions(
+                    'tool.addSkill',
+                    {
+                      sourceDir: skillDir.trim(),
+                      id: skillId.trim() || undefined,
+                    },
+                    { token: pinnedToken },
+                  );
+                  if (authGen !== authGenRef.current) return;
+                  setSkillDir('');
+                  setSkillId('');
+                  await reload();
+                  if (authGen !== authGenRef.current) return;
+                  onNotify('已安装 Skill');
+                } catch (err) {
+                  if (authGen === authGenRef.current) {
+                    onNotify(err instanceof Error ? err.message : '安装失败');
+                  }
+                } finally {
+                  if (authGen === authGenRef.current) setBusyAction(false);
+                }
+              }}
+            >
+              安装
+            </button>
+          </div>
+          {skills.length === 0 ? (
+            <div className="wb-empty-note">暂无 Skill</div>
+          ) : (
+            <div className="wb-flat-list">
+              {skills.map((s) => (
+                <div key={s.id} className="wb-flat-row">
                   <div>
-                    <strong style={{ fontSize: 12.5 }}>{s.name}</strong>{' '}
-                    <span className="wb-mono" style={{ fontSize: 11, color: 'var(--text-t)' }}>
-                      {s.id} · {s.charCount} chars{s.drift ? ' · drift' : ''}
+                    <strong style={{ fontSize: 13 }}>{s.name}</strong>{' '}
+                    <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
+                      {s.id} · {s.charCount} 字符{s.drift ? ' · 已变更' : ''}
                     </span>
                   </div>
                   <button
                     type="button"
                     className="wb-btn wb-btn-xs"
+                    disabled={busyAction}
                     onClick={async () => {
-                      await rpc.call('tool.removeSkill', { id: s.id });
-                      await reload();
-                      onNotify(`已卸载 Skill '${s.id}'`);
+                      const authGen = authGenRef.current;
+                      const pinnedToken = getRpcSessionToken();
+                      setBusyAction(true);
+                      try {
+                        await rpc.callWithOptions('tool.removeSkill', { id: s.id }, { token: pinnedToken });
+                        if (authGen !== authGenRef.current) return;
+                        await reload();
+                        if (authGen !== authGenRef.current) return;
+                        onNotify(`已卸载 ${s.id}`);
+                      } catch (err) {
+                        if (authGen === authGenRef.current) {
+                          onNotify(err instanceof Error ? err.message : '卸载失败');
+                        }
+                      } finally {
+                        if (authGen === authGenRef.current) setBusyAction(false);
+                      }
                     }}
                   >
                     卸载
                   </button>
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* L1 Trusted MCP Registry */}
-      <div className="wb-card">
-        <strong style={{ fontSize: 13.5, display: 'block', marginBottom: 8 }}>
-          L1 受信任 MCP Server 注册表（仅项目角色可按 ID 引用）
-        </strong>
-        <div className="wb-f-grid2" style={{ marginBottom: 8 }}>
-          <input
-            className="wb-input"
-            placeholder="MCP ID (kebab-case)"
-            value={mcpId}
-            onChange={(e) => setMcpId(e.target.value)}
-          />
-          <input
-            className="wb-input"
-            placeholder="命令 (如 npx / uvx / node)"
-            value={mcpCmd}
-            onChange={(e) => setMcpCmd(e.target.value)}
-          />
-          <input
-            className="wb-input"
-            placeholder="参数（空格分隔，如 -y @mcp/server）"
-            value={mcpArgs}
-            onChange={(e) => setMcpArgs(e.target.value)}
-          />
-          <input
-            className="wb-input"
-            placeholder="透传环境变量名（逗号分隔，仅变量名）"
-            value={mcpEnvs}
-            onChange={(e) => setMcpEnvs(e.target.value)}
-          />
+              ))}
+            </div>
+          )}
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-          <label style={{ fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+      ) : subTab === 'mcps' ? (
+        <div className="wb-card">
+          <div className="wb-f-grid2" style={{ marginBottom: 10 }}>
             <input
-              type="checkbox"
-              checked={mcpRoSafe}
-              onChange={(e) => setMcpRoSafe(e.target.checked)}
+              className="wb-input"
+              placeholder="ID（如 github-mcp）"
+              aria-label="MCP ID"
+              value={mcpId}
+              onChange={(e) => setMcpId(e.target.value)}
             />
-            允许只读节点挂载（readOnlySafe）
-          </label>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-primary"
-            disabled={!mcpId.trim() || !mcpCmd.trim()}
-            onClick={async () => {
-              try {
-                await rpc.call('tool.addMcp', {
-                  id: mcpId.trim(),
-                  command: mcpCmd.trim(),
-                  args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/u) : [],
-                  envNames: mcpEnvs.trim()
-                    ? mcpEnvs.split(',').map((s) => s.trim()).filter(Boolean)
-                    : [],
-                  readOnlySafe: mcpRoSafe,
-                });
-                setMcpId('');
-                setMcpCmd('');
-                setMcpArgs('');
-                setMcpEnvs('');
-                await reload();
-                onNotify('已注册受信任 MCP Server');
-              } catch (err) {
-                onNotify(err instanceof Error ? err.message : '注册 MCP 失败');
-              }
-            }}
-          >
-            注册 MCP
-          </button>
-        </div>
-        {mcps.length === 0 ? (
-          <div style={{ fontSize: 12, color: 'var(--text-t)' }}>暂无已注册的受信任 MCP Server。</div>
-        ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {mcps.map((m) => (
-              <div key={m.id} className="wb-step-row" style={{ marginBottom: 0 }}>
-                <div className="wb-step-main">
-                  <div>
-                    <strong style={{ fontSize: 12.5 }}>{m.id}</strong>{' '}
-                    <span className="wb-tb-tag">{m.readOnlySafe ? '只读安全' : '含写权限'}</span>{' '}
-                    <span className="wb-mono" style={{ fontSize: 11, color: 'var(--text-t)' }}>
+            <input
+              className="wb-input"
+              placeholder="启动命令（如 npx / uvx）"
+              aria-label="MCP 启动命令"
+              value={mcpCmd}
+              onChange={(e) => setMcpCmd(e.target.value)}
+            />
+            <input
+              className="wb-input"
+              placeholder="参数（空格分隔）"
+              aria-label="MCP 参数"
+              value={mcpArgs}
+              onChange={(e) => setMcpArgs(e.target.value)}
+            />
+            <input
+              className="wb-input"
+              placeholder="环境变量名（逗号分隔）"
+              aria-label="MCP 环境变量"
+              value={mcpEnvs}
+              onChange={(e) => setMcpEnvs(e.target.value)}
+            />
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
+            <label style={{ fontSize: 12, color: 'var(--text-s)', display: 'inline-flex', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={mcpRoSafe}
+                onChange={(e) => setMcpRoSafe(e.target.checked)}
+              />
+              允许只读节点使用
+            </label>
+            <button
+              type="button"
+              className="wb-btn wb-btn-xs wb-btn-primary"
+              disabled={busyAction || !mcpId.trim() || !mcpCmd.trim()}
+              onClick={async () => {
+                const authGen = authGenRef.current;
+                const pinnedToken = getRpcSessionToken();
+                setBusyAction(true);
+                try {
+                  await rpc.callWithOptions(
+                    'tool.addMcp',
+                    {
+                      id: mcpId.trim(),
+                      command: mcpCmd.trim(),
+                      args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/u) : [],
+                      envNames: mcpEnvs.trim()
+                        ? mcpEnvs.split(',').map((s) => s.trim()).filter(Boolean)
+                        : [],
+                      readOnlySafe: mcpRoSafe,
+                    },
+                    { token: pinnedToken },
+                  );
+                  if (authGen !== authGenRef.current) return;
+                  setMcpId('');
+                  setMcpCmd('');
+                  setMcpArgs('');
+                  setMcpEnvs('');
+                  await reload();
+                  if (authGen !== authGenRef.current) return;
+                  onNotify('已添加 MCP');
+                } catch (err) {
+                  if (authGen === authGenRef.current) {
+                    onNotify(err instanceof Error ? err.message : '添加失败');
+                  }
+                } finally {
+                  if (authGen === authGenRef.current) setBusyAction(false);
+                }
+              }}
+            >
+              添加
+            </button>
+          </div>
+          {mcps.length === 0 ? (
+            <div className="wb-empty-note">暂无 MCP</div>
+          ) : (
+            <div className="wb-flat-list">
+              {mcps.map((m) => (
+                <div key={m.id} className="wb-flat-row">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 13 }}>{m.id}</strong>
+                    <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
                       {m.command} {m.args.join(' ')}
+                    </span>
+                    <span style={{ fontSize: 11.5, color: 'var(--text-t)' }}>
+                      {m.readOnlySafe ? '只读' : '读写'}
                     </span>
                   </div>
                   <button
                     type="button"
                     className="wb-btn wb-btn-xs"
+                    disabled={busyAction}
                     onClick={async () => {
-                      await rpc.call('tool.removeMcp', { id: m.id });
-                      await reload();
-                      onNotify(`已移除 MCP '${m.id}'`);
+                      const authGen = authGenRef.current;
+                      const pinnedToken = getRpcSessionToken();
+                      setBusyAction(true);
+                      try {
+                        await rpc.callWithOptions('tool.removeMcp', { id: m.id }, { token: pinnedToken });
+                        if (authGen !== authGenRef.current) return;
+                        await reload();
+                        if (authGen !== authGenRef.current) return;
+                        onNotify(`已移除 ${m.id}`);
+                      } catch (err) {
+                        if (authGen === authGenRef.current) {
+                          onNotify(err instanceof Error ? err.message : '移除失败');
+                        }
+                      } finally {
+                        if (authGen === authGenRef.current) setBusyAction(false);
+                      }
                     }}
                   >
                     移除
                   </button>
                 </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {/* Escape Hatch & Hub Concurrency Settings */}
-      <div className="wb-card">
-        <strong style={{ fontSize: 13.5, display: 'block', marginBottom: 8 }}>
-          逃生舱（IDE / 终端接管）与并发设置
-        </strong>
-        <div className="wb-f-grid2">
-          <div>
-            <label style={{ fontSize: 11.5, color: 'var(--text-s)', display: 'block', marginBottom: 4 }}>
-              默认 IDE
-            </label>
-            <select
-              className="wb-select"
-              value={settings.idePreset ?? 'vscode'}
-              onChange={(e) =>
-                setSettings((s) => ({
-                  ...s,
-                  idePreset: e.target.value as 'vscode' | 'cursor' | 'zed' | 'antigravity' | 'custom',
-                }))
-              }
-            >
-              <option value="vscode">VS Code</option>
-              <option value="cursor">Cursor</option>
-              <option value="zed">Zed</option>
-              <option value="antigravity">Antigravity</option>
-            </select>
-          </div>
-          <div>
-            <label style={{ fontSize: 11.5, color: 'var(--text-s)', display: 'block', marginBottom: 4 }}>
-              默认终端
-            </label>
-            <select
-              className="wb-select"
-              value={settings.terminalPreset ?? 'terminal'}
-              onChange={(e) =>
-                setSettings((s) => ({
-                  ...s,
-                  terminalPreset: e.target.value as 'terminal' | 'iterm' | 'warp' | 'custom',
-                }))
-              }
-            >
-              <option value="terminal">macOS Terminal</option>
-              <option value="iterm">iTerm2</option>
-              <option value="warp">Warp</option>
-            </select>
-          </div>
-          <div>
-            <label style={{ fontSize: 11.5, color: 'var(--text-s)', display: 'block', marginBottom: 4 }}>
-              远程 SSH Host Alias（可选，用于生成 vscode-remote 链接）
-            </label>
-            <input
-              className="wb-input"
-              placeholder="如 mac-studio-home"
-              value={settings.sshHostAlias ?? ''}
-              onChange={(e) => setSettings((s) => ({ ...s, sshHostAlias: e.target.value }))}
-            />
-          </div>
-          <div>
-            <label style={{ fontSize: 11.5, color: 'var(--text-s)', display: 'block', marginBottom: 4 }}>
-              DAG 最大并行节点数
-            </label>
-            <input
-              className="wb-input"
-              type="number"
-              min={1}
-              max={8}
-              value={settings.maxHubConcurrency ?? 4}
-              onChange={(e) =>
-                setSettings((s) => ({ ...s, maxHubConcurrency: Number(e.target.value) || 4 }))
-              }
-            />
-          </div>
+              ))}
+            </div>
+          )}
         </div>
-        <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 10 }}>
-          <button
-            type="button"
-            className="wb-btn wb-btn-xs wb-btn-primary"
-            onClick={async () => {
-              try {
-                // MF-02: Only submit escape-hatch & concurrency fields owned by this panel (NEVER touch larkProfile/larkAutoStart!)
-                await rpc.call('hub.updateSettings', {
-                  idePreset: settings.idePreset,
-                  terminalPreset: settings.terminalPreset,
-                  sshHostAlias: settings.sshHostAlias ?? '',
-                  maxHubConcurrency: settings.maxHubConcurrency ?? 4,
-                });
-                onNotify('已保存逃生舱与并发设置');
-              } catch (err) {
-                onNotify(err instanceof Error ? err.message : '保存设置失败');
-              }
-            }}
+      ) : (
+        <div className="wb-card">
+          <div className="wb-section-head">
+            <span className="wb-section-title">跨设备 CLI 工具</span>
+            {syncInSync !== null ? (
+              <span className={syncInSync ? 'wb-badge wb-badge-ok' : 'wb-badge-warn'}>
+                {syncInSync ? '本机已对齐' : `缺 ${missingCliCount} 项`}
+              </span>
+            ) : null}
+          </div>
+          <div className="wb-grid-4-act">
+            <input
+              className="wb-input"
+              placeholder="ID（如 ripgrep）"
+              aria-label="CLI 工具 ID"
+              value={newToolId}
+              onChange={(e) => setNewToolId(e.target.value)}
+            />
+            <input
+              className="wb-input"
+              placeholder="命令名（如 rg）"
+              aria-label="CLI 命令名"
+              value={newToolBin}
+              onChange={(e) => setNewToolBin(e.target.value)}
+            />
+            <select
+              className="wb-select"
+              aria-label="包管理器"
+              value={newToolPm}
+              onChange={(e) => setNewToolPm(e.target.value as typeof newToolPm)}
+            >
+              <option value="brew">brew</option>
+              <option value="apt">apt</option>
+              <option value="winget">winget</option>
+              <option value="npm">npm</option>
+              <option value="cargo">cargo</option>
+              <option value="manual">manual</option>
+            </select>
+            <input
+              className="wb-input"
+              placeholder="包名"
+              aria-label="CLI 包名"
+              value={newToolPkg}
+              onChange={(e) => setNewToolPkg(e.target.value)}
+            />
+            <button
+              type="button"
+              className="wb-btn wb-btn-xs wb-btn-primary"
+              disabled={busyAction || !newToolId.trim()}
+              onClick={async () => {
+                const authGen = authGenRef.current;
+                const pinnedToken = getRpcSessionToken();
+                setBusyAction(true);
+                try {
+                  await rpc.callWithOptions(
+                    'tool.addCli',
+                    {
+                      id: newToolId.trim(),
+                      binary: newToolBin.trim() || newToolId.trim(),
+                      packageManager: newToolPm,
+                      packageName: newToolPkg.trim() || newToolId.trim(),
+                    },
+                    { token: pinnedToken },
+                  );
+                  if (authGen !== authGenRef.current) return;
+                  setNewToolId('');
+                  setNewToolBin('');
+                  setNewToolPkg('');
+                  await reload();
+                  if (authGen !== authGenRef.current) return;
+                  onNotify('已添加 CLI 工具');
+                } catch (err) {
+                  if (authGen === authGenRef.current) {
+                    onNotify(err instanceof Error ? err.message : '添加失败');
+                  }
+                } finally {
+                  if (authGen === authGenRef.current) setBusyAction(false);
+                }
+              }}
+            >
+              添加
+            </button>
+          </div>
+          {cliTools.length === 0 ? (
+            <div className="wb-empty-note">暂无 CLI 工具</div>
+          ) : (
+            <div className="wb-flat-list">
+              {cliTools.map((t) => (
+                <div key={t.id} className="wb-flat-row">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <strong style={{ fontSize: 13 }}>{t.id}</strong>
+                    <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
+                      {t.binary} · {t.packageManager}:{t.packageName}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs wb-btn-danger"
+                    disabled={busyAction}
+                    onClick={async () => {
+                      const authGen = authGenRef.current;
+                      const pinnedToken = getRpcSessionToken();
+                      setBusyAction(true);
+                      try {
+                        await rpc.callWithOptions('tool.removeCli', { id: t.id }, { token: pinnedToken });
+                        if (authGen !== authGenRef.current) return;
+                        await reload();
+                        if (authGen !== authGenRef.current) return;
+                        onNotify(`已移除 ${t.id}`);
+                      } catch (err) {
+                        if (authGen === authGenRef.current) {
+                          onNotify(err instanceof Error ? err.message : '移除失败');
+                        }
+                      } finally {
+                        if (authGen === authGenRef.current) setBusyAction(false);
+                      }
+                    }}
+                  >
+                    移除
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function WorkspaceRuntimeSettings({ onNotify }: { onNotify: (msg: string) => void }) {
+  const [settings, setSettings] = useState<{
+    idePreset?: 'vscode' | 'cursor' | 'zed' | 'antigravity' | 'custom';
+    terminalPreset?: 'terminal' | 'iterm' | 'warp' | 'custom';
+    sshHostAlias?: string;
+    maxHubConcurrency?: number;
+  }>({});
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    void rpc
+      .call('hub.getSettings')
+      .then((res) => setSettings(res.settings as typeof settings))
+      .catch(() => {});
+  }, []);
+
+  return (
+    <div className="wb-section">
+      <div className="wb-section-head">
+        <span className="wb-section-title">本地打开与并发</span>
+        <button
+          type="button"
+          className="wb-btn wb-btn-xs wb-btn-primary"
+          disabled={saving}
+          onClick={async () => {
+            setSaving(true);
+            try {
+              // MF-02: Only submit escape-hatch & concurrency fields owned by this panel
+              await rpc.call('hub.updateSettings', {
+                idePreset: settings.idePreset,
+                terminalPreset: settings.terminalPreset,
+                sshHostAlias: settings.sshHostAlias ?? '',
+                maxHubConcurrency: settings.maxHubConcurrency ?? 4,
+              });
+              onNotify('已保存');
+            } catch (err) {
+              onNotify(err instanceof Error ? err.message : '保存失败');
+            } finally {
+              setSaving(false);
+            }
+          }}
+        >
+          {saving ? '保存中…' : '保存'}
+        </button>
+      </div>
+      <div className="wb-f-grid2">
+        <div className="wb-f-grp">
+          <label htmlFor="pref-ide">默认 IDE</label>
+          <select
+            id="pref-ide"
+            className="wb-select"
+            value={settings.idePreset ?? 'vscode'}
+            onChange={(e) =>
+              setSettings((s) => ({
+                ...s,
+                idePreset: e.target.value as 'vscode' | 'cursor' | 'zed' | 'antigravity' | 'custom',
+              }))
+            }
           >
-            保存设置
-          </button>
+            <option value="vscode">VS Code</option>
+            <option value="cursor">Cursor</option>
+            <option value="zed">Zed</option>
+            <option value="antigravity">Antigravity</option>
+          </select>
+        </div>
+        <div className="wb-f-grp">
+          <label htmlFor="pref-terminal">默认终端</label>
+          <select
+            id="pref-terminal"
+            className="wb-select"
+            value={settings.terminalPreset ?? 'terminal'}
+            onChange={(e) =>
+              setSettings((s) => ({
+                ...s,
+                terminalPreset: e.target.value as 'terminal' | 'iterm' | 'warp' | 'custom',
+              }))
+            }
+          >
+            <option value="terminal">macOS Terminal</option>
+            <option value="iterm">iTerm2</option>
+            <option value="warp">Warp</option>
+          </select>
+        </div>
+        <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+          <label htmlFor="pref-ssh">SSH 别名</label>
+          <input
+            id="pref-ssh"
+            className="wb-input"
+            placeholder="可选，如 mac-studio"
+            value={settings.sshHostAlias ?? ''}
+            onChange={(e) => setSettings((s) => ({ ...s, sshHostAlias: e.target.value }))}
+          />
+        </div>
+        <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+          <label htmlFor="pref-concurrency">最大并行数</label>
+          <input
+            id="pref-concurrency"
+            className="wb-input"
+            type="number"
+            min={1}
+            max={8}
+            value={settings.maxHubConcurrency ?? 4}
+            onChange={(e) =>
+              setSettings((s) => ({ ...s, maxHubConcurrency: Number(e.target.value) || 4 }))
+            }
+          />
         </div>
       </div>
     </div>
   );
 }
 
+const SCOPE_LABELS: Record<'read' | 'operate' | 'approve' | 'admin', string> = {
+  read: '只读',
+  operate: '执行',
+  approve: '审批',
+  admin: '管理',
+};
+
 export function TokensSettingsPanel({
   projects,
+  onChanged,
   onNotify,
 }: {
   projects: HubProjectItem[];
+  onChanged?: () => Promise<void> | void;
   onNotify: (msg: string) => void;
 }) {
   const [principals, setPrincipals] = useState<
@@ -566,56 +826,67 @@ export function TokensSettingsPanel({
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }} data-testid="tokens-settings-panel">
-      <div className="wb-card">
-        <strong style={{ fontSize: 13.5, display: 'block', marginBottom: 8 }}>
-          签发分级可吊销访问令牌
-        </strong>
-        <div className="wb-f-grid2" style={{ marginBottom: 8 }}>
-          <input
-            className="wb-input"
-            placeholder="令牌用途名称（如 手机端只读 / 审批设备）"
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
-          />
-          <select
-            className="wb-select"
-            value={projectScope}
-            onChange={(e) => setProjectScope(e.target.value)}
-          >
-            <option value="*">全部 Hub 项目 (*)</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                仅限项目：{p.name}
-              </option>
-            ))}
-          </select>
+    <div className="wb-card" data-testid="tokens-settings-panel">
+      <div className="wb-section">
+        <div className="wb-section-head">
+          <span className="wb-section-title">新建令牌</span>
         </div>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-          <div style={{ display: 'flex', gap: 10, fontSize: 12 }}>
+        <div className="wb-f-grid2">
+          <div className="wb-f-grp">
+            <label htmlFor="tok-label">名称</label>
+            <input
+              id="tok-label"
+              className="wb-input"
+              placeholder="如：手机只读 / 飞书审批"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+            />
+          </div>
+          <div className="wb-f-grp">
+            <label htmlFor="tok-project">项目范围</label>
+            <select
+              id="tok-project"
+              className="wb-select"
+              value={projectScope}
+              onChange={(e) => setProjectScope(e.target.value)}
+            >
+              <option value="*">全部项目</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+          <div style={{ display: 'flex', gap: 12, fontSize: 12.5 }}>
             {(['read', 'operate', 'approve', 'admin'] as const).map((s) => (
-              <label key={s} style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <label key={s} style={{ display: 'inline-flex', alignItems: 'center', gap: 4, cursor: 'pointer' }}>
                 <input
                   type="checkbox"
                   checked={scopes.includes(s)}
                   onChange={() => toggleScope(s)}
                 />
-                {s}
+                {SCOPE_LABELS[s]}
               </label>
             ))}
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <input
-              className="wb-input"
-              style={{ width: 72 }}
-              type="number"
-              min={1}
-              max={90}
-              value={ttlDays}
-              onChange={(e) => setTtlDays(Number(e.target.value) || 30)}
-              aria-label="有效期天数"
-            />
-            <span style={{ fontSize: 12, color: 'var(--text-t)' }}>天</span>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--text-s)' }}>
+              <span>有效期</span>
+              <input
+                className="wb-input"
+                style={{ width: 64 }}
+                type="number"
+                min={1}
+                max={90}
+                value={ttlDays}
+                onChange={(e) => setTtlDays(Number(e.target.value) || 30)}
+                aria-label="有效期天数"
+              />
+              <span>天</span>
+            </label>
             <button
               type="button"
               className="wb-btn wb-btn-xs wb-btn-primary"
@@ -633,7 +904,8 @@ export function TokensSettingsPanel({
                   setNewToken(res.plaintextToken);
                   setLabel('');
                   await reload();
-                  onNotify('已签发新令牌（明文仅显示一次）');
+                  await onChanged?.();
+                  onNotify('已签发令牌（仅显示一次）');
                 } catch (err) {
                   if (reqGen === tokSeqRef.current) {
                     onNotify(err instanceof Error ? err.message : '签发令牌失败');
@@ -641,23 +913,23 @@ export function TokensSettingsPanel({
                 }
               }}
             >
-              签发令牌
+              签发
             </button>
           </div>
         </div>
 
         {newToken ? (
-          <div className="wb-action-strip" style={{ marginTop: 10 }} data-testid="issued-token-banner">
+          <div className="wb-action-strip indigo" style={{ marginLeft: 0, marginTop: 10 }} data-testid="issued-token-banner">
             <div className="wb-as-row">
               <span className="wb-mono" style={{ fontSize: 11.5, wordBreak: 'break-all' }}>
                 {newToken}
               </span>
               <button
                 type="button"
-                className="wb-btn wb-btn-xs wb-btn-primary"
+                className="wb-btn wb-btn-xs"
                 onClick={() => {
                   void navigator.clipboard?.writeText(newToken);
-                  onNotify('已复制新令牌');
+                  onNotify('已复制令牌');
                 }}
               >
                 复制
@@ -667,40 +939,42 @@ export function TokensSettingsPanel({
         ) : null}
       </div>
 
-      <div className="wb-card">
-        <strong style={{ fontSize: 13.5, display: 'block', marginBottom: 8 }}>
-          有效令牌主体 ({principals.length})
-        </strong>
+      <div className="wb-section">
+        <div className="wb-section-head">
+          <span className="wb-section-title">有效令牌 ({principals.length})</span>
+        </div>
         {principals.length === 0 ? (
-          <div style={{ fontSize: 12, color: 'var(--text-t)' }}>暂无活跃令牌。</div>
+          <div className="wb-empty-note">暂无令牌</div>
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          <div className="wb-flat-list">
             {principals.map((p) => (
-              <div key={p.id} className="wb-step-row" style={{ marginBottom: 0 }}>
-                <div className="wb-step-main">
-                  <div>
-                    <strong style={{ fontSize: 12.5 }}>{p.label}</strong>{' '}
-                    <span className="wb-tb-tag">{p.kind}</span>{' '}
-                    <span className="wb-mono" style={{ fontSize: 11, color: 'var(--text-t)' }}>
-                      [{p.scopes.join(', ')}] · projects={p.projectIds.join(',')} · 到期 {p.expiresAt.slice(0, 10)}
-                    </span>
+              <div key={p.id} className="wb-flat-row">
+                <div>
+                  <strong style={{ fontSize: 13 }}>{p.label}</strong>
+                  <div style={{ fontSize: 11.5, color: 'var(--text-t)', marginTop: 2 }}>
+                    {p.scopes.map((sc) => SCOPE_LABELS[sc as keyof typeof SCOPE_LABELS] ?? sc).join(' / ')}
+                    {' · '}
+                    {p.projectIds.includes('*') ? '全部项目' : `${p.projectIds.length} 个项目`}
+                    {' · '}
+                    <span className="wb-mono">至 {p.expiresAt.slice(0, 10)}</span>
                   </div>
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs"
-                    onClick={async () => {
-                      try {
-                        await rpc.call('token.revoke', { principalId: p.id });
-                        await reload();
-                        onNotify(`已吊销令牌「${p.label}」`);
-                      } catch (err) {
-                        onNotify(err instanceof Error ? err.message : '吊销失败');
-                      }
-                    }}
-                  >
-                    吊销
-                  </button>
                 </div>
+                <button
+                  type="button"
+                  className="wb-btn wb-btn-xs wb-btn-danger"
+                  onClick={async () => {
+                    try {
+                      await rpc.call('token.revoke', { principalId: p.id });
+                      await reload();
+                      await onChanged?.();
+                      onNotify(`已吊销「${p.label}」`);
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : '吊销失败');
+                    }
+                  }}
+                >
+                  吊销
+                </button>
               </div>
             ))}
           </div>

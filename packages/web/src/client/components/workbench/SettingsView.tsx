@@ -13,12 +13,16 @@ import { AgentIcon, WbIcons } from './AgentIcon.js';
 import {
   CircuitBreakerBanner,
   ToolsSettingsPanel,
-  TokensSettingsPanel,
+  WorkspaceRuntimeSettings,
   type HubProjectItem,
 } from './HubPanels.js';
 import { AnywhereSettingsPanel } from './AnywherePanels.js';
 import { WorkersSettingsPanel } from './WorkersPanel.js';
-import { EcosystemSettingsPanel } from './EcosystemPanel.js';
+import {
+  AcpAgentsSection,
+  EcosystemSettingsPanel,
+  type GovernanceSection,
+} from './EcosystemPanel.js';
 
 type DiscoveredAgent = z.infer<typeof discoveredAgentSchema>;
 type AgentSnapshot = z.infer<typeof agentDiscoverySnapshotSchema>;
@@ -27,7 +31,7 @@ type WorkflowRecord = z.infer<typeof linearWorkflowRecordSchema>;
 type WorkflowNode = z.infer<typeof linearWorkflowNodeSchema>;
 type WorkbenchPrefs = z.infer<typeof workbenchPreferencesSchema>;
 
-export type SettingsTab = 'workflows' | 'roles' | 'agents' | 'tools' | 'tokens' | 'anywhere' | 'workers' | 'ecosystem';
+export type SettingsTab = 'workflows' | 'roles' | 'agents' | 'anywhere' | 'workers';
 
 function isExecutableAgent(agent: DiscoveredAgent | undefined): boolean {
   return Boolean(agent && agent.status === 'ready' && agent.executable !== false);
@@ -108,6 +112,7 @@ export function reconcileWorkflowDraft(
 
 export function SettingsView({
   tab,
+  initialSubTab,
   onTabChange,
   agentsSnapshot,
   roles,
@@ -121,6 +126,7 @@ export function SettingsView({
   onNotify,
 }: {
   tab: SettingsTab;
+  initialSubTab?: string;
   onTabChange: (t: SettingsTab) => void;
   agentsSnapshot: AgentSnapshot | null;
   roles: RoleRecord[];
@@ -143,6 +149,22 @@ export function SettingsView({
     [roles],
   );
 
+  // ── Sub-tab state for consolidated tabs ──
+  const [envSubTab, setEnvSubTab] = useState<'env' | 'tools'>(
+    initialSubTab === 'tools' ? 'tools' : 'env',
+  );
+  const [nodeGovSubTab, setNodeGovSubTab] = useState<'workers' | GovernanceSection>(
+    initialSubTab === 'rbac' ? 'rbac' : 'workers',
+  );
+
+  useEffect(() => {
+    if (tab === 'agents') {
+      setEnvSubTab(initialSubTab === 'tools' ? 'tools' : 'env');
+    } else if (tab === 'workers') {
+      setNodeGovSubTab(initialSubTab === 'rbac' ? 'rbac' : 'workers');
+    }
+  }, [tab, initialSubTab]);
+
   // ── Workflow editor state ──
   const [selectedWfId, setSelectedWfId] = useState<string>(workflows[0]?.id ?? '');
   const [wfDraft, setWfDraft] = useState<WorkflowDraft | null>(null);
@@ -160,10 +182,17 @@ export function SettingsView({
     setWfDraft(reconcileWorkflowDraft(workflows, selectedWfId));
   }, [selectedWfId, workflows]);
 
-  // ── Role editor drafts (preserved across width/theme toggles & refreshes) ──
+  // ── Role master-detail editor drafts (preserved across width/theme toggles & refreshes) ──
+  const [selectedRoleId, setSelectedRoleId] = useState<string>(roles[0]?.id ?? '');
   const [roleDrafts, setRoleDrafts] = useState<Record<string, RoleDraft>>({});
   const [savingRoleId, setSavingRoleId] = useState<string | null>(null);
   const [refreshingAgents, setRefreshingAgents] = useState(false);
+
+  useEffect(() => {
+    if (!roles.some((r) => r.id === selectedRoleId)) {
+      setSelectedRoleId(roles[0]?.id ?? '');
+    }
+  }, [roles, selectedRoleId]);
 
   useEffect(() => {
     setRoleDrafts((prev) => {
@@ -335,6 +364,7 @@ export function SettingsView({
         systemPrompt: '# 自定义角色\n请根据输入上下文完成本节点任务并输出结构化结论。',
       });
       await onReloadCatalog();
+      setSelectedRoleId(newId);
       onNotify(`已新建角色 ${newId}`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '新建角色失败');
@@ -345,6 +375,7 @@ export function SettingsView({
     try {
       const res = await rpc.call('role.duplicate', { sourceId });
       await onReloadCatalog();
+      setSelectedRoleId(res.role.id);
       onNotify(`已复制角色「${res.role.name}」`);
     } catch (err) {
       onNotify(err instanceof Error ? err.message : '复制角色失败');
@@ -526,6 +557,7 @@ export function SettingsView({
   }
 
   const activeWfRecord = workflows.find((w) => w.id === selectedWfId) ?? null;
+  const activeRoleRecord = roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
 
   return (
     <>
@@ -537,7 +569,7 @@ export function SettingsView({
           className={`wb-s-tab ${tab === 'workflows' ? 'active' : ''}`}
           onClick={() => onTabChange('workflows')}
         >
-          工作流模板
+          工作流
         </button>
         <button
           type="button"
@@ -546,7 +578,7 @@ export function SettingsView({
           className={`wb-s-tab ${tab === 'roles' ? 'active' : ''}`}
           onClick={() => onTabChange('roles')}
         >
-          角色管理
+          角色
         </button>
         <button
           type="button"
@@ -555,25 +587,7 @@ export function SettingsView({
           className={`wb-s-tab ${tab === 'agents' ? 'active' : ''}`}
           onClick={() => onTabChange('agents')}
         >
-          Agent 与上下文
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'tools'}
-          className={`wb-s-tab ${tab === 'tools' ? 'active' : ''}`}
-          onClick={() => onTabChange('tools')}
-        >
-          工具与逃生舱
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'tokens'}
-          className={`wb-s-tab ${tab === 'tokens' ? 'active' : ''}`}
-          onClick={() => onTabChange('tokens')}
-        >
-          访问令牌
+          环境与工具
         </button>
         <button
           type="button"
@@ -582,7 +596,7 @@ export function SettingsView({
           className={`wb-s-tab ${tab === 'anywhere' ? 'active' : ''}`}
           onClick={() => onTabChange('anywhere')}
         >
-          设备与 IM
+          远程与 IM
         </button>
         <button
           type="button"
@@ -591,16 +605,7 @@ export function SettingsView({
           className={`wb-s-tab ${tab === 'workers' ? 'active' : ''}`}
           onClick={() => onTabChange('workers')}
         >
-          执行节点
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'ecosystem'}
-          className={`wb-s-tab ${tab === 'ecosystem' ? 'active' : ''}`}
-          onClick={() => onTabChange('ecosystem')}
-        >
-          生态与治理
+          节点与治理
         </button>
       </div>
 
@@ -609,14 +614,14 @@ export function SettingsView({
           {/* ── Tab 1: Workflow Templates ── */}
           {tab === 'workflows' ? (
             <div className="wb-wf-grid">
-              <div className="wb-card" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 4 }}>
+              <div className="wb-card" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
                   <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-t)' }}>
                     模板 ({workflows.length})
                   </span>
                   <button
                     type="button"
-                    className="wb-btn wb-btn-xs wb-btn-primary"
+                    className="wb-btn wb-btn-xs"
                     onClick={() => void handleCreateWorkflow()}
                   >
                     {WbIcons.plus} 新建
@@ -633,8 +638,8 @@ export function SettingsView({
                       <span className="wb-ti-title">{wf.name}</span>
                     </div>
                     <div className="wb-ti-row2" style={{ paddingLeft: 0 }}>
-                      <span>{wf.nodes.length} 节点</span>
-                      <span>{wf.builtIn ? (wf.overridden ? '内置·已改' : '内置') : '自定义'}</span>
+                      <span>{wf.nodes.length} 步</span>
+                      <span>{wf.builtIn ? (wf.overridden ? '已改' : '内置') : '自定义'}</span>
                     </div>
                   </button>
                 ))}
@@ -642,7 +647,7 @@ export function SettingsView({
 
               {wfDraft ? (
                 <div className="wb-card" data-testid="workflow-editor">
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 12, flexWrap: 'wrap' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
                     <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
                       {wfDraft.id}
                     </span>
@@ -666,7 +671,7 @@ export function SettingsView({
                       {activeWfRecord && !activeWfRecord.builtIn ? (
                         <button
                           type="button"
-                          className="wb-btn wb-btn-xs"
+                          className="wb-btn wb-btn-xs wb-btn-danger"
                           onClick={() => void handleDeleteWorkflow(wfDraft.id)}
                         >
                           {WbIcons.trash} 删除
@@ -685,7 +690,7 @@ export function SettingsView({
 
                   <div className="wb-f-grid2">
                     <div className="wb-f-grp">
-                      <label htmlFor="wf-name-input">模板名称</label>
+                      <label htmlFor="wf-name-input">名称</label>
                       <input
                         id="wf-name-input"
                         className="wb-input"
@@ -704,38 +709,36 @@ export function SettingsView({
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', margin: '10px 0 8px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', margin: '12px 0 4px' }}>
                     <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-t)' }}>
-                      执行节点 ({wfDraft.nodes.length})
+                      步骤 ({wfDraft.nodes.length})
                     </span>
                     <button type="button" className="wb-btn wb-btn-xs" onClick={addWfNode}>
-                      {WbIcons.plus} 添加节点
+                      {WbIcons.plus} 添加步骤
                     </button>
                   </div>
 
-                  {wfDraft.nodes.map((node, idx) => {
-                    const role = roleById.get(node.role);
-                    const driver =
-                      role?.driver || readyFallbackAgent?.id || 'claude-code';
-                    const agent = agentById.get(driver);
-                    const models = getModelsForAgent(agent, node.overrideModel ?? '');
-                    const effModel = node.overrideModel || role?.model || models[0] || 'default';
-                    const efforts = getEffortsForAgent(agent, effModel, node.overrideEffort ?? '');
-                    const advOpen = Boolean(openAdvNodeIds[node.id]);
+                  <div className="wb-flat-list">
+                    {wfDraft.nodes.map((node, idx) => {
+                      const role = roleById.get(node.role);
+                      const driver = role?.driver || readyFallbackAgent?.id || 'claude-code';
+                      const agent = agentById.get(driver);
+                      const models = getModelsForAgent(agent, node.overrideModel ?? '');
+                      const effModel = node.overrideModel || role?.model || models[0] || 'default';
+                      const efforts = getEffortsForAgent(agent, effModel, node.overrideEffort ?? '');
+                      const advOpen = Boolean(openAdvNodeIds[node.id]);
 
-                    return (
-                      <div key={node.id} className="wb-step-row">
-                        <div className="wb-step-main">
-                          <div className="wb-step-left" style={{ flex: 1 }}>
+                      return (
+                        <div key={node.id} className="wb-flat-row-col">
+                          <div className="wb-wf-step-line">
                             <span className="wb-step-idx">{idx + 1}</span>
                             <input
                               className="wb-input"
-                              style={{ maxWidth: 160 }}
                               value={node.name}
                               aria-label={`节点 ${idx + 1} 名称`}
                               onChange={(e) => updateWfNode(idx, { name: e.target.value })}
                             />
-                            <div className="wb-select-with-icon" style={{ minWidth: 135 }}>
+                            <div className="wb-select-with-icon">
                               <AgentIcon agentId={driver} size="sm" />
                               <select
                                 className="wb-select"
@@ -751,15 +754,14 @@ export function SettingsView({
                               >
                                 {roles.map((r) => (
                                   <option key={r.id} value={r.id}>
-                                    {r.name} ({r.id})
+                                    {r.name}
                                   </option>
                                 ))}
                               </select>
                             </div>
                             <input
                               className="wb-input wb-mono"
-                              style={{ maxWidth: 140 }}
-                              placeholder="产物文件，如 draft.md"
+                              placeholder="产物文件"
                               value={node.expectedDoc ?? ''}
                               aria-label={`节点 ${idx + 1} 期望文档`}
                               onChange={(e) =>
@@ -768,189 +770,242 @@ export function SettingsView({
                                 })
                               }
                             />
-                          </div>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: 3 }}>
-                            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, color: 'var(--text-s)', marginRight: 4, cursor: 'pointer' }}>
-                              <input
-                                type="checkbox"
-                                checked={Boolean(node.confirmAfter)}
-                                onChange={(e) =>
-                                  updateWfNode(idx, { confirmAfter: e.target.checked })
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 3, justifyContent: 'flex-end' }}>
+                              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, color: 'var(--text-s)', marginRight: 4, cursor: 'pointer' }}>
+                                <input
+                                  type="checkbox"
+                                  checked={Boolean(node.confirmAfter)}
+                                  onChange={(e) =>
+                                    updateWfNode(idx, { confirmAfter: e.target.checked })
+                                  }
+                                />
+                                确认点
+                              </label>
+                              <button
+                                type="button"
+                                className={`wb-icon-btn wb-icon-btn-sm ${advOpen ? 'active' : ''}`}
+                                onClick={() =>
+                                  setOpenAdvNodeIds((prev) => ({
+                                    ...prev,
+                                    [node.id]: !prev[node.id],
+                                  }))
                                 }
-                              />
-                              确认点
-                            </label>
-                            <button
-                              type="button"
-                              className={`wb-icon-btn wb-icon-btn-sm ${advOpen ? 'active' : ''}`}
-                              onClick={() =>
-                                setOpenAdvNodeIds((prev) => ({
-                                  ...prev,
-                                  [node.id]: !prev[node.id],
-                                }))
-                              }
-                              title="高级覆写（模型 / Effort / 上下文）"
-                              aria-label={`节点 ${idx + 1} 高级设置`}
-                            >
-                              {WbIcons.sliders}
-                            </button>
-                            <button
-                              type="button"
-                              className="wb-icon-btn wb-icon-btn-sm"
-                              disabled={idx === 0}
-                              onClick={() => moveWfNode(idx, -1)}
-                              title="上移"
-                              aria-label="上移节点"
-                            >
-                              {WbIcons.up}
-                            </button>
-                            <button
-                              type="button"
-                              className="wb-icon-btn wb-icon-btn-sm"
-                              disabled={idx === wfDraft.nodes.length - 1}
-                              onClick={() => moveWfNode(idx, 1)}
-                              title="下移"
-                              aria-label="下移节点"
-                            >
-                              {WbIcons.down}
-                            </button>
-                            <button
-                              type="button"
-                              className="wb-icon-btn wb-icon-btn-sm danger"
-                              disabled={wfDraft.nodes.length <= 1}
-                              onClick={() => removeWfNode(idx)}
-                              title="删除节点"
-                              aria-label="删除节点"
-                            >
-                              {WbIcons.trash}
-                            </button>
+                                title="模型与上下文覆写"
+                                aria-label={`节点 ${idx + 1} 高级设置`}
+                              >
+                                {WbIcons.sliders}
+                              </button>
+                              <button
+                                type="button"
+                                className="wb-icon-btn wb-icon-btn-sm"
+                                disabled={idx === 0}
+                                onClick={() => moveWfNode(idx, -1)}
+                                title="上移"
+                                aria-label="上移节点"
+                              >
+                                {WbIcons.up}
+                              </button>
+                              <button
+                                type="button"
+                                className="wb-icon-btn wb-icon-btn-sm"
+                                disabled={idx === wfDraft.nodes.length - 1}
+                                onClick={() => moveWfNode(idx, 1)}
+                                title="下移"
+                                aria-label="下移节点"
+                              >
+                                {WbIcons.down}
+                              </button>
+                              <button
+                                type="button"
+                                className="wb-icon-btn wb-icon-btn-sm danger"
+                                disabled={wfDraft.nodes.length <= 1}
+                                onClick={() => removeWfNode(idx)}
+                                title="删除"
+                                aria-label="删除节点"
+                              >
+                                {WbIcons.trash}
+                              </button>
+                            </div>
                           </div>
-                        </div>
 
-                        {advOpen ? (
-                          <div className="wb-adv-grid">
-                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
-                              <label>覆写模型（默认 {role?.model ?? '-'}）</label>
-                              <select
-                                className="wb-select"
-                                value={node.overrideModel ?? ''}
-                                onChange={(e) =>
-                                  updateWfNode(idx, {
-                                    overrideModel: e.target.value || undefined,
-                                  })
-                                }
-                              >
-                                <option value="">跟随角色默认</option>
-                                {models.map((m) => (
-                                  <option key={m} value={m}>
-                                    {m}
-                                  </option>
-                                ))}
-                              </select>
+                          {advOpen ? (
+                            <div className="wb-adv-grid">
+                              <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                                <label>模型</label>
+                                <select
+                                  className="wb-select"
+                                  value={node.overrideModel ?? ''}
+                                  onChange={(e) =>
+                                    updateWfNode(idx, {
+                                      overrideModel: e.target.value || undefined,
+                                    })
+                                  }
+                                >
+                                  <option value="">跟随角色</option>
+                                  {models.map((m) => (
+                                    <option key={m} value={m}>
+                                      {m}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                                <label>Effort</label>
+                                <select
+                                  className="wb-select"
+                                  value={node.overrideEffort ?? ''}
+                                  onChange={(e) =>
+                                    updateWfNode(idx, {
+                                      overrideEffort: e.target.value || undefined,
+                                    })
+                                  }
+                                >
+                                  <option value="">跟随角色</option>
+                                  {efforts.map((ef) => (
+                                    <option key={ef} value={ef}>
+                                      {ef}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                              <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                                <label>上下文</label>
+                                <select
+                                  className="wb-select"
+                                  value={node.contextMode ?? 'auto'}
+                                  onChange={(e) =>
+                                    updateWfNode(idx, {
+                                      contextMode: e.target.value as WorkflowNode['contextMode'],
+                                    })
+                                  }
+                                >
+                                  <option value="auto">自动</option>
+                                  <option value="reuse">同角色续接</option>
+                                  <option value="isolated">独立隔离</option>
+                                  <option value="full">全量文档</option>
+                                </select>
+                              </div>
                             </div>
-                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
-                              <label>覆写 Effort（默认 {role?.effort ?? '-'}）</label>
-                              <select
-                                className="wb-select"
-                                value={node.overrideEffort ?? ''}
-                                onChange={(e) =>
-                                  updateWfNode(idx, {
-                                    overrideEffort: e.target.value || undefined,
-                                  })
-                                }
-                              >
-                                <option value="">跟随角色默认</option>
-                                {efforts.map((ef) => (
-                                  <option key={ef} value={ef}>
-                                    {ef}
-                                  </option>
-                                ))}
-                              </select>
-                            </div>
-                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
-                              <label>上下文策略</label>
-                              <select
-                                className="wb-select"
-                                value={node.contextMode ?? 'auto'}
-                                onChange={(e) =>
-                                  updateWfNode(idx, {
-                                    contextMode: e.target.value as WorkflowNode['contextMode'],
-                                  })
-                                }
-                              >
-                                <option value="auto">auto（自动）</option>
-                                <option value="reuse">reuse（同角色续接）</option>
-                                <option value="isolated">isolated（独立隔离）</option>
-                                <option value="full">full（全量固化文档）</option>
-                              </select>
-                            </div>
-                          </div>
-                        ) : null}
-                      </div>
-                    );
-                  })}
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
                 </div>
               ) : null}
             </div>
           ) : null}
 
-          {/* ── Tab 2: Roles ── */}
+          {/* ── Tab 2: Roles (Clean Master-Detail — zero 7-blue-button wall!) ── */}
           {tab === 'roles' ? (
-            <>
-              <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12, gap: 8, flexWrap: 'wrap' }}>
-                <div style={{ fontSize: 12, color: 'var(--text-t)' }}>
-                  本机 Agent 探测时间：{agentsSnapshot?.probedAt ? new Date(agentsSnapshot.probedAt).toLocaleTimeString() : '—'}
+            <div className="wb-wf-grid">
+              <div className="wb-card" style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6, gap: 4 }}>
+                  <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-t)' }}>
+                    角色 ({roles.length})
+                  </span>
+                  <div style={{ display: 'flex', gap: 4 }}>
+                    <button
+                      type="button"
+                      className="wb-icon-btn wb-icon-btn-sm"
+                      disabled={refreshingAgents}
+                      onClick={() => void handleRefreshAgentsClick()}
+                      title="刷新 Agent"
+                      aria-label="刷新 Agent"
+                    >
+                      {WbIcons.reuse}
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-btn wb-btn-xs"
+                      onClick={() => void handleCreateRole()}
+                    >
+                      {WbIcons.plus} 新建
+                    </button>
+                  </div>
                 </div>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs"
-                    disabled={refreshingAgents}
-                    onClick={() => void handleRefreshAgentsClick()}
-                  >
-                    {WbIcons.reuse} {refreshingAgents ? '探测中…' : '刷新 Agent'}
-                  </button>
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs wb-btn-primary"
-                    onClick={() => void handleCreateRole()}
-                  >
-                    {WbIcons.plus} 新建角色
-                  </button>
-                </div>
-              </div>
-
-              <div className="wb-role-grid">
                 {roles.map((r) => {
-                  const draft = roleDrafts[r.id] ?? r;
-                  const effectiveDriver = draft.driver || readyFallbackAgent?.id || '';
-                  const selectedAgent = agentById.get(effectiveDriver);
-                  const agentExists = !draft.driver || Boolean(agentById.get(draft.driver));
-                  const modelOptions = getModelsForAgent(selectedAgent, draft.model);
-                  const effortOptions = getEffortsForAgent(
-                    selectedAgent,
-                    draft.model,
-                    draft.effort,
-                  );
+                  const d = roleDrafts[r.id] ?? r;
+                  const effDriver = d.driver || readyFallbackAgent?.id || '';
                   return (
-                    <div key={r.id} className="wb-card" data-testid={`role-card-${r.id}`}>
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 10 }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-                          <AgentIcon agentId={effectiveDriver} size="md" />
-                          <strong style={{ fontSize: 13.5 }}>{draft.name}</strong>
-                          <span className="wb-tb-tag">{r.id}</span>
-                        </div>
-                        <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
-                          {r.source === 'project'
-                            ? '项目覆写'
-                            : r.source === 'user'
-                              ? '全局人格'
-                              : r.builtIn
-                                ? '内置'
-                                : '自定义'}
+                    <button
+                      key={r.id}
+                      type="button"
+                      className={`wb-task-item ${activeRoleRecord?.id === r.id ? 'active' : ''}`}
+                      onClick={() => setSelectedRoleId(r.id)}
+                    >
+                      <div className="wb-ti-row1">
+                        <AgentIcon agentId={effDriver} size="sm" />
+                        <span className="wb-ti-title">{d.name}</span>
+                      </div>
+                      <div className="wb-ti-row2" style={{ paddingLeft: 21 }}>
+                        <span className="wb-mono" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {d.model || '自动'}
                         </span>
                       </div>
+                    </button>
+                  );
+                })}
+              </div>
 
+              {activeRoleRecord ? (() => {
+                const r = activeRoleRecord;
+                const draft = roleDrafts[r.id] ?? r;
+                const effectiveDriver = draft.driver || readyFallbackAgent?.id || '';
+                const selectedAgent = agentById.get(effectiveDriver);
+                const agentExists = !draft.driver || Boolean(agentById.get(draft.driver));
+                const modelOptions = getModelsForAgent(selectedAgent, draft.model);
+                const effortOptions = getEffortsForAgent(
+                  selectedAgent,
+                  draft.model,
+                  draft.effort,
+                );
+                return (
+                  <div className="wb-card" data-testid={`role-card-${r.id}`}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 14, flexWrap: 'wrap' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <AgentIcon agentId={effectiveDriver} size="md" />
+                        <strong style={{ fontSize: 14 }}>{draft.name}</strong>
+                        <span className="wb-mono" style={{ color: 'var(--text-t)' }}>{r.id}</span>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-xs"
+                          onClick={() => void handleDuplicateRole(r.id)}
+                        >
+                          复制
+                        </button>
+                        {r.builtIn && r.overridden ? (
+                          <button
+                            type="button"
+                            className="wb-btn wb-btn-xs"
+                            onClick={() => void handleResetRole(r.id)}
+                          >
+                            恢复默认
+                          </button>
+                        ) : null}
+                        {!r.builtIn ? (
+                          <button
+                            type="button"
+                            className="wb-btn wb-btn-xs wb-btn-danger"
+                            onClick={() => void handleDeleteRole(r.id)}
+                          >
+                            删除
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-xs wb-btn-primary"
+                          disabled={savingRoleId === r.id}
+                          onClick={() => void handleSaveRole(r.id)}
+                        >
+                          {savingRoleId === r.id ? '保存中…' : '保存'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="wb-f-grid2">
                       <div className="wb-f-grp">
                         <label htmlFor={`role-name-${r.id}`}>名称</label>
                         <input
@@ -971,10 +1026,10 @@ export function SettingsView({
                             value={draft.driver}
                             onChange={(e) => handleRoleAgentChange(r.id, e.target.value)}
                           >
-                            <option value="">自动（首个就绪本机 Agent）</option>
+                            <option value="">自动</option>
                             {!agentExists ? (
                               <option value={draft.driver}>
-                                {draft.driver}（当前值·本机未检测到）
+                                {draft.driver}（未检测到）
                               </option>
                             ) : null}
                             {agents.map((a) => (
@@ -990,144 +1045,133 @@ export function SettingsView({
                         </div>
                       </div>
 
-                      <div className="wb-f-grid2">
-                        <div className="wb-f-grp">
-                          <label htmlFor={`role-model-${r.id}`}>模型</label>
-                          <select
-                            id={`role-model-${r.id}`}
-                            className="wb-select"
-                            value={draft.model}
-                            onChange={(e) => handleRoleModelChange(r.id, e.target.value)}
-                          >
-                            {modelOptions.map((m) => (
-                              <option key={m} value={m}>
-                                {m}
-                                {selectedAgent && !selectedAgent.models.includes(m)
-                                  ? '（当前值）'
-                                  : ''}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-
-                        <div className="wb-f-grp">
-                          <label htmlFor={`role-effort-${r.id}`}>Effort</label>
-                          <select
-                            id={`role-effort-${r.id}`}
-                            className="wb-select"
-                            value={draft.effort}
-                            onChange={(e) => patchRoleDraft(r.id, { effort: e.target.value })}
-                          >
-                            {effortOptions.map((ef) => (
-                              <option key={ef} value={ef}>
-                                {ef}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                      <div className="wb-f-grp">
+                        <label htmlFor={`role-model-${r.id}`}>模型</label>
+                        <select
+                          id={`role-model-${r.id}`}
+                          className="wb-select"
+                          value={draft.model}
+                          onChange={(e) => handleRoleModelChange(r.id, e.target.value)}
+                        >
+                          {modelOptions.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
                       </div>
-
-                      <details className="wb-trace-inline" style={{ marginBottom: 10 }}>
-                        <summary>人格扩展：保存层级 / Skills / MCP / 容灾备选模型</summary>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, paddingTop: 8 }}>
-                          <div className="wb-f-grid2">
-                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
-                              <label>保存层级</label>
-                              <select
-                                className="wb-select"
-                                value={draft.scope}
-                                onChange={(e) =>
-                                  patchRoleDraft(r.id, {
-                                    scope: e.target.value as 'global' | 'project',
-                                  })
-                                }
-                              >
-                                <option value="global">全局默认 (~/.tekon/roles)</option>
-                                <option value="project">仅本项目 (.tekon/roles)</option>
-                              </select>
-                            </div>
-                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
-                              <label>容灾切换策略</label>
-                              <select
-                                className="wb-select"
-                                value={draft.fallbackPolicy}
-                                onChange={(e) =>
-                                  patchRoleDraft(r.id, {
-                                    fallbackPolicy: e.target.value as RoleDraft['fallbackPolicy'],
-                                  })
-                                }
-                              >
-                                <option value="cross_provider">跨 Provider 自动切换（默认）</option>
-                                <option value="same_provider">仅同 Provider 切换</option>
-                                <option value="pin">固定不切换 (pin)</option>
-                                <option value="ask">暂停询问 (ask)</option>
-                              </select>
-                            </div>
-                          </div>
-                          <div className="wb-f-grid2">
-                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
-                              <label>挂载全局 Skills（逗号分隔 ID）</label>
-                              <input
-                                className="wb-input wb-mono"
-                                placeholder="如 clean-guide, security-check"
-                                value={draft.skillsText}
-                                onChange={(e) => patchRoleDraft(r.id, { skillsText: e.target.value })}
-                              />
-                            </div>
-                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
-                              <label>引用受信任 MCP（末尾加 ! 为必需）</label>
-                              <input
-                                className="wb-input wb-mono"
-                                placeholder="如 docs-ro!, github-mcp"
-                                value={draft.mcpsText}
-                                onChange={(e) => patchRoleDraft(r.id, { mcpsText: e.target.value })}
-                              />
-                            </div>
-                          </div>
-                          <div className="wb-f-grid2">
-                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
-                              <label>备选模型链（driver/model[/effort]）</label>
-                              <input
-                                className="wb-input wb-mono"
-                                placeholder="如 claude-code/claude-sonnet-4-6/high"
-                                value={draft.fallbacksText}
-                                onChange={(e) => patchRoleDraft(r.id, { fallbacksText: e.target.value })}
-                              />
-                            </div>
-                            <div className="wb-f-grp" style={{ marginBottom: 0 }}>
-                              <label>容灾成本倍数上限</label>
-                              <input
-                                className="wb-input"
-                                type="number"
-                                step="0.5"
-                                min={1}
-                                max={10}
-                                value={draft.maxCostMultiplier}
-                                onChange={(e) =>
-                                  patchRoleDraft(r.id, {
-                                    maxCostMultiplier: Number(e.target.value) || 2.0,
-                                  })
-                                }
-                              />
-                            </div>
-                          </div>
-                        </div>
-                      </details>
 
                       <div className="wb-f-grp">
-                        <label htmlFor={`role-prompt-${r.id}`}>角色 Prompt</label>
-                        <textarea
-                          id={`role-prompt-${r.id}`}
-                          className="wb-textarea"
-                          value={draft.systemPrompt}
-                          onChange={(e) =>
-                            patchRoleDraft(r.id, { systemPrompt: e.target.value })
-                          }
-                        />
+                        <label htmlFor={`role-effort-${r.id}`}>Effort</label>
+                        <select
+                          id={`role-effort-${r.id}`}
+                          className="wb-select"
+                          value={draft.effort}
+                          onChange={(e) => patchRoleDraft(r.id, { effort: e.target.value })}
+                        >
+                          {effortOptions.map((ef) => (
+                            <option key={ef} value={ef}>
+                              {ef}
+                            </option>
+                          ))}
+                        </select>
                       </div>
+                    </div>
 
-                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
-                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--text-s)', cursor: 'pointer' }}>
+                    <div className="wb-f-grp">
+                      <label htmlFor={`role-prompt-${r.id}`}>Prompt</label>
+                      <textarea
+                        id={`role-prompt-${r.id}`}
+                        className="wb-textarea"
+                        style={{ minHeight: 120 }}
+                        value={draft.systemPrompt}
+                        onChange={(e) =>
+                          patchRoleDraft(r.id, { systemPrompt: e.target.value })
+                        }
+                      />
+                    </div>
+
+                    <details className="wb-trace-inline" style={{ margin: '6px 0 0' }}>
+                      <summary>高级选项</summary>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 10 }}>
+                        <div className="wb-f-grid2">
+                          <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                            <label>保存范围</label>
+                            <select
+                              className="wb-select"
+                              value={draft.scope}
+                              onChange={(e) =>
+                                patchRoleDraft(r.id, {
+                                  scope: e.target.value as 'global' | 'project',
+                                })
+                              }
+                            >
+                              <option value="global">全局</option>
+                              <option value="project">仅当前项目</option>
+                            </select>
+                          </div>
+                          <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                            <label>容灾策略</label>
+                            <select
+                              className="wb-select"
+                              value={draft.fallbackPolicy}
+                              onChange={(e) =>
+                                patchRoleDraft(r.id, {
+                                  fallbackPolicy: e.target.value as RoleDraft['fallbackPolicy'],
+                                })
+                              }
+                            >
+                              <option value="cross_provider">自动切换备选</option>
+                              <option value="same_provider">仅同 Agent 切换</option>
+                              <option value="pin">不切换</option>
+                              <option value="ask">暂停询问</option>
+                            </select>
+                          </div>
+                          <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                            <label>Skills</label>
+                            <input
+                              className="wb-input wb-mono"
+                              placeholder="逗号分隔 ID"
+                              value={draft.skillsText}
+                              onChange={(e) => patchRoleDraft(r.id, { skillsText: e.target.value })}
+                            />
+                          </div>
+                          <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                            <label>MCP</label>
+                            <input
+                              className="wb-input wb-mono"
+                              placeholder="逗号分隔 ID（! 表示必需）"
+                              value={draft.mcpsText}
+                              onChange={(e) => patchRoleDraft(r.id, { mcpsText: e.target.value })}
+                            />
+                          </div>
+                          <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                            <label>备选模型</label>
+                            <input
+                              className="wb-input wb-mono"
+                              placeholder="driver/model/effort"
+                              value={draft.fallbacksText}
+                              onChange={(e) => patchRoleDraft(r.id, { fallbacksText: e.target.value })}
+                            />
+                          </div>
+                          <div className="wb-f-grp" style={{ marginBottom: 0 }}>
+                            <label>成本倍率上限</label>
+                            <input
+                              className="wb-input"
+                              type="number"
+                              step="0.5"
+                              min={1}
+                              max={10}
+                              value={draft.maxCostMultiplier}
+                              onChange={(e) =>
+                                patchRoleDraft(r.id, {
+                                  maxCostMultiplier: Number(e.target.value) || 2.0,
+                                })
+                              }
+                            />
+                          </div>
+                        </div>
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--text-s)', cursor: 'pointer' }}>
                           <input
                             type="checkbox"
                             checked={draft.isolated}
@@ -1137,242 +1181,257 @@ export function SettingsView({
                           />
                           独立会话隔离
                         </label>
-                        <div style={{ display: 'flex', gap: 5 }}>
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-xs"
-                            onClick={() => void handleDuplicateRole(r.id)}
-                          >
-                            复制
-                          </button>
-                          {r.builtIn && r.overridden ? (
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
-                              onClick={() => void handleResetRole(r.id)}
-                            >
-                              恢复默认
-                            </button>
-                          ) : null}
-                          {!r.builtIn ? (
-                            <button
-                              type="button"
-                              className="wb-btn wb-btn-xs"
-                              onClick={() => void handleDeleteRole(r.id)}
-                            >
-                              删除
-                            </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            className="wb-btn wb-btn-xs wb-btn-primary"
-                            disabled={savingRoleId === r.id}
-                            onClick={() => void handleSaveRole(r.id)}
-                          >
-                            {savingRoleId === r.id ? '保存中…' : '保存'}
-                          </button>
-                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          ) : null}
-
-          {/* ── Tab 3: Agents & Context Preferences ── */}
-          {tab === 'agents' ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-              <CircuitBreakerBanner onNotify={onNotify} />
-              <div className="wb-card">
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, gap: 8, flexWrap: 'wrap' }}>
-                  <div>
-                    <strong style={{ fontSize: 13.5 }}>本机已探测 Agent</strong>
-                    <span className="wb-mono" style={{ marginLeft: 8, color: 'var(--text-t)' }}>
-                      {agentsSnapshot?.probedAt ? new Date(agentsSnapshot.probedAt).toLocaleTimeString() : '—'}
-                    </span>
+                    </details>
                   </div>
-                  <button
-                    type="button"
-                    className="wb-btn wb-btn-xs"
-                    disabled={refreshingAgents}
-                    onClick={() => void handleRefreshAgentsClick()}
-                  >
-                    {WbIcons.reuse} {refreshingAgents ? '探测中…' : '重新探测'}
-                  </button>
-                </div>
-
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {agents.map((a) => (
-                    <div key={a.id} className="wb-step-row" style={{ marginBottom: 0 }}>
-                      <div className="wb-step-main">
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
-                          <AgentIcon agentId={a.id} size="lg" />
-                          <div>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
-                              <strong style={{ fontSize: 13 }}>{a.name}</strong>
-                              <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
-                                {a.id}
-                              </span>
-                              <span
-                                className="wb-tb-status"
-                                style={{
-                                  color:
-                                    isExecutableAgent(a)
-                                      ? 'var(--pass-t)'
-                                      : a.status === 'unauthenticated' || a.status === 'unsupported'
-                                        ? 'var(--pend-t)'
-                                        : 'var(--text-t)',
-                                }}
-                              >
-                                <span
-                                  className={`wb-s-dot ${
-                                    isExecutableAgent(a)
-                                      ? 'done'
-                                      : a.status === 'unauthenticated' || a.status === 'unsupported'
-                                        ? 'confirm'
-                                        : 'cancelled'
-                                  }`}
-                                />
-                                {statusText(a.status)}
-                              </span>
-                            </div>
-                            <div className="wb-mono" style={{ color: 'var(--text-t)', marginTop: 2 }}>
-                              模型：{a.models.join(', ')}
-                              {a.version ? ` · ${a.version}` : ''}
-                            </div>
-                          </div>
-                        </div>
-                        {a.status === 'unauthenticated' && a.loginHint ? (
-                          <span className="wb-tb-tag wb-mono">{a.loginHint}</span>
-                        ) : a.status === 'unsupported' ? (
-                          <span className="wb-tb-tag wb-mono">
-                            {a.unsupportedHint || '当前运行时未注册该执行驱动'}
-                          </span>
-                        ) : a.status === 'not_installed' && a.installHint ? (
-                          <span className="wb-tb-tag wb-mono">{a.installHint}</span>
-                        ) : null}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div className="wb-card">
-                <strong style={{ fontSize: 13.5, display: 'block', marginBottom: 12 }}>
-                  上下文与界面偏好
-                </strong>
-                <div className="wb-f-grid2">
-                  <div className="wb-f-grp">
-                    <label htmlFor="pref-orch">动态编排默认角色</label>
-                    <select
-                      id="pref-orch"
-                      className="wb-select"
-                      value={prefs.defaultOrchestrator}
-                      onChange={(e) =>
-                        void onUpdatePrefs({ defaultOrchestrator: e.target.value })
-                      }
-                    >
-                      {roles.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.name} ({r.id})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="wb-f-grp">
-                    <label htmlFor="pref-compact">自动压缩阈值</label>
-                    <select
-                      id="pref-compact"
-                      className="wb-select"
-                      value={prefs.compactThreshold}
-                      onChange={(e) =>
-                        void onUpdatePrefs({
-                          compactThreshold: e.target.value as WorkbenchPrefs['compactThreshold'],
-                        })
-                      }
-                    >
-                      <option value="75">75%</option>
-                      <option value="85">85%</option>
-                      <option value="manual">仅手动压缩</option>
-                    </select>
-                  </div>
-
-                  <div className="wb-f-grp">
-                    <label htmlFor="pref-rail">进度栏位置</label>
-                    <select
-                      id="pref-rail"
-                      className="wb-select"
-                      value={prefs.railMode}
-                      onChange={(e) =>
-                        void onUpdatePrefs({
-                          railMode: e.target.value as WorkbenchPrefs['railMode'],
-                        })
-                      }
-                    >
-                      <option value="top">顶部点线（默认）</option>
-                      <option value="right">右侧竖向进度轨</option>
-                    </select>
-                  </div>
-
-                  <div className="wb-f-grp">
-                    <label htmlFor="pref-theme">外观主题</label>
-                    <select
-                      id="pref-theme"
-                      className="wb-select"
-                      value={prefs.theme}
-                      onChange={(e) =>
-                        void onUpdatePrefs({
-                          theme: e.target.value as WorkbenchPrefs['theme'],
-                        })
-                      }
-                    >
-                      <option value="light">浅色模式</option>
-                      <option value="dark">深色模式</option>
-                    </select>
-                  </div>
-                </div>
-
-                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--text-s)', cursor: 'pointer', marginTop: 4 }}>
-                  <input
-                    type="checkbox"
-                    checked={prefs.autoArchiveLogs}
-                    onChange={(e) =>
-                      void onUpdatePrefs({ autoArchiveLogs: e.target.checked })
-                    }
-                  />
-                  节点完成后自动归档私有推理日志
-                </label>
-              </div>
+                );
+              })() : null}
             </div>
           ) : null}
 
-          {/* ── Tab 4: L1 Tools & Escape Hatch ── */}
-          {tab === 'tools' ? <ToolsSettingsPanel onNotify={onNotify} /> : null}
+          {/* ── Tab 3: Environment & Tools (Agents + ACP + Preferences + Skills/MCP/CLI) ── */}
+          {tab === 'agents' ? (
+            <div>
+              <div className="wb-seg" role="tablist" aria-label="环境与工具分区">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={envSubTab === 'env'}
+                  className={`wb-seg-btn ${envSubTab === 'env' ? 'active' : ''}`}
+                  onClick={() => setEnvSubTab('env')}
+                >
+                  本机环境
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={envSubTab === 'tools'}
+                  className={`wb-seg-btn ${envSubTab === 'tools' ? 'active' : ''}`}
+                  onClick={() => setEnvSubTab('tools')}
+                >
+                  工具库
+                </button>
+              </div>
 
-          {/* ── Tab 5: Scoped Tokens ── */}
-          {tab === 'tokens' ? (
-            <TokensSettingsPanel projects={projects} onNotify={onNotify} />
+              {envSubTab === 'env' ? (
+                <>
+                  <CircuitBreakerBanner onNotify={onNotify} />
+                  <div className="wb-card">
+                    <div className="wb-section">
+                      <div className="wb-section-head">
+                        <span className="wb-section-title">本机 Agent</span>
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-xs"
+                          disabled={refreshingAgents}
+                          onClick={() => void handleRefreshAgentsClick()}
+                        >
+                          {WbIcons.reuse} {refreshingAgents ? '探测中…' : '刷新 Agent'}
+                        </button>
+                      </div>
+                      <div className="wb-flat-list">
+                        {agents.map((a) => (
+                          <div key={a.id} className="wb-flat-row">
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0, flex: '1 1 260px' }}>
+                              <AgentIcon agentId={a.id} size="lg" />
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                                  <strong style={{ fontSize: 13 }}>{a.name}</strong>
+                                  <span
+                                    className="wb-tb-status"
+                                    style={{
+                                      color: isExecutableAgent(a)
+                                        ? 'var(--pass-t)'
+                                        : a.status === 'unauthenticated' || a.status === 'unsupported'
+                                          ? 'var(--pend-t)'
+                                          : 'var(--text-t)',
+                                    }}
+                                  >
+                                    <span
+                                      className={`wb-s-dot ${
+                                        isExecutableAgent(a)
+                                          ? 'done'
+                                          : a.status === 'unauthenticated' || a.status === 'unsupported'
+                                            ? 'confirm'
+                                            : 'cancelled'
+                                      }`}
+                                    />
+                                    {statusText(a.status)}
+                                  </span>
+                                </div>
+                                <div
+                                  className="wb-mono"
+                                  style={{
+                                    color: 'var(--text-t)',
+                                    marginTop: 2,
+                                    overflow: 'hidden',
+                                    textOverflow: 'ellipsis',
+                                    whiteSpace: 'nowrap',
+                                  }}
+                                >
+                                  {a.models.join(' · ')}
+                                  {a.version ? ` (${a.version})` : ''}
+                                </div>
+                              </div>
+                            </div>
+                            {a.status === 'unauthenticated' && a.loginHint ? (
+                              <span className="wb-mono" style={{ color: 'var(--text-t)' }}>{a.loginHint}</span>
+                            ) : a.status === 'unsupported' ? (
+                              <span className="wb-mono" style={{ color: 'var(--text-t)' }}>
+                                {a.unsupportedHint || '未注册驱动'}
+                              </span>
+                            ) : a.status === 'not_installed' && a.installHint ? (
+                              <span className="wb-mono" style={{ color: 'var(--text-t)' }}>{a.installHint}</span>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <AcpAgentsSection onNotify={onNotify} />
+
+                    <div className="wb-section">
+                      <div className="wb-section-head">
+                        <span className="wb-section-title">运行偏好</span>
+                      </div>
+                      <div className="wb-f-grid3">
+                        <div className="wb-f-grp">
+                          <label htmlFor="pref-orch">编排角色</label>
+                          <select
+                            id="pref-orch"
+                            className="wb-select"
+                            value={prefs.defaultOrchestrator}
+                            onChange={(e) =>
+                              void onUpdatePrefs({ defaultOrchestrator: e.target.value })
+                            }
+                          >
+                            {roles.map((r) => (
+                              <option key={r.id} value={r.id}>
+                                {r.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="wb-f-grp">
+                          <label htmlFor="pref-compact">自动压缩</label>
+                          <select
+                            id="pref-compact"
+                            className="wb-select"
+                            value={prefs.compactThreshold}
+                            onChange={(e) =>
+                              void onUpdatePrefs({
+                                compactThreshold: e.target.value as WorkbenchPrefs['compactThreshold'],
+                              })
+                            }
+                          >
+                            <option value="75">75%</option>
+                            <option value="85">85%</option>
+                            <option value="manual">仅手动</option>
+                          </select>
+                        </div>
+
+                        <div className="wb-f-grp">
+                          <label htmlFor="pref-rail">进度栏</label>
+                          <select
+                            id="pref-rail"
+                            className="wb-select"
+                            value={prefs.railMode}
+                            onChange={(e) =>
+                              void onUpdatePrefs({
+                                railMode: e.target.value as WorkbenchPrefs['railMode'],
+                              })
+                            }
+                          >
+                            <option value="top">顶部点线</option>
+                            <option value="right">右侧竖向</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, color: 'var(--text-s)', cursor: 'pointer' }}>
+                        <input
+                          type="checkbox"
+                          checked={prefs.autoArchiveLogs}
+                          onChange={(e) =>
+                            void onUpdatePrefs({ autoArchiveLogs: e.target.checked })
+                          }
+                        />
+                        完成后自动归档推理日志
+                      </label>
+                    </div>
+
+                    <WorkspaceRuntimeSettings onNotify={onNotify} />
+                  </div>
+                </>
+              ) : (
+                <ToolsSettingsPanel onNotify={onNotify} />
+              )}
+            </div>
           ) : null}
 
-          {/* ── Tab 6: Anywhere Control (Pairing, PWA Push, Feishu IM, Passkey) ── */}
+          {/* ── Tab 4: Remote & IM (Feishu IM, Device Pairing & Push/Passkey, Access Tokens) ── */}
           {tab === 'anywhere' ? (
-            <AnywhereSettingsPanel projects={projects} onNotify={onNotify} />
-          ) : null}
-
-          {/* ── Tab 7: Cross-Device Execution Mesh (Workers & L2 Tool Sync) ── */}
-          {tab === 'workers' ? (
-            <WorkersSettingsPanel projects={projects} onNotify={onNotify} />
-          ) : null}
-
-          {/* ── Tab 8: Open Ecosystem, Sandbox, Team RBAC, Memory & Lifecycle Governance ── */}
-          {tab === 'ecosystem' ? (
-            <EcosystemSettingsPanel
+            <AnywhereSettingsPanel
               projects={projects}
-              activeProjectId={activeProjectId}
+              initialSubTab={initialSubTab === 'tokens' ? 'tokens' : 'feishu'}
               onNotify={onNotify}
             />
+          ) : null}
+
+          {/* ── Tab 5: Workers & Governance (Workers, Team RBAC, Project Memory, Diagnostics) ── */}
+          {tab === 'workers' ? (
+            <div>
+              <div className="wb-seg" role="tablist" aria-label="节点与治理分区">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={nodeGovSubTab === 'workers'}
+                  className={`wb-seg-btn ${nodeGovSubTab === 'workers' ? 'active' : ''}`}
+                  onClick={() => setNodeGovSubTab('workers')}
+                >
+                  执行节点
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={nodeGovSubTab === 'rbac'}
+                  className={`wb-seg-btn ${nodeGovSubTab === 'rbac' ? 'active' : ''}`}
+                  onClick={() => setNodeGovSubTab('rbac')}
+                >
+                  团队权限
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={nodeGovSubTab === 'memory'}
+                  className={`wb-seg-btn ${nodeGovSubTab === 'memory' ? 'active' : ''}`}
+                  onClick={() => setNodeGovSubTab('memory')}
+                >
+                  项目记忆
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={nodeGovSubTab === 'diagnostics'}
+                  className={`wb-seg-btn ${nodeGovSubTab === 'diagnostics' ? 'active' : ''}`}
+                  onClick={() => setNodeGovSubTab('diagnostics')}
+                >
+                  诊断与留存
+                </button>
+              </div>
+
+              {nodeGovSubTab === 'workers' ? (
+                <WorkersSettingsPanel projects={projects} onNotify={onNotify} />
+              ) : (
+                <EcosystemSettingsPanel
+                  projects={projects}
+                  activeProjectId={activeProjectId}
+                  section={nodeGovSubTab}
+                  onNotify={onNotify}
+                />
+              )}
+            </div>
           ) : null}
         </div>
       </div>
