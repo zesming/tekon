@@ -246,15 +246,23 @@ export function WorkbenchPage() {
 
   const isSettingsRoute = location.pathname.startsWith('/settings');
   const settingsTab: SettingsTab =
-    routeSettingsTab === 'roles' ||
-    routeSettingsTab === 'agents' ||
-    routeSettingsTab === 'tools' ||
-    routeSettingsTab === 'tokens' ||
-    routeSettingsTab === 'anywhere' ||
-    routeSettingsTab === 'workers' ||
-    routeSettingsTab === 'ecosystem'
-      ? routeSettingsTab
-      : 'workflows';
+    routeSettingsTab === 'roles'
+      ? 'roles'
+      : routeSettingsTab === 'agents' || routeSettingsTab === 'tools'
+        ? 'agents'
+        : routeSettingsTab === 'anywhere' || routeSettingsTab === 'tokens'
+          ? 'anywhere'
+          : routeSettingsTab === 'workers' || routeSettingsTab === 'ecosystem'
+            ? 'workers'
+            : 'workflows';
+  const settingsInitialSubTab =
+    routeSettingsTab === 'tools'
+      ? 'tools'
+      : routeSettingsTab === 'tokens'
+        ? 'tokens'
+        : routeSettingsTab === 'ecosystem'
+          ? 'rbac'
+          : undefined;
 
   // ── Viewport & Preferences ──
   const [isNarrow, setIsNarrow] = useState<boolean>(() =>
@@ -414,10 +422,14 @@ export function WorkbenchPage() {
 
   // Listen to viewport resize for <= 900px responsive rules
   useEffect(() => {
+    let prevNarrow = window.innerWidth <= 900;
     const onResize = () => {
       const narrow = window.innerWidth <= 900;
       setIsNarrow(narrow);
-      if (!narrow) setSidebarOpen(false);
+      if (narrow !== prevNarrow) {
+        setSidebarOpen(false);
+        prevNarrow = narrow;
+      }
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
@@ -1516,7 +1528,7 @@ export function WorkbenchPage() {
             {WbIcons.search}
             <input
               type="search"
-              placeholder="搜索任务…"
+              placeholder="搜索…"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               aria-label="搜索任务"
@@ -1651,6 +1663,7 @@ export function WorkbenchPage() {
             <SettingsView
               key={`settings-ctx-${contextEpoch}`}
               tab={settingsTab}
+              initialSubTab={settingsInitialSubTab}
               onTabChange={(nextTab) => navigate(`/settings/${nextTab}`)}
               agentsSnapshot={agentsSnapshot}
               roles={roles}
@@ -1679,37 +1692,30 @@ export function WorkbenchPage() {
                 </button>
                 <span className="wb-tb-title">新任务</span>
               </div>
-              <div className="wb-tb-right">
-                <WidthMenu
-                  value={prefs.contentWidth}
-                  onChange={(next) => void handleUpdatePrefs({ contentWidth: next })}
-                />
-              </div>
+              <div className="wb-tb-right" />
             </header>
 
             <div className="wb-hero" data-testid="new-task-hero">
-              <div className="wb-hero-mark" aria-hidden="true">T</div>
-              <h1>描述任务，交给多 Agent 流水线</h1>
+              <h1>新建任务</h1>
 
               <div className="wb-hero-composer">
                 {preflightBlockers.length > 0 ? (
-                  <div className="wb-action-strip" style={{ margin: '0 0 10px 0' }} data-testid="preflight-blocker">
+                  <div className="wb-action-strip" style={{ margin: '0 0 12px 0' }} data-testid="preflight-blocker">
                     <div className="wb-as-row">
                       <span className="wb-as-title">
-                        前置检查：
                         {preflightBlockers
                           .map((b) =>
                             b.reason
                               ? `${b.roleId}: ${b.reason}`
-                              : `${b.driver}: ${
+                              : `${b.driver} ${
                                   b.status === 'unauthenticated'
                                     ? '未登录'
                                     : b.status === 'unsupported'
-                                      ? '未注册驱动'
+                                      ? '未注册'
                                       : '未安装'
                                 }`,
                           )
-                          .join(' / ')}
+                          .join(' · ')}
                       </span>
                       <div className="wb-as-btns">
                         <button
@@ -1721,7 +1727,7 @@ export function WorkbenchPage() {
                         </button>
                         <button
                           type="button"
-                          className="wb-btn wb-btn-xs wb-btn-primary"
+                          className="wb-btn wb-btn-xs"
                           onClick={() => navigate('/settings/agents')}
                         >
                           查看本机 Agent
@@ -1733,7 +1739,7 @@ export function WorkbenchPage() {
 
                 <div className="wb-composer">
                   <textarea
-                    placeholder="输入研究目标、开发需求或评审任务…（Enter 发送，Shift+Enter 换行）"
+                    placeholder="描述目标或需求…"
                     value={heroPrompt}
                     onChange={(e) => setHeroPrompt(e.target.value)}
                     onKeyDown={handleHeroKeyDown}
@@ -1769,7 +1775,7 @@ export function WorkbenchPage() {
                         onChange={(e) => setHeroSelection(e.target.value)}
                         aria-label="选择工作流模板"
                       >
-                        <option value="__dynamic__">✦ 动态编排（自动规划节点）</option>
+                        <option value="__dynamic__">✦ 动态编排</option>
                         {workflows.map((wf) => (
                           <option key={wf.id} value={wf.id}>
                             {wf.name}（{wf.nodes.length} 步）
@@ -1787,7 +1793,7 @@ export function WorkbenchPage() {
                         type="button"
                         className="wb-icon-btn wb-icon-btn-sm"
                         onClick={() => fileInputRef.current?.click()}
-                        title="添加参考附件（最多 5 个，单个 ≤ 256KB）"
+                        title="添加附件"
                         aria-label="添加参考附件"
                       >
                         {WbIcons.clip}
@@ -1811,30 +1817,7 @@ export function WorkbenchPage() {
                 </div>
               </div>
 
-              <div className="wb-quick-pills">
-                {workflows.slice(0, 4).map((wf) => (
-                  <button
-                    key={wf.id}
-                    type="button"
-                    className={`wb-q-pill ${heroSelection === wf.id ? 'active' : ''}`}
-                    onClick={() => setHeroSelection(wf.id)}
-                  >
-                    <span>{wf.name}</span>
-                    <span className="wb-mono" style={{ opacity: 0.72 }}>
-                      {wf.nodes.length} 节点
-                    </span>
-                  </button>
-                ))}
-                <button
-                  type="button"
-                  className={`wb-q-pill ${heroSelection === '__dynamic__' ? 'active' : ''}`}
-                  onClick={() => setHeroSelection('__dynamic__')}
-                >
-                  ✦ 动态编排
-                </button>
-              </div>
-
-              {/* UX #1: Selected static workflow node preview strip */}
+              {/* Clean borderless flow preview for selected static template */}
               {heroSelection !== '__dynamic__' ? (() => {
                 const selectedWf = workflows.find((w) => w.id === heroSelection);
                 if (!selectedWf || selectedWf.nodes.length === 0) return null;
@@ -1842,9 +1825,7 @@ export function WorkbenchPage() {
                   <div className="wb-hero-preview" data-testid="hero-template-preview">
                     {selectedWf.nodes.map((n, i) => (
                       <span key={n.id} className="wb-hp-step">
-                        <span className="wb-hp-num">{i + 1}</span>
                         <span>{n.name}</span>
-                        <span className="wb-hp-role">({n.role})</span>
                         {i < selectedWf.nodes.length - 1 ? (
                           <span className="wb-hp-arrow">→</span>
                         ) : null}
@@ -3078,8 +3059,8 @@ export function WorkbenchPage() {
                       <textarea
                         placeholder={
                           currentTask.status === 'passed'
-                            ? '基于本任务固化文档继续追问…'
-                            : '补充约束或反馈，将自动注入下一节点…'
+                            ? '继续追问…'
+                            : '补充约束或反馈…'
                         }
                         value={composerText}
                         onChange={(e) => {
@@ -3109,15 +3090,11 @@ export function WorkbenchPage() {
                             >
                               {roles.map((r) => (
                                 <option key={r.id} value={r.id}>
-                                  由 {r.name} 回复
+                                  {r.name}
                                 </option>
                               ))}
                             </select>
-                          ) : (
-                            <span style={{ fontSize: 11.5, color: 'var(--text-t)' }}>
-                              补充信息将在下一节点进入时生效
-                            </span>
-                          )}
+                          ) : null}
                         </div>
                         <button
                           type="button"
@@ -3256,10 +3233,10 @@ export function WorkbenchPage() {
           onClick={() => {
             setSidebarOpen(false);
             setInboxOpen(false);
-            navigate('/settings/anywhere');
+            navigate('/settings/workflows');
           }}
         >
-          <span>设备/设置</span>
+          <span>设置</span>
         </button>
       </nav>
 
