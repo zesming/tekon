@@ -1778,17 +1778,17 @@ describe('Run-level 5-dimension hard budget fuse', () => {
           mkdirSync(outStep, { recursive: true });
           writeFileSync(
             join(stepShimDir, 'codex'),
-            `#!/bin/sh\necho '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'\necho '{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":20}}'\n`,
+            `#!/bin/sh\ncat >/dev/null\necho '{"type":"item.completed","item":{"type":"agent_message","text":"done"}}'\necho '{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":20}}'\n`,
             { mode: 0o755 },
           );
           writeFileSync(
             join(stepShimDir, 'claude'),
-            `#!/bin/sh\necho '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":50,"output_tokens":20}}'\n`,
+            `#!/bin/sh\ncat >/dev/null\necho '{"type":"result","subtype":"success","result":"done","usage":{"input_tokens":50,"output_tokens":20}}'\n`,
             { mode: 0o755 },
           );
           writeFileSync(
             join(stepShimDir, 'agy'),
-            `#!/bin/sh\necho '{"conversation_id":"conv_1","status":"SUCCESS","response":"done","usage":{"input_tokens":50,"output_tokens":20}}'\n`,
+            `#!/bin/sh\ncat >/dev/null\necho '{"conversation_id":"conv_1","status":"SUCCESS","response":"done","usage":{"input_tokens":50,"output_tokens":20}}'\n`,
             { mode: 0o755 },
           );
           const prevP = process.env.PATH ?? '';

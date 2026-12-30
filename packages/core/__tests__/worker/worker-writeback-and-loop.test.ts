@@ -4231,7 +4231,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
       mkdirSync(shimBinDir, { recursive: true });
       const writeShim = (name: string, payload: string) => {
         const p = join(shimBinDir, name);
-        writeFileSync(p, `#!/bin/sh\necho '${payload}'\n`, { mode: 0o755 });
+        writeFileSync(p, `#!/bin/sh\ncat >/dev/null\necho '${payload}'\n`, { mode: 0o755 });
       };
       writeShim('codex', '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n{"type":"turn.completed","usage":{"input_tokens":50,"output_tokens":20}}');
       writeShim('claude', '{"type":"result","subtype":"success","result":"ok","usage":{"input_tokens":50,"output_tokens":20}}');
