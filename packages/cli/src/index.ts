@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 
+import { realpathSync } from 'node:fs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
 import { isWorkflowTerminalError } from '@tekon/core';
 
 import { commandApproval, commandCancel, commandPause, commandResume, commandRetry } from './commands/approval.js';
@@ -325,7 +328,17 @@ export async function runCli(
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+function isDirectCliExecution(): boolean {
+  const argv1 = process.argv[1];
+  if (!argv1) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(argv1);
+  } catch {
+    return import.meta.url === pathToFileURL(argv1).href;
+  }
+}
+
+if (isDirectCliExecution()) {
   const exitCode = await runCli();
   process.exitCode = exitCode;
 }

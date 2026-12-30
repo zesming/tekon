@@ -251,6 +251,7 @@ const acpDefinition: ProviderDefinition = {
     const providerConfig = applyProviderRuntimeOverrides(
       defaultProviderConfig('acp', config.repoPath, {
         approvalDefault: config.approvalDefault,
+        userHome: config.userHome,
       }),
       config.runtime,
     );

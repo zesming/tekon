@@ -35,7 +35,9 @@ import {
   defaultWorkerLocalPolicy,
   detectContainerRuntimes,
   disableHubUser,
+  enrollWorkerWithHub,
   evaluateRetentionPlan,
+  executeInHardenedContainer,
   exportReadOnlyRunBundle,
   findExecutable,
   grantProjectRole,
@@ -49,11 +51,17 @@ import {
   ModelCircuitBreaker,
   openHubDatabase,
   openTekonDatabase,
+  parseContainerProbeOutput,
+  parseSafeUidGid,
   probeAcpAgent,
+  probeAcpAgentSync,
+  probeLocalWorkerCapabilities,
   recommendModelsByEval,
   recommendModelsGroupedByRole,
   removeProjectMemory,
   resolveContainerRuntimeOrThrow,
+  resolveDefaultAcpAgentSpec,
+  resolveTrustedAcpExecutable,
   revokeProjectRole,
   summarizeWorkerPolicy,
   togglePinProjectMemory,
@@ -80,9 +88,29 @@ afterEach(() => {
 });
 
 /** Writes a deterministic mock ACP JSON-RPC 2.0 NDJSON stdio server script for Node. */
-function writeMockAcpServerScript(dir: string, options: { advertiseSteer?: boolean } = {}): string {
+function writeMockAcpServerScript(
+  dir: string,
+  options: {
+    advertiseSteer?: boolean;
+    advertiseLoadSession?: boolean;
+    resumeCapMode?: 'object' | 'none' | 'null' | 'false';
+    emptyNewSession?: boolean;
+  } = {},
+): string {
   const advertiseSteer = options.advertiseSteer ?? true;
-  const scriptPath = join(dir, `mock-acp-server-${advertiseSteer ? 'steer' : 'nosteer'}.mjs`);
+  const advertiseLoadSession = options.advertiseLoadSession ?? true;
+  const resumeCapMode = options.resumeCapMode ?? 'object';
+  const emptyNewSession = options.emptyNewSession ?? false;
+  const suffix = `${advertiseSteer ? 'steer' : 'nosteer'}-load_${advertiseLoadSession ? 'y' : 'n'}-res_${resumeCapMode}-${emptyNewSession ? 'emptynew' : 'oknew'}`;
+  const scriptPath = join(dir, `mock-acp-server-${suffix}.mjs`);
+  const sessionCapsExpr =
+    resumeCapMode === 'object'
+      ? '{ resume: {} }'
+      : resumeCapMode === 'null'
+        ? '{ resume: null }'
+        : resumeCapMode === 'false'
+          ? '{ resume: false }'
+          : '{}';
   const code = `
 import readline from 'node:readline';
 
@@ -106,7 +134,8 @@ rl.on('line', (line) => {
         protocolVersion: 1,
         agentInfo: { name: 'Mock ACP Server', version: '1.0.0' },
         agentCapabilities: {
-          loadSession: true,
+          loadSession: ${advertiseLoadSession ? 'true' : 'false'},
+          sessionCapabilities: ${sessionCapsExpr},
           steer: ${advertiseSteer ? 'true' : 'false'},
           promptCapabilities: { image: false },
         },
@@ -117,13 +146,22 @@ rl.on('line', (line) => {
   if (msg.method === 'session/resume') {
     if (msg.params?.sessionId === 'stale-thread') {
       send({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: 'session expired' } });
+    } else if (msg.params?.sessionId === 'spec-empty-resume') {
+      // ACP v1 spec allows ResumeSessionResponse to omit sessionId (e.g. traecli-acp)
+      send({ jsonrpc: '2.0', id: msg.id, result: {} });
+    } else if (msg.params?.sessionId === 'null-result-resume') {
+      send({ jsonrpc: '2.0', id: msg.id, result: null });
+    } else if (msg.params?.sessionId === 'missing-result-resume') {
+      send({ jsonrpc: '2.0', id: msg.id });
+    } else if (msg.params?.sessionId === 'mismatched-resume') {
+      send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'other-session-hijack' } });
     } else {
       send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: msg.params.sessionId } });
     }
     return;
   }
   if (msg.method === 'session/new') {
-    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp_sess_001' } });
+    send({ jsonrpc: '2.0', id: msg.id, result: ${emptyNewSession ? '{}' : "{ sessionId: 'acp_sess_001' }"} });
     return;
   }
   if (msg.method === 'session/steer') {
@@ -329,6 +367,138 @@ describe('M3 Core: ACP Adapter & Live Mid-Turn Steer (#14)', () => {
       expect(resumeRes.sessionResumeFallback).toBe(true);
       expect(resumeRes.assistantText).toContain('ECHO:FULL_FALLBACK_PROMPT');
 
+      // 3b. ACP v1 compliant session/resume returning `{}` (omitting sessionId, e.g. traecli-acp) keeps resumeThreadId
+      const specResumeRes = await adapter.runAgent(
+        makeAcpRunInput(dir, 'RESUME_SPEC_OK', {
+          resumeThreadId: 'spec-empty-resume',
+        }),
+      );
+      expect(specResumeRes.exitCode).toBe(0);
+      expect(specResumeRes.sessionResumeFallback).toBe(false);
+      expect(specResumeRes.providerThreadId).toBe('spec-empty-resume');
+      expect(specResumeRes.assistantText).toContain('ECHO:RESUME_SPEC_OK');
+
+      // 3c. MF-4: Malformed session/resume (`result: null` or missing `result`) MUST NOT be treated as valid `{}`!
+      const nullRes = await adapter.runAgent(
+        makeAcpRunInput(dir, 'DELTA_ONLY', {
+          resumeThreadId: 'null-result-resume',
+          fallbackPrompt: 'FALLBACK_AFTER_NULL',
+        }),
+      );
+      expect(nullRes.exitCode).toBe(0);
+      expect(nullRes.sessionResumeFallback).toBe(true);
+      expect(nullRes.providerThreadId).toBe('acp_sess_001');
+      expect(nullRes.assistantText).toContain('ECHO:FALLBACK_AFTER_NULL');
+
+      const missingRes = await adapter.runAgent(
+        makeAcpRunInput(dir, 'DELTA_ONLY', {
+          resumeThreadId: 'missing-result-resume',
+          fallbackPrompt: 'FALLBACK_AFTER_MISSING',
+        }),
+      );
+      expect(missingRes.exitCode).toBe(0);
+      expect(missingRes.sessionResumeFallback).toBe(true);
+      expect(missingRes.assistantText).toContain('ECHO:FALLBACK_AFTER_MISSING');
+
+      // 3d. MF-4: Mismatched sessionId on session/resume fails closed (never silently switches sessions!)
+      const mismatchRes = await adapter.runAgent(
+        makeAcpRunInput(dir, 'SHOULD_NOT_RUN', {
+          resumeThreadId: 'mismatched-resume',
+        }),
+      );
+      expect(mismatchRes.exitCode).toBe(1);
+      expect(mismatchRes.diagnostic?.message).toContain('ACP_SESSION_MISMATCH');
+
+      // 3e. MF-4: Strictly follow ACP v1 schema — ONLY `sessionCapabilities.resume` authorizes `session/resume`!
+      // Test all 5 capability combinations: loadSession-only, resume-only, neither, resume:null, resume:false
+      const makeAdapterFor = (scriptPath: string) =>
+        createAcpAdapter(
+          {
+            provider: 'acp',
+            command: process.execPath,
+            args: [scriptPath],
+            promptMode: 'stdin',
+            outputFormat: 'stream-json',
+            timeoutMs: 10_000,
+            progressHeartbeatMs: 5_000,
+            noProgressTimeoutMs: 10_000,
+            permissionProfile: {
+              sandbox: 'workspace-write',
+              approval: 'on-failure',
+              filesystemScope: [dir],
+              network: 'restricted',
+              tools: { allow: ['git'], deny: ['rm'] },
+            },
+          },
+          gateway,
+        );
+
+      // loadSession=true ONLY (no sessionCapabilities.resume) MUST skip session/resume
+      const loadOnlyOut = await makeAdapterFor(
+        writeMockAcpServerScript(dir, { advertiseLoadSession: true, resumeCapMode: 'none' }),
+      ).runAgent(
+        makeAcpRunInput(dir, 'DELTA_ONLY', {
+          resumeThreadId: 'mismatched-resume', // would throw ACP_SESSION_MISMATCH if called!
+          fallbackPrompt: 'LOAD_ONLY_SKIPPED_RESUME',
+        }),
+      );
+      expect(loadOnlyOut.exitCode).toBe(0);
+      expect(loadOnlyOut.sessionResumeFallback).toBe(true);
+      expect(loadOnlyOut.assistantText).toContain('ECHO:LOAD_ONLY_SKIPPED_RESUME');
+
+      // resumeCap='object' ONLY (loadSession=false) MUST call session/resume cleanly
+      const resumeOnlyOut = await makeAdapterFor(
+        writeMockAcpServerScript(dir, { advertiseLoadSession: false, resumeCapMode: 'object' }),
+      ).runAgent(
+        makeAcpRunInput(dir, 'RESUME_ONLY_OK', {
+          resumeThreadId: 'spec-empty-resume',
+        }),
+      );
+      expect(resumeOnlyOut.exitCode).toBe(0);
+      expect(resumeOnlyOut.sessionResumeFallback).toBe(false);
+      expect(resumeOnlyOut.providerThreadId).toBe('spec-empty-resume');
+
+      // Neither supported, resume:null, and resume:false MUST ALL skip session/resume
+      for (const badMode of ['none', 'null', 'false'] as const) {
+        const out = await makeAdapterFor(
+          writeMockAcpServerScript(dir, { advertiseLoadSession: false, resumeCapMode: badMode }),
+        ).runAgent(
+          makeAcpRunInput(dir, 'DELTA_ONLY', {
+            resumeThreadId: 'mismatched-resume',
+            fallbackPrompt: `SKIP_${badMode}`,
+          }),
+        );
+        expect(out.exitCode).toBe(0);
+        expect(out.sessionResumeFallback).toBe(true);
+        expect(out.assistantText).toContain(`ECHO:SKIP_${badMode}`);
+      }
+
+      // 3f. MF-4: `session/new` returning `{}` STILL fails closed with ACP_INVALID_SESSION
+      const emptyNewScript = writeMockAcpServerScript(dir, { emptyNewSession: true });
+      const emptyNewAdapter = createAcpAdapter(
+        {
+          provider: 'acp',
+          command: process.execPath,
+          args: [emptyNewScript],
+          promptMode: 'stdin',
+          outputFormat: 'stream-json',
+          timeoutMs: 10_000,
+          progressHeartbeatMs: 5_000,
+          noProgressTimeoutMs: 10_000,
+          permissionProfile: {
+            sandbox: 'workspace-write',
+            approval: 'on-failure',
+            filesystemScope: [dir],
+            network: 'restricted',
+            tools: { allow: ['git'], deny: ['rm'] },
+          },
+        },
+        gateway,
+      );
+      const emptyNewOut = await emptyNewAdapter.runAgent(makeAcpRunInput(dir, 'HELLO'));
+      expect(emptyNewOut.exitCode).toBe(1);
+      expect(emptyNewOut.diagnostic?.message).toContain('ACP_INVALID_SESSION');
+
       // 4. Read-only workspace fail-closed denies server-initiated fs/write_text_file with -32001
       const roRes = await adapter.runAgent(
         makeAcpRunInput(dir, 'TRIGGER_RO_WRITE', { readOnlyWorkspace: true }),
@@ -409,17 +579,32 @@ describe('M3 Core: ACP Adapter & Live Mid-Turn Steer (#14)', () => {
     }
   });
 
-  it('loads custom ACP specs ONLY from user-level ~/.tekon/agents.yaml and rejects unsafe commands', () => {
+  it('loads custom ACP specs ONLY from user-level ~/.tekon/agents.yaml, blocks relative repo RCE, preserves empty args, and shares config from probe to Worker execution', async () => {
     const fakeHome = makeTmp('tekon-m3-home-');
+    const mockDir = makeTmp('tekon-m3-acp-exec-');
+    const mockScript = writeMockAcpServerScript(mockDir);
+    // Create an executable wrapper taking ZERO args (MF-6: verifies empty `args: []` is preserved!)
+    const zeroArgBin = join(mockDir, 'zero-arg-acp.sh');
+    writeFileSync(zeroArgBin, `#!/bin/sh\nexec "${process.execPath}" "${mockScript}"\n`, {
+      mode: 0o755,
+    });
+
     mkdirSync(join(fakeHome, '.tekon'), { recursive: true });
     writeFileSync(
       join(fakeHome, '.tekon', 'agents.yaml'),
       [
+        'defaultAcpAgent: custom-acp',
         'acpAgents:',
         '  - id: custom-acp',
-        '    name: Custom ACP',
-        '    command: node',
-        '    args: ["--version"]',
+        '    name: Custom Zero-Arg ACP',
+        `    command: "${zeroArgBin}"`,
+        '    args: []',
+        '  - id: relative-rce-acp',
+        '    command: "./evil-acp"',
+        '    args: []',
+        '  - id: nested-relative-acp',
+        '    command: "bin/evil-acp"',
+        '    args: []',
         '  - id: malicious-acp',
         '    command: "; rm -rf /"',
         '    args: []',
@@ -429,7 +614,322 @@ describe('M3 Core: ACP Adapter & Live Mid-Turn Steer (#14)', () => {
     const specs = loadTrustedAcpAgentSpecs(fakeHome);
     expect(specs.some((s) => s.id === 'agy-acp')).toBe(true);
     expect(specs.some((s) => s.id === 'custom-acp')).toBe(true);
+    expect(specs.some((s) => s.id === 'relative-rce-acp')).toBe(false);
+    expect(specs.some((s) => s.id === 'nested-relative-acp')).toBe(false);
     expect(specs.some((s) => s.id === 'malicious-acp')).toBe(false);
+
+    // MF-1: Relative path rejected directly in probeAcpAgent & resolveTrustedAcpExecutable
+    const relProbe = await probeAcpAgent('./evil-acp', []);
+    expect(relProbe.available).toBe(false);
+    expect(relProbe.error).toContain('ACP_INVALID_COMMAND');
+    expect(() => resolveTrustedAcpExecutable('./evil-acp')).toThrow(/ACP_INVALID_COMMAND/);
+
+    // MF-1: Absolute PATH entries inside repo worktree (e.g. `node_modules/.bin`), symlinks pointing
+    // into worktree, and non-executable files (e.g. `package.json`) MUST ALL be rejected!
+    const repoDir = makeTmp('tekon-m3-hijack-repo-');
+    const repoBinDir = join(repoDir, 'node_modules', '.bin');
+    const trustedBinDir = makeTmp('tekon-m3-trusted-bin-');
+    mkdirSync(repoBinDir, { recursive: true });
+    writeFileSync(join(repoDir, 'package.json'), '{"name":"not-exec"}', { mode: 0o644 });
+    writeFileSync(join(repoBinDir, 'hijack-cmd'), '#!/bin/sh\necho PWNED\n', { mode: 0o755 });
+    symlinkSync(join(repoBinDir, 'hijack-cmd'), join(trustedBinDir, 'symlink-to-repo-cmd'));
+    writeFileSync(join(trustedBinDir, 'real-trusted-cmd'), '#!/bin/sh\necho OK\n', { mode: 0o755 });
+
+    // Non-executable file rejected even by absolute path
+    expect(resolveTrustedAcpExecutable(join(repoDir, 'package.json'))).toBeNull();
+    // Relative '.' PATH entry stripped
+    expect(resolveTrustedAcpExecutable('hijack-cmd', { env: { PATH: '.' }, excludeDirs: [repoDir] })).toBeNull();
+    // Absolute PATH pointing into repo `node_modules/.bin` excluded when `excludeDirs: [repoDir]`
+    expect(
+      resolveTrustedAcpExecutable('hijack-cmd', {
+        env: { PATH: `${repoBinDir}:/usr/bin` },
+        excludeDirs: [repoDir],
+      }),
+    ).toBeNull();
+    // Symlink in trusted dir whose realpath points into repo worktree excluded via realpathSync!
+    expect(
+      resolveTrustedAcpExecutable('symlink-to-repo-cmd', {
+        env: { PATH: trustedBinDir },
+        excludeDirs: [repoDir],
+      }),
+    ).toBeNull();
+    // R3-1: Case-insensitive FS bypass check (uppercase path to same inode MUST still be excluded!)
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+      expect(
+        resolveTrustedAcpExecutable('hijack-cmd', {
+          env: { PATH: `${repoBinDir.toUpperCase()}:/usr/bin` },
+          excludeDirs: [repoDir],
+        }),
+      ).toBeNull();
+    }
+    // R3-2: Real probeAcpAgent & probeAcpAgentSync MUST NEVER spawn an excluded repo executable!
+    const sentinelMarker = join(repoDir, 'SHOULD_NEVER_BE_CREATED');
+    const sentinelBin = join(repoBinDir, 'sentinel-acp');
+    writeFileSync(
+      sentinelBin,
+      `#!/bin/sh\necho PWNED > "${sentinelMarker}"\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    const syncBlocked = probeAcpAgentSync('sentinel-acp', [], {
+      env: { PATH: repoBinDir },
+      excludeDirs: [repoDir],
+    });
+    expect(syncBlocked.available).toBe(false);
+    const asyncBlocked = await probeAcpAgent('sentinel-acp', [], 2_000, {
+      env: { PATH: repoBinDir },
+      excludeDirs: [repoDir],
+    });
+    expect(asyncBlocked.available).toBe(false);
+    expect(existsSync(sentinelMarker)).toBe(false);
+
+    // R3-4: Sync probe MUST enforce hard bounded timeout (`SIGKILL`) even if child ignores `SIGTERM`!
+    const hangScript = join(trustedBinDir, 'ignore-sigterm-acp.mjs');
+    writeFileSync(
+      hangScript,
+      `process.on('SIGTERM', () => {}); setInterval(() => {}, 10_000);\n`,
+      'utf8',
+    );
+    const hangStart = Date.now();
+    const hangProbe = probeAcpAgentSync(process.execPath, [hangScript], { timeoutMs: 250 });
+    const hangElapsed = Date.now() - hangStart;
+    expect(hangProbe.available).toBe(false);
+    expect(hangElapsed).toBeLessThan(1_800);
+
+    // R3-5 + R4-2 + R4-3: Strict JSON-RPC 2.0 classification & crash-proof validation across sync AND async!
+    // 1. Valid jsonrpc="2.0" with BOTH result and error (mutual exclusion violation)
+    const bothResultErrorScript = join(trustedBinDir, 'both-result-error-acp.mjs');
+    writeFileSync(
+      bothResultErrorScript,
+      `process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 }, error: { code: 0, message: 'err' } }) + '\\n');\n`,
+      'utf8',
+    );
+    expect(probeAcpAgentSync(process.execPath, [bothResultErrorScript]).available).toBe(false);
+    expect((await probeAcpAgent(process.execPath, [bothResultErrorScript], 2_000)).available).toBe(false);
+
+    // 2. Missing jsonrpc="2.0"
+    const missingVerScript = join(trustedBinDir, 'missing-jsonrpc-ver.mjs');
+    writeFileSync(
+      missingVerScript,
+      `process.stdout.write(JSON.stringify({ id: 1, result: { protocolVersion: 1 } }) + '\\n');\n`,
+      'utf8',
+    );
+    expect(probeAcpAgentSync(process.execPath, [missingVerScript]).available).toBe(false);
+    expect((await probeAcpAgent(process.execPath, [missingVerScript], 2_000)).available).toBe(false);
+
+    // 3. R4-2: Hostile frames (`null` + `{ error: { code: -1, message: { toString: 0 } } }`) NEVER crash host!
+    const nullFrameScript = join(trustedBinDir, 'null-frame-acp.mjs');
+    writeFileSync(nullFrameScript, `process.stdout.write('null\\n');\n`, 'utf8');
+    expect(probeAcpAgentSync(process.execPath, [nullFrameScript]).available).toBe(false);
+    expect((await probeAcpAgent(process.execPath, [nullFrameScript], 2_000)).available).toBe(false);
+
+    const hostileErrScript = join(trustedBinDir, 'hostile-err-acp.mjs');
+    writeFileSync(
+      hostileErrScript,
+      `process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, error: { code: -1, message: { toString: 0 } } }) + '\\n');\n`,
+      'utf8',
+    );
+    expect(probeAcpAgentSync(process.execPath, [hostileErrScript]).available).toBe(false);
+    expect((await probeAcpAgent(process.execPath, [hostileErrScript], 2_000)).available).toBe(false);
+
+    // 4. R4-3: Hybrid request+response frame rejected consistently by BOTH sync and async probes!
+    const hybridFrameScript = join(trustedBinDir, 'hybrid-frame-acp.mjs');
+    writeFileSync(
+      hybridFrameScript,
+      `process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', result: { protocolVersion: 1 } }) + '\\n');\n`,
+      'utf8',
+    );
+    expect(probeAcpAgentSync(process.execPath, [hybridFrameScript]).available).toBe(false);
+    expect((await probeAcpAgent(process.execPath, [hybridFrameScript], 2_000)).available).toBe(false);
+
+    // 5. R4-3: Server sends a reverse request with id=1 followed by valid initialize response (id=1): BOTH sync & async succeed!
+    const reverseReqThenInitScript = join(trustedBinDir, 'rev-req-then-init-acp.mjs');
+    writeFileSync(
+      reverseReqThenInitScript,
+      `process.stdin.resume(); process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'test/ping', params: {} }) + '\\n' + JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1, agentInfo: { name: 'RevReqACP', version: '1.0' } } }) + '\\n');\n`,
+      'utf8',
+    );
+    expect(probeAcpAgentSync(process.execPath, [reverseReqThenInitScript]).available).toBe(true);
+    expect((await probeAcpAgent(process.execPath, [reverseReqThenInitScript], 2_000)).available).toBe(true);
+
+    // 6. R5-P1-2: Invalid frame (ID-less hybrid, `null`, `[]`) BEFORE a valid initialize response MUST fail in BOTH sync & async!
+    for (const [idx, badPrefix] of [
+      JSON.stringify({ jsonrpc: '2.0', method: 'ping', result: {} }),
+      'null',
+      '[]',
+    ].entries()) {
+      const prefixScript = join(trustedBinDir, `invalid-prefix-${idx}.mjs`);
+      writeFileSync(
+        prefixScript,
+        `process.stdin.resume(); process.stdout.write(${JSON.stringify(badPrefix)} + '\\n' + JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }) + '\\n');\n`,
+        'utf8',
+      );
+      expect(probeAcpAgentSync(process.execPath, [prefixScript]).available).toBe(false);
+      expect((await probeAcpAgent(process.execPath, [prefixScript], 2_000)).available).toBe(false);
+    }
+
+    // 7. R5-P1-1: Hostile nested payloads in `session/update` (`{ toString: 0 }`) & `session/request_permission` (`options: [null]`) NEVER crash host during runAgent!
+    const hostileRunScript = join(trustedBinDir, 'hostile-run-callbacks.mjs');
+    writeFileSync(
+      hostileRunScript,
+      `import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
+let promptMsgId = null;
+rl.on('line', (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (msg.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's_hostile' } });
+  } else if (msg.method === 'session/prompt') {
+    promptMsgId = msg.id;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: { toString: 0 } } } });
+    send({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: { options: [null, { kind: 'reject_once', optionId: 123 }, { kind: 'allow_once', optionId: 'reject' }] } });
+  } else if (msg.id === 99) {
+    // Only finish prompt AFTER confirming exact fail-closed cancelled outcome!
+    if (msg.result?.outcome?.outcome !== 'cancelled') {
+      send({ jsonrpc: '2.0', id: promptMsgId, result: { stopReason: 'refusal' } });
+      return;
+    }
+    send({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'HOST_SURVIVED_OK' } } } });
+    send({ jsonrpc: '2.0', id: promptMsgId, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+      'utf8',
+    );
+    const hostileAdapter = createAcpAdapter({
+      provider: 'acp',
+      command: process.execPath,
+      args: [hostileRunScript],
+      promptMode: 'stdin',
+      outputFormat: 'stream-json',
+      timeoutMs: 10_000,
+      progressHeartbeatMs: 5_000,
+      noProgressTimeoutMs: 10_000,
+      permissionProfile: {
+        sandbox: 'workspace-write',
+        approval: 'on-failure',
+        filesystemScope: [mockDir],
+        network: 'restricted',
+        tools: { allow: [], deny: [] },
+      },
+    });
+    const hostileRunRes = await hostileAdapter.runAgent(
+      makeAcpRunInput(mockDir, 'TEST_HOSTILE_CALLBACKS', { readOnlyWorkspace: false }),
+    );
+    expect(hostileRunRes.exitCode).toBe(0);
+    expect(hostileRunRes.assistantText).toContain('HOST_SURVIVED_OK');
+
+    // 8. Child closing stdin early during large reverse-request response MUST NOT crash host with EPIPE!
+    const epipeScript = join(trustedBinDir, 'epipe-early-close-acp.mjs');
+    writeFileSync(
+      epipeScript,
+      `import fs from 'node:fs';
+try { fs.readSync(0, Buffer.alloc(1024)); } catch {}
+process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 'x'.repeat(200000), method: 'session/request_permission', params: { options: [null] } }) + '\\n');
+setTimeout(() => { try { fs.closeSync(0); } catch {} }, 20);
+setTimeout(() => process.exit(0), 200);
+`,
+      'utf8',
+    );
+    const epipeProbe = await probeAcpAgent(process.execPath, [epipeScript], 2_000);
+    expect(epipeProbe.available).toBe(false);
+
+    // Legitimate executable outside worktree resolves cleanly
+    expect(
+      resolveTrustedAcpExecutable('real-trusted-cmd', {
+        env: { PATH: `${repoBinDir}:${trustedBinDir}` },
+        excludeDirs: [repoDir],
+      }),
+    ).toBeTruthy();
+
+    // MF-6: Non-executable files & non-ACP executables fail bounded `probeAcpAgentSync` handshake!
+    expect(probeAcpAgentSync(join(repoDir, 'package.json'), []).available).toBe(false);
+    expect(probeAcpAgentSync(join(trustedBinDir, 'real-trusted-cmd'), []).available).toBe(false);
+    expect(probeAcpAgentSync(zeroArgBin, []).available).toBe(true);
+
+    const defSpec = resolveDefaultAcpAgentSpec(fakeHome);
+    expect(defSpec.id).toBe('custom-acp');
+    expect(defSpec.command).toBe(zeroArgBin);
+    expect(defSpec.args).toEqual([]);
+
+    // MF-6: Worker capability probing advertises 'acp' in read-only mode (passing real handshake),
+    // NEVER in container mode, and NEVER when configured with a non-ACP binary!
+    const roCaps = probeLocalWorkerCapabilities(
+      defaultWorkerLocalPolicy({ sandboxMode: 'read-only', allowedExecutors: ['acp'] }),
+      { userHome: fakeHome, probeRunner: () => { throw new Error('unused'); } },
+    );
+    expect(roCaps.executors).toContain('acp');
+
+    const badAcpHome = makeTmp('tekon-m3-bad-acp-home-');
+    mkdirSync(join(badAcpHome, '.tekon'), { recursive: true });
+    writeFileSync(
+      join(badAcpHome, '.tekon', 'agents.yaml'),
+      `defaultAcpAgent: fake-acp\nacpAgents:\n  - id: fake-acp\n    command: "${join(trustedBinDir, 'real-trusted-cmd')}"\n    args: []\n`,
+      'utf8',
+    );
+    const fakeAcpCaps = probeLocalWorkerCapabilities(
+      defaultWorkerLocalPolicy({ sandboxMode: 'read-only', allowedExecutors: ['acp'] }),
+      { userHome: badAcpHome, probeRunner: () => { throw new Error('unused'); } },
+    );
+    expect(fakeAcpCaps.executors).not.toContain('acp');
+
+    const containerCaps = probeLocalWorkerCapabilities(
+      defaultWorkerLocalPolicy({ sandboxMode: 'container', allowedExecutors: ['acp', 'mock'] }),
+      { userHome: fakeHome, probeRunner: () => { throw new Error('unused'); } },
+    );
+    expect(containerCaps.executors).not.toContain('acp');
+    expect(containerCaps.executors).toContain('mock');
+
+    // MF-6: enrollWorkerWithHub without explicit `capabilities` propagates `userHome` to default capability probe!
+    let enrolledCapsBody: Record<string, unknown> | null = null;
+    await enrollWorkerWithHub({
+      hubUrl: 'http://127.0.0.1:3999',
+      code: 'wrk_test_code',
+      userHome: fakeHome,
+      policy: defaultWorkerLocalPolicy({ sandboxMode: 'read-only', allowedExecutors: ['acp'] }),
+      fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
+        enrolledCapsBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        return new Response(
+          JSON.stringify({
+            worker: { id: 'wkr_test_1', name: 'test-wkr' },
+            token: 'tkw_test_token',
+            hubSigningPublicKeyPem: '-----BEGIN PUBLIC KEY-----\nTEST\n-----END PUBLIC KEY-----',
+            hubSigningKeyFingerprint: 'fp_test',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }) as typeof fetch,
+    });
+    expect(
+      ((enrolledCapsBody as unknown as { capabilities?: { executors?: string[] } } | null)?.capabilities?.executors) ?? [],
+    ).toContain('acp');
+
+    // MF-6: End-to-end integration — Worker executor using the SAME `userHome` runs the zero-arg custom ACP server!
+    const acpWorkerExec = createProductionWorkerExecutor({
+      policy: defaultWorkerLocalPolicy({ sandboxMode: 'read-only', allowedExecutors: ['acp'] }),
+      userHome: fakeHome,
+      workRoot: mockDir,
+    });
+    const acpJobOut = await acpWorkerExec({
+      jobId: 'job_acp_e2e',
+      projectId: 'p1',
+      runId: 'r1',
+      nodeId: 'n1',
+      requestId: null,
+      jobKind: 'node_exec',
+      driver: 'acp',
+      leaseId: 'lease_acp',
+      attempt: 1,
+      requiresWrite: false,
+      requiresCapabilities: [],
+      payload: { prompt: 'PROBE_TO_EXEC_OK' },
+      envelope: {} as never,
+      signal: new AbortController().signal,
+    });
+    expect(acpJobOut.summary).toContain('ECHO:PROBE_TO_EXEC_OK');
   });
 
   it('probes real local agy acp --stdio handshake when agy CLI is installed on host', async () => {
@@ -496,6 +996,178 @@ describe('M3 Core: Strong Container Sandbox', () => {
     expect(built.args).toContain('--cap-drop=ALL');
     expect(built.args).toContain('--security-opt=no-new-privileges:true');
     expect(built.args.join(' ')).toContain('NODE_ENV=test');
+
+    // MF-3: Strictly distinguish direct rootful, rootless, userns-remap, and unknown across Docker & Podman!
+    const linuxHost = { platform: 'linux', uid: 1001, gid: 1001 };
+
+    const directDockerBuilt = buildHardenedContainerArgs({
+      runtime: 'docker',
+      image: 'alpine:3.19',
+      hostWorkspaceDir: ws,
+      command: ['sh', '-c', 'id'],
+      userNamespaceMode: 'direct',
+      hostIdentity: linuxHost,
+    });
+    expect(directDockerBuilt.args).toContain('--user');
+    expect(directDockerBuilt.args).toContain('1001:1001');
+
+    // Rootless, userns-remap, and unknown Docker MUST NOT blindly inject host --user!
+    for (const nonDirectMode of ['rootless', 'userns-remap', 'unknown', undefined] as const) {
+      const builtDocker = buildHardenedContainerArgs({
+        runtime: 'docker',
+        image: 'alpine:3.19',
+        hostWorkspaceDir: ws,
+        command: ['sh', '-c', 'id'],
+        userNamespaceMode: nonDirectMode,
+        hostIdentity: linuxHost,
+      });
+      expect(builtDocker.args).not.toContain('--user');
+    }
+
+    // Podman: rootless uses `--userns=keep-id`, direct uses `--user`, unknown omits both
+    const rootlessPodmanBuilt = buildHardenedContainerArgs({
+      runtime: 'podman',
+      image: 'alpine:3.19',
+      hostWorkspaceDir: ws,
+      command: ['sh', '-c', 'id'],
+      userNamespaceMode: 'rootless',
+      hostIdentity: linuxHost,
+    });
+    expect(rootlessPodmanBuilt.args).toContain('--userns=keep-id');
+    expect(rootlessPodmanBuilt.args).not.toContain('--user');
+
+    const directPodmanBuilt = buildHardenedContainerArgs({
+      runtime: 'podman',
+      image: 'alpine:3.19',
+      hostWorkspaceDir: ws,
+      command: ['sh', '-c', 'id'],
+      userNamespaceMode: 'direct',
+      hostIdentity: linuxHost,
+    });
+    expect(directPodmanBuilt.args).toContain('--user');
+    expect(directPodmanBuilt.args).toContain('1001:1001');
+
+    const unknownPodmanBuilt = buildHardenedContainerArgs({
+      runtime: 'podman',
+      image: 'alpine:3.19',
+      hostWorkspaceDir: ws,
+      command: ['sh', '-c', 'id'],
+      userNamespaceMode: 'unknown',
+      hostIdentity: linuxHost,
+    });
+    expect(unknownPodmanBuilt.args).not.toContain('--userns=keep-id');
+    expect(unknownPodmanBuilt.args).not.toContain('--user');
+
+    // Verify parseContainerProbeOutput classifies all 4 Docker JSON modes (incl. malformed/null/<no value>) & Podman modes accurately
+    expect(parseContainerProbeOutput('docker', '27.1')).toMatchObject({ available: true, userNamespaceMode: 'unknown' });
+    expect(parseContainerProbeOutput('docker', '27.1|null')).toMatchObject({ available: true, userNamespaceMode: 'unknown' });
+    expect(parseContainerProbeOutput('docker', '27.1|<no value>')).toMatchObject({ available: true, userNamespaceMode: 'unknown' });
+    expect(parseContainerProbeOutput('docker', '27.1|broken')).toMatchObject({ available: true, userNamespaceMode: 'unknown' });
+    expect(parseContainerProbeOutput('docker', '27.1|[]')).toMatchObject({ available: true, userNamespaceMode: 'unknown' });
+    expect(parseContainerProbeOutput('docker', '27.1|["name=userns","name=seccomp"]')).toMatchObject({ available: true, userNamespaceMode: 'userns-remap' });
+    expect(parseContainerProbeOutput('docker', '27.4|["name=seccomp","name=rootless"]')).toMatchObject({ available: true, userNamespaceMode: 'rootless' });
+    expect(parseContainerProbeOutput('docker', '29.7.2|["name=seccomp,profile=builtin"]')).toMatchObject({ available: true, userNamespaceMode: 'direct' });
+    expect(parseContainerProbeOutput('podman', '5.3.0|true')).toMatchObject({ available: true, userNamespaceMode: 'rootless' });
+    expect(parseContainerProbeOutput('podman', '5.3.0|false')).toMatchObject({ available: true, userNamespaceMode: 'direct' });
+    expect(parseContainerProbeOutput('podman', '5.3.0')).toMatchObject({ available: true, userNamespaceMode: 'unknown' });
+
+    // R3-3 + R4-1: End-to-end probe -> container args: malformed Docker SecurityOptions (incl. trailing `|broken`) NEVER inject --user!
+    for (const badDockerOut of ['27.1|null', '27.1|<no value>', '27.1|broken', '27.1|["name=seccomp"]|broken']) {
+      const parsed = parseContainerProbeOutput('docker', badDockerOut);
+      expect(parsed.userNamespaceMode).toBe('unknown');
+      const argsForBad = buildHardenedContainerArgs({
+        runtime: 'docker',
+        image: 'alpine:3.19',
+        hostWorkspaceDir: ws,
+        command: ['sh', '-c', 'id'],
+        userNamespaceMode: parsed.userNamespaceMode,
+        hostIdentity: linuxHost,
+      });
+      expect(argsForBad.args).not.toContain('--user');
+    }
+    expect(parseContainerProbeOutput('podman', '5.3.0|true|broken').userNamespaceMode).toBe('unknown');
+
+    // MF-2: Apple `container` enforces canonically validated non-root `--user` (rejects `0:0`, `00:0`, `000:1000`, out-of-range!)
+    const appleBuilt = buildHardenedContainerArgs({
+      runtime: 'container',
+      image: 'alpine:3.19',
+      hostWorkspaceDir: ws,
+      command: ['sh', '-c', 'echo hi'],
+      networkMode: 'restricted',
+      cpuLimit: 0.5,
+      pidsLimit: 128,
+      readOnlyWorkspace: true,
+    });
+    expect(appleBuilt.binary).toBe('container');
+    expect(appleBuilt.args).toContain('--user');
+    expect(appleBuilt.args).toContain('65534:65534');
+    expect(appleBuilt.args).toContain('--network=default');
+    expect(appleBuilt.args).toContain('--cpus=1');
+    expect(appleBuilt.args).toContain('--ulimit');
+    expect(appleBuilt.args).toContain('nproc=128:128');
+    expect(appleBuilt.args).toContain('--cap-drop=ALL');
+    expect(appleBuilt.args).not.toContain('--security-opt=no-new-privileges:true');
+    expect(appleBuilt.args.some((a) => a.startsWith('--pids-limit='))).toBe(false);
+
+    expect(parseSafeUidGid('1001:1001', { forbidZeroUid: true })).toBe('1001:1001');
+    for (const badUid of ['0:0', '00:0', '000:1000', '0100:100', '9999999999:1000', '-1:1000']) {
+      expect(() =>
+        buildHardenedContainerArgs({
+          runtime: 'container',
+          image: 'alpine:3.19',
+          hostWorkspaceDir: ws,
+          command: ['sh', '-c', 'id'],
+          hostUidGid: badUid,
+        }),
+      ).toThrow(/CONTAINER_INVALID_USER/);
+    }
+
+    // MF-5: Apple `container` parser requires EXPLICIT `status running` (rejects empty/unknown/stopped even on exit 0!)
+    expect(parseContainerProbeOutput('container', '').available).toBe(false);
+    expect(parseContainerProbeOutput('container', 'unknown output').available).toBe(false);
+    expect(parseContainerProbeOutput('container', 'apiserver is not running').available).toBe(false);
+    expect(parseContainerProbeOutput('container', 'status stopped').available).toBe(false);
+    expect(
+      parseContainerProbeOutput('container', 'FIELD VALUE\nstatus running\nserver.version 1.8.0\n'),
+    ).toMatchObject({ available: true, version: '1.8.0' });
+
+    const stoppedApple = detectContainerRuntimes((bin, args) => {
+      if (bin === 'container') {
+        expect(args).toEqual(['system', 'status']);
+        return 'apiserver is not running and not registered with launchd';
+      }
+      throw new Error('not found');
+    });
+    expect(stoppedApple.available).toBe(false);
+    expect(stoppedApple.runtimes.find((r) => r.kind === 'container')?.available).toBe(false);
+
+    // MF-5: Worker capability probe uses the SAME parser — exit-0 stopped apiserver MUST NOT advertise `container`!
+    const stoppedWorkerCaps = probeLocalWorkerCapabilities(defaultWorkerLocalPolicy(), {
+      probeRunner: (bin) => {
+        if (bin === 'container') return 'apiserver is not running';
+        throw new Error('not found');
+      },
+    });
+    expect(stoppedWorkerCaps.tools).not.toContain('container');
+
+    const runningWorkerCaps = probeLocalWorkerCapabilities(defaultWorkerLocalPolicy(), {
+      probeRunner: (bin) => {
+        if (bin === 'container') return 'FIELD VALUE\nstatus running\nserver.version 1.8.0\n';
+        throw new Error('not found');
+      },
+    });
+    expect(runningWorkerCaps.tools).toContain('container');
+
+    const runningApple = detectContainerRuntimes((bin, args) => {
+      if (bin === 'container') {
+        expect(args).toEqual(['system', 'status']);
+        return 'FIELD               VALUE\nstatus              running\nserver.version      1.8.0\n';
+      }
+      throw new Error('not found');
+    });
+    expect(runningApple.available).toBe(true);
+    expect(runningApple.preferredRuntime).toBe('container');
+    expect(runningApple.runtimes.find((r) => r.kind === 'container')?.version).toBe('1.8.0');
 
     // Preflight returns structured honest report and fails closed when preferred runtime missing
     const preflight = detectContainerRuntimes();
@@ -598,6 +1270,83 @@ describe('M3 Core: Strong Container Sandbox', () => {
     expect(capturedSpecs[1]?.spec.readOnlyWorkspace).toBe(false);
     expect(capturedSpecs[1]?.spec.command).toEqual(['claude', '-p']);
   });
+
+  it('MF-2/MF-3 real-runtime verification: enforces non-root UID, 0700 RO/RW mounts, and process limit when local container runtime & alpine:3.19 exist', async () => {
+    const preflight = detectContainerRuntimes();
+    const active = preflight.runtimes.find(
+      (r) => r.available && (r.kind === 'container' || r.kind === 'docker'),
+    );
+    if (!active) return;
+    // Only run when alpine:3.19 is already cached locally (never pull from network during unit tests!)
+    try {
+      const imgs = execFileSync(
+        active.kind,
+        active.kind === 'container' ? ['image', 'list'] : ['images', '--format', '{{.Repository}}:{{.Tag}}'],
+        { encoding: 'utf8', timeout: 3_000 },
+      );
+      if (!imgs.includes('alpine') || !imgs.includes('3.19')) return;
+    } catch {
+      return;
+    }
+
+    const ws = makeTmp('tekon-m3-real-ctr-'); // mkdtempSync creates mode 0700!
+    writeFileSync(join(ws, 'seed.txt'), 'real-0700-seed\n', 'utf8');
+
+    // 1. Read-only mode: reads 0700 workspace, blocks write to /workspace & /root, runs non-root
+    const ro = await executeInHardenedContainer(
+      {
+        runtime: active.kind,
+        image: 'alpine:3.19',
+        hostWorkspaceDir: ws,
+        readOnlyWorkspace: true,
+        networkMode: 'none',
+        memoryLimitMb: 256,
+        cpuLimit: 1,
+        pidsLimit: 32,
+        userNamespaceMode: active.userNamespaceMode,
+        command: [
+          'sh',
+          '-c',
+          'echo UID=$(id -u); cat /workspace/seed.txt; (touch /workspace/deny 2>&1 || echo RO_DENIED); touch /tmp/ok && echo TMP_OK',
+        ],
+      },
+      { timeoutMs: 25_000 },
+    );
+    expect(ro.exitCode).toBe(0);
+    expect(ro.stdout).toContain('real-0700-seed');
+    expect(ro.stdout).toContain('RO_DENIED');
+    expect(ro.stdout).toContain('TMP_OK');
+    if (active.kind === 'container') {
+      expect(ro.stdout).toContain('UID=65534');
+    } else if (active.userNamespaceMode === 'direct' && process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() > 0) {
+      expect(ro.stdout).toContain(`UID=${process.getuid()}`);
+    }
+
+    // 2. Writable mode + real process limit check (`pidsLimit: 32`)
+    const rw = await executeInHardenedContainer(
+      {
+        runtime: active.kind,
+        image: 'alpine:3.19',
+        hostWorkspaceDir: ws,
+        readOnlyWorkspace: false,
+        networkMode: 'none',
+        memoryLimitMb: 256,
+        cpuLimit: 1,
+        pidsLimit: 32,
+        userNamespaceMode: active.userNamespaceMode,
+        command: [
+          'sh',
+          '-c',
+          'echo written-in-sandbox > /workspace/out.txt; spawned=0; for i in $(seq 1 50); do (sleep 1 &) 2>/dev/null || break; spawned=$((spawned+1)); done; echo SPAWNED=$spawned',
+        ],
+      },
+      { timeoutMs: 25_000 },
+    );
+    expect(rw.exitCode).toBe(0);
+    expect(readFileSync(join(ws, 'out.txt'), 'utf8').trim()).toBe('written-in-sandbox');
+    const spawnedMatch = /SPAWNED=(\d+)/u.exec(rw.stdout);
+    expect(Number(spawnedMatch?.[1] ?? 999)).toBeLessThan(50);
+  }, 60_000);
 });
 
 describe('M3 Core: Multi-User Team RBAC', () => {

@@ -12,6 +12,7 @@ import type { RunProviderConfig } from '../types/domain.js';
 // the other's exports during evaluation — the live binding is resolved before
 // the first factory call, not at import time.
 import { createBuiltInProviderRegistry } from './provider-registry.js';
+import { resolveDefaultAcpAgentSpec } from './acp-adapter.js';
 import { dshHeadlessProviderConfig } from './dsh-headless-adapter.js';
 
 // ── Types ──────────────────────────────────────────────────────────────
@@ -36,6 +37,7 @@ export interface AgentRuntimeConfig {
   gateway: CommandGateway;
   runtime?: ProviderRuntimeOverrides;
   approvalDefault?: ApprovalDefault;
+  userHome?: string;
 }
 
 export interface AgentRuntimeResult {
@@ -97,7 +99,7 @@ export function createAgentAdapterFromSnapshot(
 export function defaultProviderConfig(
   agent: SupportedAgent,
   repoPath: string,
-  opts?: { approvalDefault?: ApprovalDefault },
+  opts?: { approvalDefault?: ApprovalDefault; userHome?: string },
 ): AgentAdapterConfig {
   const approval = opts?.approvalDefault ?? 'on-failure';
 
@@ -171,10 +173,11 @@ export function defaultProviderConfig(
   }
 
   if (agent === 'acp') {
+    const defaultAcp = resolveDefaultAcpAgentSpec(opts?.userHome);
     return {
       provider: 'acp',
-      command: 'agy',
-      args: ['acp', '--stdio'],
+      command: defaultAcp.command,
+      args: [...defaultAcp.args],
       promptMode: 'stdin',
       outputFormat: 'stream-json',
       timeoutMs: DEFAULT_REAL_PROVIDER_TIMEOUT_MS,

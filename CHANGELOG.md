@@ -1,5 +1,17 @@
 # 变更日志
 
+## 0.47.1 — 2026-12-30
+
+- **真实跨 OS 物理机、双容器运行时（Apple `container` 1.8.0 + Linux Docker 29.7.2）与双 ACP 服务端（`agy acp` + `traex acp`）实测补强**：
+  - **Apple `container` 1.8.0 强沙箱兼容与非 root `RLIMIT_NPROC` 落地（macOS arm64）**：`detectContainerRuntimes` / `detectContainerRuntimesAsync` 与 Worker 能力探测共用 `parseContainerProbeOutput('container', ...)`，改用 `container system status` 并严格要求显式 `status running`（彻底消除未启动时退出码 0 / 空输出 / 未知输出的误报）；`buildHardenedContainerArgs` 为 Apple `container` 适配 `--network=default`（受限网络）、正整数 `--cpus`、`--ulimit nproc` 替换 `--pids-limit`、移除不兼容的 `--security-opt`，并强制通过 `parseSafeUidGid` 数值校验的非 root `--user`（默认 `65534:65534`，拒绝 `0:0`/`00:0` 及越界值），使 Linux 访客内核 `RLIMIT_NPROC` 真正生效（本机实测 `0700` 工作目录 RO/RW 与 `nproc=32` 进程上限截断通过）。
+  - **Linux Docker / Podman 用户命名空间精确映射**：`detectContainerRuntimes` 通过 `{{.ServerVersion}}|{{json .SecurityOptions}}` 与 `{{.Version.Version}}|{{.Host.Security.Rootless}}` 严格解析 4 态 `userNamespaceMode`（`direct` / `rootless` / `userns-remap` / `unknown`），按首个 `|` 完整切分拒绝尾部垃圾误判；仅在确认为 `direct` 未重映射 rootful Docker/Podman 时自动注入宿主 `--user uid:gid`（修复 `--cap-drop=ALL` 下 `0700` 宿主工作目录权限报错且不遗留 root 文件），Rootless Podman 改用 `--userns=keep-id`，Rootless / `userns-remap` / `unknown` Docker 绝不盲注。
+  - **ACP v1 协议规范兼容与安全加固**：
+    - `assertSafeAcpCommand` 拒绝相对路径，`resolveTrustedAcpExecutable` 通过 `realpathSync` + `dev:ino` 祖先目录比对（免疫 macOS APFS / Windows 大小写绕过与指向工作树的软链）+ POSIX `X_OK` 普通文件校验，并在裸命令 PATH 解析中默认排除 `process.cwd()` 与工作树；`probeAcpAgent` / `probeAcpAgentSync` / `AcpStdioClient` 全链路共享。
+    - `session/resume` 严格仅按 ACP v1 `sessionCapabilities.resume` 声明触发（移除 `loadSession` 隐式授权），支持规范允许的空对象 `{}` 响应（适配 Linux `dbc` 上的 `traex acp serve` `0.225.0`），并拒绝缺失/`null`/非对象结果及不一致的 `sessionId`（`ACP_SESSION_MISMATCH`）。
+    - 新增共享防崩溃 `classifyJsonRpcFrame` + `parseStrictJsonRpcResult`（统一同步/异步非法帧 fail-closed 策略、`jsonrpc === "2.0"`、`result`/`error` 互斥与恶意对象防护）、`AcpStdioClient` stdio 管道 `EPIPE` 防崩溃监听、`session/request_permission` 重复 `optionId` 冲突即取消、以及 `probeAcpAgentSync` 的 `SIGKILL` 硬超时边界；支持用户级 `~/.tekon/agents.yaml` 配置 `defaultAcpAgent` 且保留自定义空 `args: []`。
+  - **Worker 能力探测一致性与 CLI 软链入口修复**：`probeLocalWorkerCapabilities` 在 `sandboxMode: 'container'` 下不再误报 `acp`，在非容器模式下通过 `probeAcpAgentSync` 完成有界 ACP v1 握手校验，`enrollWorkerWithHub` / `TekonWorkerDaemon` / `createProductionWorkerExecutor` 全链路统一传递 `userHome`；修复 `packages/cli/src/index.ts` 通过 `realpathSync` 校验主入口，解决 Linux 软链 `/home`（如 `dbc`）及全局软链安装下静默退出无输出问题。
+  - **独立审阅与双机实测归档**：经 Codex (`gpt-6.3-astra`) 多轮对抗复审收敛至 **`APPROVE / Must Fix: 0`**；全仓 `pnpm typecheck` 3/3 + `pnpm test --run` **301/301（3,060 passed / 1 skipped）**；完成本机 macOS arm64 Apple `container` 1.8.0 + `agy acp --stdio` 1.6.5 与远端 Linux x86_64 `dbc` Docker 29.7.2 + `traex acp serve` 0.225.0 跨物理机 HTTPS TLS + Git Bundle 端到端实测，详见 [v0.47.1 真实跨 OS 与双容器/双 ACP 验收归档](docs/reviews/2026-12-30-v0.47.1-real-host-cross-os-acceptance.md)。
+
 ## 0.47.0 — 2026-12-30
 
 - **ADE M3 收官里程碑 — 开放 Agent 生态（ACP）、强容器沙箱、多用户团队 RBAC、项目记忆、Eval 模型推荐、脱敏导出与可恢复留存清理（并关闭 Issue #50）**：

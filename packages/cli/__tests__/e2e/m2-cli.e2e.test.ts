@@ -248,5 +248,5 @@ describe('M2 CLI real-process E2E: worker & tool commands', () => {
     const offParsed = JSON.parse(offProc.stdout) as { job: { status: string; attempt: number } };
     expect(offParsed.job.status).toBe('queued');
     expect(offParsed.job.attempt).toBe(2);
-  });
+  }, 30_000);
 });

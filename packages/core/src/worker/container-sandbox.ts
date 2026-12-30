@@ -5,10 +5,14 @@ import { dirname, resolve, sep } from 'node:path';
 
 export type ContainerRuntimeKind = 'docker' | 'podman' | 'container';
 
+export type ContainerUserNamespaceMode = 'direct' | 'rootless' | 'userns-remap' | 'unknown';
+
 export interface ContainerRuntimeProbe {
   kind: ContainerRuntimeKind;
   available: boolean;
   version: string | null;
+  /** User-namespace mapping mode detected from daemon info (`direct` = unremapped rootful host UIDs). */
+  userNamespaceMode?: ContainerUserNamespaceMode;
   reason?: string;
 }
 
@@ -31,6 +35,65 @@ export interface HardenedContainerSpec {
   pidsLimit?: number;
   /** Explicit allowlist of non-secret env vars to pass into container (NEVER inherits host env!). */
   env?: Record<string, string>;
+  /**
+   * Optional explicit `uid:gid` passed to `--user`.
+   * - Apple `container`: defaults to non-root `'65534:65534'` so Linux `RLIMIT_NPROC` (`--ulimit nproc`)
+   *   is genuinely enforced by the guest kernel (UID 0 is exempt from `RLIMIT_NPROC`!).
+   * - Rootful unremapped (`userNamespaceMode === 'direct'`) Linux `docker`/`podman`: defaults to current
+   *   non-root host `uid:gid` so `--cap-drop=ALL` can access `0700` host worktrees without root-owned files.
+   * - Rootless / `userns-remap` / `unknown` Docker: never blindly injects host UID/GID.
+   * - Rootless Podman: uses `--userns=keep-id` on Linux non-root hosts.
+   */
+  hostUidGid?: string | null;
+  /**
+   * User-namespace mapping mode of the target container daemon, auto-probed by
+   * `detectContainerRuntimes()` / `resolveContainerRuntimeProbeOrThrow()`.
+   */
+  userNamespaceMode?: ContainerUserNamespaceMode;
+  /** Optional host platform/uid/gid override for deterministic unit testing of Linux mapping branches. */
+  hostIdentity?: { platform?: string; uid?: number; gid?: number };
+}
+
+const SAFE_UID_GID_RE = /^\d{1,10}:\d{1,10}$/u;
+const MAX_POSIX_ID = 2_147_483_647;
+const APPLE_CONTAINER_DEFAULT_NONROOT_UID_GID = '65534:65534';
+
+/**
+ * MF-2: Numerically parses and validates `uid:gid`:
+ * - Rejects leading zeros (`00:0`, `000:1000`), non-integer or out-of-range IDs (> 2_147_483_647)
+ * - When `forbidZeroUid` is true (Apple `container`), rejects numerical UID 0 so `RLIMIT_NPROC` applies!
+ */
+export function parseSafeUidGid(
+  raw: string,
+  options?: { forbidZeroUid?: boolean },
+): string {
+  const trimmed = raw.trim();
+  if (!SAFE_UID_GID_RE.test(trimmed)) {
+    throw new Error(`CONTAINER_INVALID_USER: 非法容器用户标识 '${raw}'。`);
+  }
+  const [uStr, gStr] = trimmed.split(':') as [string, string];
+  const uid = Number(uStr);
+  const gid = Number(gStr);
+  if (
+    !Number.isSafeInteger(uid) ||
+    !Number.isSafeInteger(gid) ||
+    uid < 0 ||
+    gid < 0 ||
+    uid > MAX_POSIX_ID ||
+    gid > MAX_POSIX_ID ||
+    String(uid) !== uStr ||
+    String(gid) !== gStr
+  ) {
+    throw new Error(
+      `CONTAINER_INVALID_USER: 容器用户标识 '${raw}' 超出合法范围或包含前导零。`,
+    );
+  }
+  if (options?.forbidZeroUid && uid === 0) {
+    throw new Error(
+      `CONTAINER_INVALID_USER: Apple container 必须使用非零 UID（拒绝 '${raw}' 以确保 RLIMIT_NPROC 生效）。`,
+    );
+  }
+  return `${uid}:${gid}`;
 }
 
 const SAFE_OCI_IMAGE_RE =
@@ -121,6 +184,111 @@ export function assertSafeOciImage(image: string): string {
   return trimmed;
 }
 
+export function parseContainerProbeOutput(
+  kind: ContainerRuntimeKind,
+  rawOut: string,
+): {
+  available: boolean;
+  version: string | null;
+  userNamespaceMode?: ContainerUserNamespaceMode;
+  reason?: string;
+} {
+  const trimmed = rawOut.trim();
+  if (!trimmed) {
+    return {
+      available: false,
+      version: null,
+      reason: `${kind} 探测返回空输出`,
+    };
+  }
+  if (kind === 'container') {
+    // MF-5: Require an EXPLICIT `status running` line — empty/unknown/stopped outputs MUST fail closed!
+    if (/not running|stopped/iu.test(trimmed)) {
+      return {
+        available: false,
+        version: null,
+        userNamespaceMode: 'direct',
+        reason: trimmed.split(/\r?\n/u)[0]?.slice(0, 120) || 'apiserver is not running',
+      };
+    }
+    const statusMatch = /^\s*status\s+(\S+)/im.exec(trimmed);
+    if (!statusMatch || statusMatch[1]!.toLowerCase() !== 'running') {
+      return {
+        available: false,
+        version: null,
+        userNamespaceMode: 'direct',
+        reason: statusMatch
+          ? `Apple container status is '${statusMatch[1]}' (expected 'running')`
+          : 'Apple container 未返回明确的 running 状态',
+      };
+    }
+    const verMatch =
+      /^\s*server\.version\s+(\S+)/im.exec(trimmed) ??
+      /^\s*client\.version\s+(\S+)/im.exec(trimmed);
+    const ver = verMatch?.[1]?.slice(0, 64) || 'ready';
+    return { available: true, version: ver, userNamespaceMode: 'direct' };
+  }
+  const firstLine = trimmed.split(/\r?\n/u)[0] ?? '';
+  if (kind === 'docker') {
+    const sepIdx = firstLine.indexOf('|');
+    const verPart = sepIdx >= 0 ? firstLine.slice(0, sepIdx) : firstLine;
+    const secPart = sepIdx >= 0 ? firstLine.slice(sepIdx + 1) : '';
+    const ver = verPart.trim().slice(0, 64) || 'ready';
+    const secTrim = secPart.trim();
+    // MF-3 + R3-3 + R4-1: Slice after FIRST `|` only so trailing garbage like `27.1|["name=seccomp"]|broken`
+    // is NEVER truncated before `JSON.parse`; strictly require non-empty string array else `unknown`!
+    let userNamespaceMode: ContainerUserNamespaceMode = 'unknown';
+    if (sepIdx >= 0 && secTrim.length > 0) {
+      try {
+        const parsedSec = JSON.parse(secTrim) as unknown;
+        if (
+          Array.isArray(parsedSec) &&
+          parsedSec.length > 0 &&
+          parsedSec.every((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        ) {
+          if (parsedSec.some((item) => /\bname=rootless\b/iu.test(item))) {
+            userNamespaceMode = 'rootless';
+          } else if (parsedSec.some((item) => /\bname=userns\b/iu.test(item))) {
+            userNamespaceMode = 'userns-remap';
+          } else {
+            userNamespaceMode = 'direct';
+          }
+        }
+      } catch {
+        userNamespaceMode = 'unknown';
+      }
+    }
+    return { available: true, version: ver, userNamespaceMode };
+  }
+  if (kind === 'podman') {
+    const sepIdx = firstLine.indexOf('|');
+    const verPart = sepIdx >= 0 ? firstLine.slice(0, sepIdx) : firstLine;
+    const rootlessPart = sepIdx >= 0 ? firstLine.slice(sepIdx + 1) : '';
+    const ver = verPart.trim().slice(0, 64) || 'ready';
+    const rl = rootlessPart.trim().toLowerCase();
+    const userNamespaceMode: ContainerUserNamespaceMode =
+      sepIdx < 0
+        ? 'unknown'
+        : rl === 'true'
+          ? 'rootless'
+          : rl === 'false'
+            ? 'direct'
+            : 'unknown';
+    return { available: true, version: ver, userNamespaceMode };
+  }
+  return { available: true, version: firstLine.slice(0, 64) || 'ready', userNamespaceMode: 'unknown' };
+}
+
+const CONTAINER_PROBE_CANDIDATES: ReadonlyArray<{
+  kind: ContainerRuntimeKind;
+  bin: string;
+  checkArgs: string[];
+}> = [
+  { kind: 'docker', bin: 'docker', checkArgs: ['info', '--format', '{{.ServerVersion}}|{{json .SecurityOptions}}'] },
+  { kind: 'podman', bin: 'podman', checkArgs: ['info', '--format', '{{.Version.Version}}|{{.Host.Security.Rootless}}'] },
+  { kind: 'container', bin: 'container', checkArgs: ['system', 'status'] },
+];
+
 /**
  * Honestly probes local container runtimes (`docker`, `podman`, Apple `container`).
  * NEVER fabricates availability when no runtime daemon is installed or reachable!
@@ -128,13 +296,8 @@ export function assertSafeOciImage(image: string): string {
 export function detectContainerRuntimes(
   probeRunner?: (bin: string, args: string[]) => string,
 ): ContainerRuntimePreflight {
-  const candidates: Array<{ kind: ContainerRuntimeKind; bin: string; checkArgs: string[] }> = [
-    { kind: 'docker', bin: 'docker', checkArgs: ['info', '--format', '{{.ServerVersion}}'] },
-    { kind: 'podman', bin: 'podman', checkArgs: ['info', '--format', '{{.Version.Version}}'] },
-    { kind: 'container', bin: 'container', checkArgs: ['--version'] },
-  ];
   const runtimes: ContainerRuntimeProbe[] = [];
-  for (const c of candidates) {
+  for (const c of CONTAINER_PROBE_CANDIDATES) {
     try {
       const out = probeRunner
         ? probeRunner(c.bin, c.checkArgs)
@@ -143,8 +306,14 @@ export function detectContainerRuntimes(
             stdio: ['ignore', 'pipe', 'pipe'],
             timeout: 2_500,
           });
-      const ver = out.trim().split(/\r?\n/u)[0]?.slice(0, 64) || 'ready';
-      runtimes.push({ kind: c.kind, available: true, version: ver });
+      const parsed = parseContainerProbeOutput(c.kind, out);
+      runtimes.push({
+        kind: c.kind,
+        available: parsed.available,
+        version: parsed.version,
+        ...(parsed.userNamespaceMode ? { userNamespaceMode: parsed.userNamespaceMode } : {}),
+        ...(parsed.reason ? { reason: parsed.reason } : {}),
+      });
     } catch (err) {
       runtimes.push({
         kind: c.kind,
@@ -177,13 +346,8 @@ export async function detectContainerRuntimesAsync(options?: {
   if (!options?.forceRefresh && cachedPreflight && Date.now() < cachedPreflight.expiresAt) {
     return cachedPreflight.value;
   }
-  const candidates: Array<{ kind: ContainerRuntimeKind; bin: string; checkArgs: string[] }> = [
-    { kind: 'docker', bin: 'docker', checkArgs: ['info', '--format', '{{.ServerVersion}}'] },
-    { kind: 'podman', bin: 'podman', checkArgs: ['info', '--format', '{{.Version.Version}}'] },
-    { kind: 'container', bin: 'container', checkArgs: ['--version'] },
-  ];
   const runtimes = await Promise.all(
-    candidates.map(
+    CONTAINER_PROBE_CANDIDATES.map(
       (c) =>
         new Promise<ContainerRuntimeProbe>((resolveProbe) => {
           execFile(
@@ -199,8 +363,14 @@ export async function detectContainerRuntimesAsync(options?: {
                   reason: err.message.split(/\r?\n/u)[0]?.slice(0, 120) || 'unavailable',
                 });
               } else {
-                const ver = String(stdout ?? '').trim().split(/\r?\n/u)[0]?.slice(0, 64) || 'ready';
-                resolveProbe({ kind: c.kind, available: true, version: ver });
+                const parsed = parseContainerProbeOutput(c.kind, String(stdout ?? ''));
+                resolveProbe({
+                  kind: c.kind,
+                  available: parsed.available,
+                  version: parsed.version,
+                  ...(parsed.userNamespaceMode ? { userNamespaceMode: parsed.userNamespaceMode } : {}),
+                  ...(parsed.reason ? { reason: parsed.reason } : {}),
+                });
               }
             },
           );
@@ -379,7 +549,9 @@ export function buildHardenedContainerArgs(spec: HardenedContainerSpec): {
   const cpus = Math.max(0.25, Math.min(16, spec.cpuLimit ?? 2));
   const pids = Math.max(32, Math.min(2048, Math.floor(spec.pidsLimit ?? 256)));
   const mountMode = spec.readOnlyWorkspace === true ? 'ro' : 'rw';
-  const networkFlag = spec.networkMode === 'restricted' ? 'bridge' : 'none';
+  const isAppleContainer = spec.runtime === 'container';
+  const networkFlag =
+    spec.networkMode === 'restricted' ? (isAppleContainer ? 'default' : 'bridge') : 'none';
 
   const args: string[] = [
     'run',
@@ -390,15 +562,69 @@ export function buildHardenedContainerArgs(spec: HardenedContainerSpec): {
     '--tmpfs',
     '/tmp:rw,noexec,nosuid,size=256m',
     '--cap-drop=ALL',
-    '--security-opt=no-new-privileges:true',
-    `--pids-limit=${pids}`,
-    `--memory=${memMb}m`,
-    `--cpus=${cpus}`,
-    '-v',
-    `${realWorkspaceDir}:/workspace:${mountMode}`,
-    '-w',
-    '/workspace',
   ];
+
+  if (isAppleContainer) {
+    // MF-2: Apple `container` isolates in a hardware Virtualization.framework Linux microVM and uses
+    // `--ulimit nproc` (no `--pids-limit`). Linux exempts real UID 0 from `RLIMIT_NPROC`, so we
+    // ALWAYS enforce a canonically validated non-root `--user` (default `65534:65534`, rejecting UID 0
+    // including leading zeros like `00:0`) so `RLIMIT_NPROC` is genuinely enforced by the guest kernel!
+    const appleUser = parseSafeUidGid(
+      spec.hostUidGid ?? APPLE_CONTAINER_DEFAULT_NONROOT_UID_GID,
+      { forbidZeroUid: true },
+    );
+    const appleCpus = Math.max(1, Math.round(cpus));
+    args.push(
+      '--user',
+      appleUser,
+      '--ulimit',
+      `nproc=${pids}:${pids}`,
+      `--memory=${memMb}m`,
+      `--cpus=${appleCpus}`,
+    );
+  } else {
+    args.push(
+      '--security-opt=no-new-privileges:true',
+      `--pids-limit=${pids}`,
+      `--memory=${memMb}m`,
+      `--cpus=${cpus}`,
+    );
+    // MF-3: Strictly distinguish direct rootful, rootless, userns-remap, and unknown daemons!
+    const effPlatform = spec.hostIdentity?.platform ?? process.platform;
+    const effUid =
+      spec.hostIdentity?.uid ??
+      (typeof process.getuid === 'function' ? process.getuid() : undefined);
+    const effGid =
+      spec.hostIdentity?.gid ??
+      (typeof process.getgid === 'function' ? process.getgid() : undefined);
+    const hostNonRootUidGid =
+      effPlatform === 'linux' &&
+      typeof effUid === 'number' &&
+      typeof effGid === 'number' &&
+      effUid > 0
+        ? parseSafeUidGid(`${effUid}:${effGid}`)
+        : null;
+
+    if (spec.hostUidGid !== undefined) {
+      if (spec.hostUidGid !== null) {
+        args.push('--user', parseSafeUidGid(spec.hostUidGid));
+      }
+    } else if (spec.runtime === 'podman') {
+      if (spec.userNamespaceMode === 'rootless' && hostNonRootUidGid) {
+        args.push('--userns=keep-id');
+      } else if (spec.userNamespaceMode === 'direct' && hostNonRootUidGid) {
+        args.push('--user', hostNonRootUidGid);
+      }
+    } else if (spec.runtime === 'docker') {
+      // ONLY auto-inject host `--user uid:gid` when daemon is confirmed `userNamespaceMode === 'direct'`
+      // (unremapped rootful Docker). Rootless, userns-remap, and unknown daemons are NEVER blindly injected!
+      if (spec.userNamespaceMode === 'direct' && hostNonRootUidGid) {
+        args.push('--user', hostNonRootUidGid);
+      }
+    }
+  }
+
+  args.push('-v', `${realWorkspaceDir}:/workspace:${mountMode}`, '-w', '/workspace');
 
   // Explicitly allowlisted non-secret env vars only (NEVER inherit host process.env!)
   if (spec.env) {
@@ -420,21 +646,20 @@ export function buildHardenedContainerArgs(spec: HardenedContainerSpec): {
 }
 
 /**
- * Fail-closed preflight guard for Worker `sandboxMode === 'container'`.
- * NEVER silently downgrades to host-process execution!
+ * Fail-closed preflight guard returning the full resolved runtime probe (including `isRootless`)
+ * for Worker `sandboxMode === 'container'`. NEVER silently downgrades to host-process execution!
  */
-export function resolveContainerRuntimeOrThrow(
+export function resolveContainerRuntimeProbeOrThrow(
   preferred: 'auto' | ContainerRuntimeKind = 'auto',
   probeRunner?: (bin: string, args: string[]) => string,
-): ContainerRuntimeKind {
+): ContainerRuntimeProbe {
   const preflight = detectContainerRuntimes(probeRunner);
   if (preferred === 'auto') {
-    if (!preflight.preferredRuntime) {
-      throw new Error(
-        `CONTAINER_RUNTIME_UNAVAILABLE: ${preflight.reason}`,
-      );
+    const match = preflight.runtimes.find((r) => r.available);
+    if (!match) {
+      throw new Error(`CONTAINER_RUNTIME_UNAVAILABLE: ${preflight.reason}`);
     }
-    return preflight.preferredRuntime;
+    return match;
   }
   const match = preflight.runtimes.find((r) => r.kind === preferred && r.available);
   if (!match) {
@@ -442,5 +667,16 @@ export function resolveContainerRuntimeOrThrow(
       `CONTAINER_RUNTIME_UNAVAILABLE: 指定容器运行时 '${preferred}' 不可用，拒绝静默降级至宿主机进程。`,
     );
   }
-  return preferred;
+  return match;
+}
+
+/**
+ * Fail-closed preflight guard for Worker `sandboxMode === 'container'`.
+ * NEVER silently downgrades to host-process execution!
+ */
+export function resolveContainerRuntimeOrThrow(
+  preferred: 'auto' | ContainerRuntimeKind = 'auto',
+  probeRunner?: (bin: string, args: string[]) => string,
+): ContainerRuntimeKind {
+  return resolveContainerRuntimeProbeOrThrow(preferred, probeRunner).kind;
 }
