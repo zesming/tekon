@@ -7,17 +7,23 @@ export type TekonDatabase = Database.Database & {
 
 export interface OpenTekonDatabaseOptions {
   filename: string;
+  /** When true, passes SQLite `fileMustExist: true` (no O_CREAT) so background readers NEVER create empty DBs. */
+  fileMustExist?: boolean;
 }
 
 export function openTekonDatabase(
   options: OpenTekonDatabaseOptions,
 ): TekonDatabase {
-  const db = new Database(options.filename) as TekonDatabase;
+  const db = (
+    options.fileMustExist
+      ? new Database(options.filename, { fileMustExist: true })
+      : new Database(options.filename)
+  ) as TekonDatabase;
   let closed = false;
 
+  db.pragma('busy_timeout = 5000');
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
-  db.pragma('busy_timeout = 5000');
 
   db.markClosed = () => {
     closed = true;

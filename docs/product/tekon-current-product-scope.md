@@ -1,6 +1,6 @@
 # Tekon 现行产品范围
 
-2026-12-30 · 适用 `v0.48.2`，当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [用户手册](../manual/tekon-user-manual.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [ADE 产品蓝图](tekon-ade-product-blueprint.md)
+2026-12-31 · 适用 `v0.49.0`，当前版本以根 `package.json` 为准 · [文档总索引](../README.md) · [用户手册](../manual/tekon-user-manual.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [ADE 产品蓝图](tekon-ade-product-blueprint.md)
 
 > 本文只记录已落地、有代码与验收证据支撑的能力和当前未开放项。Tekon 的长期定位（跨设备、跨 Agent 的多角色工作流 ADE）、分期路线与目标对象模型见 [ADE 产品蓝图](tekon-ade-product-blueprint.md)，蓝图中的规划项不构成当前能力承诺。
 
@@ -8,7 +8,7 @@
 
 Tekon 面向需要把研发需求推进到可审阅交付材料的仓库维护者。用户提出目标、确认计划与风险，Tekon 按工作流把任务拆给不同角色，并为每个节点选择本机已安装的 Agent（Claude Code、Codex、Antigravity `agy` 等）执行；节点在隔离 worktree 或只读快照中运行，Tekon 收集 Artifact、Gate、交接文档、Audit、diff 和 PR 准备包。用户依据证据决定是否创建 PR、合入和上线。
 
-适合边界清楚、能用仓库命令验证的功能开发、缺陷修复、测试、文档和调研任务。自 `v0.47.0`（M3）起，Tekon 已落地 ADE 蓝图四个阶段（其中 M2 的已知缺口已在本版勘误）：**M1a 本地 ADE 核心**、**M1b 随身控制面与飞书 IM**、**M2 跨 OS 分布式执行节点网（`tekon worker`）+ L2 工具同步**，以及 **M3 开放 ACP 生态、强容器沙箱、多用户 5 角色 RBAC、跨任务项目记忆、Eval 模型推荐、实时流式 Steer、脱敏只读导出与可恢复留存清理**。M2 的 Worker 代码回写等已知缺口见下文[尚未开放与独立工作项](#尚未开放与独立工作项)；`v0.48.1` 起 Web 设置归并为 `工作流`、`角色`、`环境与工具`、`远程与 IM`、`节点与治理` 5 个页签，旧设置路由自动映射。
+适合边界清楚、能用仓库命令验证的功能开发、缺陷修复、测试、文档和调研任务。自 `v0.49.0`（M4-G0）起，Tekon 已落地 ADE 蓝图 M1a–M3 与 **M4-G0 闭环补齐**：**M1a 本地 ADE 核心**、**M1b 随身控制面与飞书 IM**、**M2/M4-G0 跨 OS 分布式执行节点网（`tekon worker` 含增量 Git Bundle 回写、实时脱敏进度、单任务取消与 Run 取消下传、心跳登录态、失败现场保留与 WIP 分支拉回）+ L2 工具同步 + Run 级硬熔断**，以及 **M3 开放 ACP 生态、强容器沙箱、多用户 5 角色 RBAC、跨任务项目记忆、Eval 模型推荐、实时流式 Steer、脱敏只读导出与可恢复留存清理**。剩余未开放能力（含 M4-G4/G2/G3/G1 规划项与容器/宿主进程安全限制）见下文[尚未开放与独立工作项](#尚未开放与独立工作项)；`v0.48.1` 起 Web 设置归并为 `工作流`、`角色`、`环境与工具`、`远程与 IM`、`节点与治理` 5 个页签，旧设置路由自动映射。
 
 ## 已开放的路径
 
@@ -16,7 +16,8 @@ Tekon 面向需要把研发需求推进到可审阅交付材料的仓库维护�
 | --- | --- | --- |
 | 受控交付 Deliver | Web 入口或 `tekon run` 默认进入轻量 `lightweight-delivery`（plan→实现→人工确认）；`standard-delivery` 等其他内置或自定义模板需显式选择 | 审阅角色产物、Gate 和 diff；Run 通过不等于 PR/CI 已就绪。能否交付由冻结计划中的模板 `delivery:` 声明裁决：五个产代码模板可按自身声明走向 PR，轻量/plan-only/goal 没有声明，结构性不可交付、不会自动产出 PR，Web Prepare 按钮禁用并显示原因 |
 | 开放 ACP 生态、强容器沙箱、团队 RBAC 与治理（M3） | Web「设置 → 节点与治理」（旧路由 `/settings/ecosystem` 自动映射）或 CLI（`tekon user` / `memory` / `export` / `retention` / `eval recommend`）：一键探测本机 ACP 服务端握手（实测 `agy acp --stdio`）、查看容器强隔离预检、管理 5 角色团队成员及角色派生令牌、沉淀跨任务项目记忆、按 Eval 推荐模型、导出带 SHA-256 `manifest.json` 的脱敏只读 Run 证据包及执行 3 态可恢复生命周期留存清理 | 自定义 ACP 规格仅读取用户级 `~/.tekon/agents.yaml`；强容器模式（`sandboxMode: 'container'`）在无 Docker/Podman/Apple container 时按 fail-closed 拒跑绝不降级至宿主机；多项目成员令牌自动取最小角色且禁用原子吊销全部关联主体；实时流式 Steer 需经协议协商与显式 ACK 确认且定向约束严格隔离于目标节点；留存清理通过 SQLite `retention_locks` 互斥、3 态隔离提交并永久保留 `audit_events` 哈希链 |
-| 跨 OS 分布式执行节点与 L2 工具同步（M2） | 在任意 macOS / Linux / Windows 主机通过一次性注册码（`tekon worker token-create` / `enroll` / `start`）纯出站接入 Hub（零入站端口），Web「设置 → 节点与治理」实时管理在线状态、排空/恢复/吊销、跨信任域审批与中断恢复；`tekon tool list\|add\|remove\|sync` 同步 L2 CLI 工具声明与官方 SemVer 约束校验 | 专用 `worker` Principal 硬隔离控制面 RPC 与 SSE；全部任务信封经 Hub Ed25519 签名并受 Worker 本地 `~/.tekon/worker.yaml` 策略硬上限约束；Hub→Worker 单向下发历史提交 Git Bundle（20 MiB 限流、SHA-256 校验、fail-closed）；Worker 只回传摘要、文档与证据，**不回传代码改动**；自动派发仅覆盖外部交接节点的自动认领；租约过期安全转入 `interrupted` 永不静默重跑，恢复经 CLI/Web 共享跨库三态核验防重复提交；包管理器 `--apply` 安装严格绑定 4 元组白名单 |
+| 跨 OS 分布式执行节点、增量回写与 L2 工具同步（M2 + M4-G0） | 在任意 macOS / Linux / Windows 主机通过一次性注册码（`tekon worker token-create` / `enroll` / `start`）纯出站接入 Hub（零入站端口），Web「设置 → 节点与治理」或 CLI 管理在线状态、排空/恢复/吊销、跨信任域审批、单任务取消（`tekon worker cancel`）、实时脱敏进度（`tekon worker progress`）、失败半成品 WIP 拉回（`tekon worker pull-wip`）与中断恢复；`tekon tool list\|add\|remove\|sync` 同步 L2 CLI 工具声明与官方 SemVer 约束校验 | 专用 `worker` Principal 硬隔离控制面 RPC 与 SSE；全部任务信封经 Hub Ed25519 签名并受 Worker 本地 `~/.tekon/worker.yaml` 策略硬上限约束；Hub→Worker 下发初始代码快照（128 MiB 上限、SHA-256 与提交双校验）；Worker 隔离 `GIT_DIR`/`GIT_WORK_TREE` 执行后经 `writeback_v1` 回传 `sourceCommit..head` 增量 Git Bundle（20 MiB 上传上限），Hub 校验纯快进、对象/体积上限、写域合规与凭据扫描后原子落盘至受控分支；心跳上报执行器登录态，显式 `pin` 未命中阻断或按 `queueTtlMs` 超时转人工，单任务取消与 Run 取消下传在续租/进度上报生效；失败现场 `0o700` 保留并支持 WIP 拉回人工接管；引擎节点自动派发仍归属 M4-G4 |
+| Run 级硬熔断（M4-G0） | 发起 Run（`tekon run --max-tokens/--max-cost/--max-attempts/--max-reassignments/--max-fanout`）或运行中通过 `tekon run budget` / Web 任务详情查看与调整 Run 级预算上限 | 统一按 token、估算费用、attempt 次数、改派次数与并行扇出数实施预占与实结（含本地容灾链、返工循环与跨库远端 Worker Outbox）；触顶确定性将 Run 转入 `paused`（`budget_exceeded`）并通知人工，永不自动放宽 |
 | 随身控制与飞书 IM（M1b） | `tekon pair create` / `tekon device list\|revoke` 或 Web「设置 → 远程与 IM」生成单次配对链接（`#pair=`），手机 PWA 自动兑换并在「待我处理」跨项目收件箱轻量审批/约束注入；Web Push 仅发脱敏标题与状态；`tekon im` 与飞书纯出站长连接支持指令与交互卡片，`tekon im config` 或同一页签可保存飞书 Profile 与自动连接，`tekon ui --lark` 简写启动 | 远程非回环监听强制原生 TLS，反代限回环 + HTTPS `--public-url`；远程高危动作（如创建 PR）须经服务端钉扎 `(projectId, action, resourceId)` 的 Passkey 二次强认证；IM 端硬拒绝高危动作且所有操作写入带 `deviceId`/`surface` 的审计链 |
 | 多项目 Hub 与作用域令牌 | 单 `tekon ui` 进程纳管 `~/.tekon/hub/hub.sqlite` 注册的多仓库（Web 切换器或 `tekon project add\|list\|remove`）；签发/吊销作用域令牌（`read/operate/approve/admin` + `projectIds` + `ownerSessionOnly`） | 跨项目请求必须携带有效 Principal 并通过物理仓库指纹校验；旧项目/角色数据接口统一要求 Session 鉴权；吊销后立即返回 401 并切断对应 SSE |
 | 多 Agent 工作台与并行 DAG | Web 工作台按节点混排不同 Provider，内置 `devflow`（含 `architect` 角色）、`deep-research`、`quick-dev` 等模板；支持 `dependsOn` + `writeScope` 写域互斥校验的并行 `worktree` 波次与隔离 detached Fan-in 合并 | 节点卡片显示驱动、模型、耗时、Token、缓存命中率与费用；写域重叠在准入期静态阻断，合并冲突暂停保护人工现场，最终通过前校验全量祖先覆盖 |
@@ -58,20 +59,16 @@ push、创建 PR、合入、上线及高危动作保留人工控制。网络不�
 - **持续协作升级路径与全域权威事件日志**：已开放节点边界约束注入、协商确认的 ACP 实时流式 Steer 与运行完成后多轮追问；完整 Collaborate→Deliver 升级路径（[#19](https://github.com/zesming/tekon/issues/19)）与全域权威事件日志（[#13](https://github.com/zesming/tekon/issues/13)）仍为独立工作项。
 - **DSH 新发行版本与完整依赖树验收**：[#17](https://github.com/zesming/tekon/issues/17)。tested CLI pin 保持 `0.1.2-alpha.3`，不代表整棵传递依赖树已锁定。
 - **宿主容器运行时前提**：强容器沙箱（`sandboxMode: 'container'`）依赖执行机已安装可用的 Docker、Podman 或 Apple `container` 运行时；未安装时按 fail-closed 拒绝降级执行（本次 macOS 验收宿主未安装容器守护进程，强容器执行路径已通过生产执行器集成测试验证，真实容器守护进程端到端压测待具备容器运行时的宿主机补齐）。
-- **Worker 执行网已知缺口（`v0.48.2` 勘误，补齐计划见[蓝图 §9](tekon-ade-product-blueprint.md) G0）**：
-  - Worker 上可写任务的代码改动不回传 Hub：执行目录在任务结束时删除，回传只有摘要（截断 600 字）、文档和证据；`git_bundle` 产物类型仅预留，没有生产方和消费方。
-  - 引擎节点不会自动派发到 Worker：只有外部交接节点会被自动认领，`node_exec` 任务需手动入队（`worker.enqueueJob` 接受自由 prompt，不应开放给自动化主体）。
-  - 通信为纯出站轮询（领任务约 1.5 秒、心跳约 10 秒、续租约 8 秒），没有实时进度或日志上报；运行中无法向人提问。
-  - 没有单任务取消，Run 取消也不下传到 Worker；要中止远端执行，只能吊销整台 Worker（其在途任务转为中断，Worker 最多一个续租周期内停止）或等租约过期。
-  - Worker 只探测 Agent 命令是否存在（`--version`），不探测登录状态，任务可能被派给已登出的 Worker。
-  - 显式指定的 Worker 不可用时，任务仍按该 Worker 入队，不会被换给其他 Worker，但没有排队时限，会一直等待。
-  - 没有 Run 级 token、费用或尝试次数的硬熔断；角色容灾只限制备选模型相对主模型的成本倍率（`maxCostMultiplier`）。
-  - 强容器模式目前只适合不调用模型 API 的执行器，真实 Agent 既缺出网也缺凭据：默认 `--network=none`；容器只挂载工作区，并拦截 `OPENAI_`、`ANTHROPIC_`、`GEMINI_`、`GOOGLE_`、`GH_` 等前缀的环境变量，即使打开网络，claude、codex、agy 也无法认证（把凭据打进镜像等于泄露）。打开 `allowContainerNetwork` 后的网络在 Docker/Podman 上为 `bridge`、在 Apple container 上为 `default`，等于不受限出网，并非端点白名单。
-  - 宿主进程模式下拦不住 Worker 上的 Agent 自行执行 `gh` 推送：`gh` 登录态在 `~/.config/gh`，同一用户的进程都能读到。
+- **Worker 执行网与 M4 后续分期未开放项（`v0.49.0` 现状，M4-G0 已补齐代码回写、进度上报、取消下传、登录态探测、排队时限、失败现场 WIP 与 Run 级硬熔断）**：
+  - **引擎节点自动派发到 Worker（待 M4-G4）**：当前自动入队仍仅覆盖外部交接节点的自动认领；通用引擎节点尚需经 `worker.enqueueJob` 显式派发（且 `worker.enqueueJob` 接受自由 prompt，不应开放给自动化主体）。
+  - **主控命令接口、事件驱动重规划与常驻主控会话（待 M4-G2 / G3 / G1）**：尚未引入独立 `orchestrator` 主体、单调风险包络自动重规划及三视图常驻主控工作台。
+  - **强容器模式真实 Agent 凭据与出网白名单限制**：默认 `--network=none`；容器只挂载单任务隔离工作区叶子目录，并拦截 `OPENAI_`、`ANTHROPIC_`、`GEMINI_`、`GOOGLE_`、`GH_` 等前缀的环境变量，即使打开网络，claude、codex、agy 也无法认证（把凭据打进镜像等于泄露）。打开 `allowContainerNetwork` 后的网络在 Docker/Podman 上为 `bridge`、在 Apple container 上为 `default`，等于不受限出网，并非端点白名单。
+  - **宿主进程模式同 UID 凭据隔离边界**：宿主进程模式下拦不住 Worker 上的 Agent 自行执行 `gh` 推送：`gh` 登录态在 `~/.config/gh`，同一用户的进程都能读到。建议在 Worker 使用独立低权限系统用户或不在 Worker 上登录 `gh`。
+  - **传输延迟边界**：Worker 与 Hub 仍为纯出站轮询（领任务/心跳/续租/进度上报），取消与进度在下一轮询或上报周期生效，未引入下行长连接推送。
 - **外部副作用硬 fencing**：现有 SQLite owner fence 保护其覆盖的写入，但不能停止已逃逸进程或撤回外部动作。`roles/*/tools.yaml`、`permissionProfile` 和 workflow helper 主要提供角色提示和顶层命令策略；强隔离请使用 Worker `sandboxMode: 'container'`（当前只适合不调用模型 API 的执行器，见上方 Worker 缺口）。
 
 ## 证据与发布口径
 
-[正式审阅入口](../reviews/current.md)记录各轮结论与边界。[v0.47.0 M3 开放生态、强沙箱与团队治理验收](../reviews/2026-12-30-v0.47.0-m3-acceptance.md)覆盖 Codex `gpt-6.3-astra` 6 轮对抗复审清零（9 → `0` `APPROVE`）、Issue #50 生产依赖审计清零、全仓自动化与 Playwright 回归及内置浏览器 + 本机真实 `agy acp --stdio` 握手实测；[v0.46.0 M2 跨设备执行网与 L2 工具同步验收](../reviews/2026-12-29-v0.46.0-m2-acceptance.md)覆盖 M2 全流程实测；[v0.45.0 M1b 随身控制与飞书 IM 验收](../reviews/2026-12-29-v0.45.0-m1b-acceptance.md)覆盖 M1b 桌面与移动 PWA 实测；[v0.44.0 M1a ADE 核心闭环验收](../reviews/2026-12-29-v0.44.0-m1a-acceptance.md)覆盖 M1a D1–D6 与真实自举运行 `run_4d5fd9d2-56a`；[v0.43.0 三端原生协同验收](../reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md)覆盖三端原生协同实机运行 `run_a77da32b-eb2`；早期第 26/27 轮正式验收保留在[验收索引](../reviews/current.md#保留的正式验收与发布证据)。单元测试、真实 SQLite 竞争、真实进程 e2e、Chromium 交互和真实 Provider 任务各自证明的范围不同；mock 或只读 smoke 不能替代真实交付。没有 push/PR/CI 的样本不能宣称 readiness 全部通过；浏览器视口矩阵不等于读屏、其他 OS 或生产负载验收。
+[正式审阅入口](../reviews/current.md)记录各轮结论与边界。[v0.49.0 M4-G0 Worker 增量回写闭环与 Run 级硬熔断验收](../reviews/2026-12-30-v0.49.0-m4-g0-acceptance.md)覆盖 Codex `gpt-6.3-astra` 多轮独立对抗复审清零（`APPROVE / Must Fix: 0`）、全仓自动化回归以及 macOS Hub + 内置浏览器 + 远端 Linux `dbc`（`traex` ACP v1 + `DeepSeek-V4.1-Flash-1214`）真实增量 Git Bundle 回写落盘验收（`wjob_c6ead817-a28` / `12ea764f16b14ab836e11803dc695f945dd8943e`）；[v0.47.0 M3 开放生态、强沙箱与团队治理验收](../reviews/2026-12-30-v0.47.0-m3-acceptance.md)覆盖 Codex `gpt-6.3-astra` 6 轮对抗复审清零（9 → `0` `APPROVE`）、Issue #50 生产依赖审计清零、全仓自动化与 Playwright 回归及内置浏览器 + 本机真实 `agy acp --stdio` 握手实测；[v0.46.0 M2 跨设备执行网与 L2 工具同步验收](../reviews/2026-12-29-v0.46.0-m2-acceptance.md)覆盖 M2 全流程实测；[v0.45.0 M1b 随身控制与飞书 IM 验收](../reviews/2026-12-29-v0.45.0-m1b-acceptance.md)覆盖 M1b 桌面与移动 PWA 实测；[v0.44.0 M1a ADE 核心闭环验收](../reviews/2026-12-29-v0.44.0-m1a-acceptance.md)覆盖 M1a D1–D6 与真实自举运行 `run_4d5fd9d2-56a`；[v0.43.0 三端原生协同验收](../reviews/2026-12-29-v0.43.0-native-tri-agent-acceptance.md)覆盖三端原生协同实机运行 `run_a77da32b-eb2`；早期第 26/27 轮正式验收保留在[验收索引](../reviews/current.md#保留的正式验收与发布证据)。单元测试、真实 SQLite 竞争、真实进程 e2e、Chromium 交互和真实 Provider 任务各自证明的范围不同；mock 或只读 smoke 不能替代真实交付。没有 push/PR/CI 的样本不能宣称 readiness 全部通过；浏览器视口矩阵不等于读屏、其他 OS 或生产负载验收。
 
 历史方案与过程记录不再作为当前能力承诺，需要时可从 Git 历史检索；正式验收和发布证据保留在 `docs/reviews/`。

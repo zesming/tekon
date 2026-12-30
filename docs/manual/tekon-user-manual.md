@@ -1431,3 +1431,22 @@ WantedBy=default.target
      tekon retention status --days 30 --keep 10
      tekon retention apply --days 30 --keep 10 --apply
      ```
+
+### 13.12 M4-G0 Worker 增量代码回写闭环与 Run 级硬熔断（v0.49.0）
+
+1. **Worker 增量 Git Bundle 回写、实时脱敏进度、单任务取消与 WIP 接管**：
+   - 可写远端任务（`requiresWrite: true`）通过协议能力 `writeback_v1` 完成后自动打包 `sourceCommit..head` 增量 Git Bundle 回传 Hub（上传上限 20 MiB；Hub→Worker 初始仓库快照上限 128 MiB），Hub 在单仓互斥锁下完成纯快进、对象/展开体积、写域合规与凭据扫描后原子落盘受控分支；失败现场按 24 小时默认时效保留在 Worker 本机 `~/.tekon/worker/failed/`（`0o700`）并可拉回半成品 WIP 分支接管：
+     ```bash
+     tekon worker progress <jobId> [--limit 50] [--json]   # 查看实时脱敏进度日志
+     tekon worker cancel <jobId> [--reason "..."]          # 取消单个远端任务（Run 取消亦会自动下传）
+     tekon worker pull-wip <jobId> [--branch <name>]       # 从 Hub 拉回失败/中断任务的半成品代码至本地工作分支
+     ```
+   - 心跳按执行器上报登录态（`authenticated`/`unauthenticated`/`unknown`）并自动避开已登出或运行时认证失效节点；显式指定 `--worker` 未命中直接阻断或按 `queueTtlMs` 超时转人工，绝不静默替换；支持 `noProgressTimeoutMs` 无进展超时检测。
+2. **Run 级硬熔断（Token / 费用 / 尝试次数 / 改派次数 / 并发扇出）**：
+   - 发起运行或运行期间可设定与查询 Run 级硬上限；覆盖本地节点、容灾切换、返工循环与跨设备 Worker Outbox 核算；触顶后 Run 自动转入 `paused`（`budget_exceeded`）并通知人工，绝不自动放宽：
+     ```bash
+     tekon run --max-tokens 500000 --max-cost 5 --max-attempts 12 --max-reassignments 4 --max-fanout 4 "<目标>"
+     tekon run budget <runId> [--json]
+     tekon run budget <runId> --max-tokens 800000 --max-cost 10   # 人工显式提额后恢复运行
+     ```
+   - 剩余边界：引擎节点自动派发到 Worker（M4-G4）、主控命令接口与重规划（M4-G2/G3）及容器模式真实 Agent 凭据注入尚未开放，详见[现行产品范围](../product/tekon-current-product-scope.md#尚未开放与独立工作项)。

@@ -4,6 +4,7 @@ export type ApiErrorCode =
   | 'FORBIDDEN'
   | 'BAD_REQUEST'
   | 'CONFLICT'
+  | 'UNPROCESSABLE_ENTITY'
   | 'INTERNAL_ERROR';
 
 export class ApiError extends Error {

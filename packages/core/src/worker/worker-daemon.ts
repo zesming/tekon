@@ -1,27 +1,36 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import {
+  chmodSync,
   closeSync,
   constants as fsConstants,
   existsSync,
   lstatSync,
+  mkdirSync,
   mkdtempSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
+  rmdirSync,
   rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { arch as osArch, hostname as osHostname, platform as osPlatform, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
-import { ensurePrivateDir, resolveTekonHome } from '../hub/hub-db.js';
+import type { ArtifactDescriptor } from '../artifact/transport.js';
+import { ensurePrivateDir, ensurePrivateFileMode, resolveTekonHome } from '../hub/hub-db.js';
 import {
   probeAcpAgentSync,
   resolveDefaultAcpAgentSpec,
 } from '../runtime/acp-adapter.js';
+import { extractTokenUsageFromError } from '../runtime/agent-adapter.js';
+import { probeProvider, type ProbedProvider } from '../runtime/provider-probe.js';
 import { createProviderAdapterResolver } from '../runtime/provider-resolver.js';
+import { redactSecrets } from '../security/secrets.js';
+import { createSharedStreamingLineRedactor } from '../security/stream-line-redactor.js';
 import { commandPolicySchema } from '../types/config.js';
 import {
   assertSafeContainerWorkspace,
@@ -36,7 +45,13 @@ import {
   verifyWorkerJobEnvelope,
   type WorkerJobEnvelope,
 } from './worker-envelope.js';
-import { verifyAndExtractGitBundle } from './git-bundle-sync.js';
+import {
+  assertNoUntrustedSymlinkAncestors,
+  createIncrementalGitBundle,
+  verifyAndExtractGitBundle,
+  verifyAndExtractGitBundleIsolated,
+  type GitDirIntegritySnapshot,
+} from './git-bundle-sync.js';
 import {
   assertJobAllowedByWorkerPolicy,
   loadWorkerLocalPolicy,
@@ -44,7 +59,11 @@ import {
   type PersistedEnrollmentConstraints,
   type WorkerLocalPolicy,
 } from './worker-policy.js';
-import type { WorkerCapabilities } from './worker-registry.js';
+import type { WorkerCapabilities, WorkerExecutorAuthState } from './worker-registry.js';
+
+export const WORKER_PROTOCOL_FEATURES = ['writeback_v1', 'progress_v1', 'wip_v1'] as const;
+export const DEFAULT_FAILURE_RETENTION_TTL_MS = 24 * 60 * 60 * 1000;
+const WIP_UPLOAD_TIMEOUT_MS = 15_000;
 
 export interface SavedWorkerCredentials {
   workerId: string;
@@ -75,6 +94,28 @@ export interface WorkerJobExecutionInput {
   envelope: WorkerJobEnvelope;
   /** P1-04: Aborted immediately on lease loss, worker revocation, or daemon shutdown! */
   signal: AbortSignal;
+  /** Optional streaming progress line callback wired by TekonWorkerDaemon. */
+  onProgressLine?: (stream: 'stdout' | 'stderr', line: string) => void;
+  /** Optional raw output activity signal (fired even on newline-free deltas) so active streams never trip no-progress timeout. */
+  onOutputActivity?: () => void;
+}
+
+export interface WorkerJobUsageReport {
+  inputTokens: number;
+  outputTokens: number;
+  cachedTokens?: number;
+  cacheWriteTokens?: number;
+  costUsd?: number | null;
+  driver?: string;
+  model?: string;
+}
+
+export interface WorkerJobWritebackOutput {
+  mode: 'bundle' | 'no_changes';
+  baseCommit: string;
+  headCommit?: string;
+  bundleBase64?: string;
+  descriptor?: ArtifactDescriptor;
 }
 
 export interface WorkerJobExecutionOutput {
@@ -86,7 +127,479 @@ export interface WorkerJobExecutionOutput {
     mimeType: string;
     base64: string;
   }>;
+  usage?: WorkerJobUsageReport;
+  writeback?: WorkerJobWritebackOutput;
+  onPostExecFailure?: (reason: string) => Promise<void>;
+  cleanupWorkDir?: () => void;
   extra?: Record<string, unknown>;
+}
+
+export interface WorkerWipUploadPayload {
+  filename: string;
+  base64: string;
+  baseCommit: string;
+  headCommit: string;
+}
+
+export function resolveWorkerWorkRoot(userHome?: string): string {
+  return join(resolveTekonHome(userHome), 'worker', 'work');
+}
+
+export function resolveWorkerFailedRoot(userHome?: string): string {
+  return join(resolveTekonHome(userHome), 'worker', 'failed');
+}
+
+/**
+ * Cleans BOTH expired `~/.tekon/worker/failed/*` directories AND orphaned
+ * `~/.tekon/worker/work/*` directories left behind by crashed Worker processes (rejecting symlinks).
+ */
+const SAFE_JOB_ID_FOR_DIR_RE = /^[a-zA-Z0-9_-]{1,80}$/u;
+const MANAGED_FAILED_DIR_RE = /^[a-zA-Z0-9_-]+-a[1-9]\d*(?:-[0-9a-f]{6})?$/u;
+const MANAGED_WORK_DIR_RE = /^tekon-wexec-[a-zA-Z0-9_-]+-a[1-9]\d*-[0-9a-f]{8}$/u;
+const HEX6_SUFFIX_RE = /^-[0-9a-f]{6}$/u;
+const HEX8_SUFFIX_RE = /^-[0-9a-f]{8}$/u;
+
+/**
+ * Shared production CommandGateway policy builder for Worker Provider execution:
+ * grants explicit least-privilege allowlist ONLY for the selected Provider binary,
+ * keeping `cwdScope`, `deny`, `requiresHumanApproval`, and `network: 'disabled'` strictly enforced.
+ */
+export function buildWorkerProviderCommandPolicy(driver: string, workspacePath: string) {
+  const providerToolAllowMap: Record<string, string[]> = {
+    codex: ['codex'],
+    'claude-code': ['claude'],
+    agy: ['agy'],
+    'dsh-headless': ['dsh'],
+  };
+  const allowedTools = (providerToolAllowMap[driver] ?? []).map((tool) => ({
+    tool,
+    args: [] as string[],
+  }));
+  return commandPolicySchema.parse({
+    allow: allowedTools,
+    deny: [],
+    requiresHumanApproval: [],
+    cwdScope: [workspacePath],
+    network: 'disabled',
+  });
+}
+
+/**
+ * Stateful streaming line redactor supporting BOTH:
+ * - `push(chunk)`: raw streaming chunks that may split lines/PEM headers across chunk boundaries
+ * - `pushLine(line)`: complete lines (already split by `\n`, e.g. from CommandGateway / container-sandbox)
+ *   that emit immediately while preserving cross-line multi-line PEM block redaction state!
+ */
+export function createStreamingLineRedactor(
+  onRedactedLine: (safeLine: string) => void,
+): { push: (chunk: string) => void; pushLine: (completeLine: string) => void; flush: () => void } {
+  return createSharedStreamingLineRedactor(onRedactedLine, { maxEmittedLineChars: 400 });
+}
+
+function assertNoSymlinkAncestors(targetPath: string): void {
+  assertNoUntrustedSymlinkAncestors(targetPath, {
+    formatError: (cur) => `WORKER_UNSAFE_SYMLINK_ANCESTOR: 路径包含符号链接祖先 '${cur}'。`,
+  });
+}
+
+function isPidAlive(pid: number): boolean {
+  // R4-11: Reject out-of-range PIDs (e.g. 2^32) as unsafe/alive; ONLY explicit ESRCH proves dead!
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 0x7fffffff) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code !== 'ESRCH';
+  }
+}
+
+function verifyOwnedWorkDir(
+  workDir: string,
+  expectedPid: number,
+  expectedJobId: string,
+  expectedAttempt: number,
+  expectedIdentity?: { dev: number; ino: number },
+): boolean {
+  try {
+    const st = lstatSync(workDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (expectedIdentity && (st.dev !== expectedIdentity.dev || st.ino !== expectedIdentity.ino)) {
+      return false;
+    }
+    const ownerPath = join(workDir, '.tekon-owner.json');
+    const ost = lstatSync(ownerPath);
+    if (ost.isSymbolicLink() || !ost.isFile()) return false;
+    const meta = JSON.parse(readFileSync(ownerPath, 'utf8')) as {
+      pid?: unknown;
+      jobId?: unknown;
+      attempt?: unknown;
+    };
+    return (
+      meta.pid === expectedPid &&
+      meta.jobId === expectedJobId &&
+      meta.attempt === expectedAttempt
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Typed error thrown exclusively by local Worker job executors (distinct from Hub transport errors). */
+export class WorkerExecutorError extends Error {
+  readonly fromExecutor = true;
+  readonly diagnosticCode?: string;
+  readonly usage?: WorkerJobUsageReport;
+  constructor(message: string, diagnosticCode?: string, usage?: WorkerJobUsageReport) {
+    super(message);
+    this.name = 'WorkerExecutorError';
+    this.diagnosticCode = diagnosticCode;
+    this.usage = usage;
+  }
+}
+
+function assertExclusiveQuarantineRoot(quarantineRoot: string): boolean {
+  try {
+    if (!existsSync(quarantineRoot)) {
+      mkdirSync(quarantineRoot, { mode: 0o700 });
+    }
+    const qst = lstatSync(quarantineRoot);
+    if (qst.isSymbolicLink() || !qst.isDirectory()) return false;
+    if (typeof process.getuid === 'function' && qst.uid !== process.getuid()) {
+      return false;
+    }
+    if ((qst.mode & 0o077) !== 0) {
+      try {
+        chmodSync(quarantineRoot, 0o700);
+      } catch {
+        return false;
+      }
+      const qst2 = lstatSync(quarantineRoot);
+      if ((qst2.mode & 0o077) !== 0) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Atomic quarantine-rename-verify-delete:
+ * 1. Verifies initial `(dev, ino)` on `dirPath`
+ * 2. Creates a private per-operation `0700` parent directory inside an exclusively-owned quarantine root
+ *    and atomically moves `dirPath` into `<opQuarantineParent>/target` (eliminating same-name swap race!)
+ * 3. Re-verifies `(dev, ino)`, ownership/retention metadata, AND a final pre-unlink `(dev, ino)` check
+ * 4. ONLY deletes the quarantined target if ALL checks hold; if swapped, preserves it!
+ */
+function safeRemoveVerifiedDir(
+  dirPath: string,
+  expectedIdentity: { dev: number; ino: number },
+  reverifyMarkerOnDir?: (movedDirPath: string) => boolean,
+): boolean {
+  let opQuarantineParent: string | null = null;
+  let quarantinePath: string | null = null;
+  try {
+    const stBefore = lstatSync(dirPath);
+    if (stBefore.isSymbolicLink() || !stBefore.isDirectory()) return false;
+    if (stBefore.dev !== expectedIdentity.dev || stBefore.ino !== expectedIdentity.ino) {
+      return false;
+    }
+    const parent = dirname(dirPath);
+    const quarantineRoot = join(parent, '.tekon-cleanup-quarantine');
+    if (!assertExclusiveQuarantineRoot(quarantineRoot)) return false;
+    opQuarantineParent = join(
+      quarantineRoot,
+      `q-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`,
+    );
+    mkdirSync(opQuarantineParent, { mode: 0o700 });
+    quarantinePath = join(opQuarantineParent, 'target');
+    renameSync(dirPath, quarantinePath);
+    const stAfter = lstatSync(quarantinePath);
+    if (
+      stAfter.isSymbolicLink() ||
+      !stAfter.isDirectory() ||
+      stAfter.dev !== expectedIdentity.dev ||
+      stAfter.ino !== expectedIdentity.ino
+    ) {
+      // Directory identity changed during rename window — restore if original slot is empty and abort deletion!
+      try {
+        if (!existsSync(dirPath)) renameSync(quarantinePath, dirPath);
+      } catch {
+        // preserve quarantined dir safely
+      }
+      return false;
+    }
+    if (reverifyMarkerOnDir && !reverifyMarkerOnDir(quarantinePath)) {
+      try {
+        if (!existsSync(dirPath)) renameSync(quarantinePath, dirPath);
+      } catch {
+        // preserve quarantined dir safely
+      }
+      return false;
+    }
+    // Final `(dev, ino)` re-check immediately before recursive delete (guards against concurrent quarantine swap!)
+    const stFinal = lstatSync(quarantinePath);
+    if (
+      stFinal.isSymbolicLink() ||
+      !stFinal.isDirectory() ||
+      stFinal.dev !== expectedIdentity.dev ||
+      stFinal.ino !== expectedIdentity.ino
+    ) {
+      return false;
+    }
+    rmSync(quarantinePath, { recursive: true, force: true });
+    try {
+      rmdirSync(opQuarantineParent);
+    } catch {
+      // ignore if non-empty
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const QUARANTINE_OP_DIR_RE = /^q-(\d+)-\d+-[0-9a-f]{8}$/u;
+
+function sweepAbandonedQuarantineDirs(
+  parentRoot: string,
+  kind: 'failed' | 'work',
+  nowMs: number,
+  removedList: string[],
+): void {
+  const quarantineRoot = join(parentRoot, '.tekon-cleanup-quarantine');
+  if (!existsSync(quarantineRoot)) return;
+  if (!assertExclusiveQuarantineRoot(quarantineRoot)) return;
+  for (const qEntry of readdirSync(quarantineRoot)) {
+    const m = QUARANTINE_OP_DIR_RE.exec(qEntry);
+    if (!m) continue;
+    const ownerPid = Number(m[1]);
+    if (isPidAlive(ownerPid)) continue;
+    const qPath = join(quarantineRoot, qEntry);
+    let qst: ReturnType<typeof lstatSync>;
+    try {
+      qst = lstatSync(qPath);
+    } catch {
+      continue;
+    }
+    if (qst.isSymbolicLink() || !qst.isDirectory()) continue;
+    const nestedTarget = join(qPath, 'target');
+    const candidateDir = existsSync(nestedTarget) ? nestedTarget : qPath;
+    let cst: ReturnType<typeof lstatSync>;
+    try {
+      cst = lstatSync(candidateDir);
+    } catch {
+      continue;
+    }
+    if (cst.isSymbolicLink() || !cst.isDirectory()) continue;
+    let owned = false;
+    if (kind === 'failed') {
+      try {
+        const metaPath = join(candidateDir, 'retained.json');
+        const mStat = lstatSync(metaPath);
+        if (!mStat.isSymbolicLink() && mStat.isFile()) {
+          const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+            jobId?: unknown;
+            attempt?: unknown;
+            expiresAt?: string;
+          };
+          const expMs = meta.expiresAt ? Date.parse(meta.expiresAt) : NaN;
+          owned =
+            typeof meta.jobId === 'string' &&
+            SAFE_JOB_ID_FOR_DIR_RE.test(meta.jobId) &&
+            typeof meta.attempt === 'number' &&
+            Number.isInteger(meta.attempt) &&
+            meta.attempt >= 1 &&
+            Number.isFinite(expMs) &&
+            expMs <= nowMs;
+        }
+      } catch {
+        owned = false;
+      }
+    } else {
+      try {
+        const ownerPath = join(candidateDir, '.tekon-owner.json');
+        const oStat = lstatSync(ownerPath);
+        if (!oStat.isSymbolicLink() && oStat.isFile()) {
+          const meta = JSON.parse(readFileSync(ownerPath, 'utf8')) as {
+            pid?: unknown;
+            jobId?: unknown;
+            attempt?: unknown;
+          };
+          owned =
+            typeof meta.pid === 'number' &&
+            Number.isInteger(meta.pid) &&
+            !isPidAlive(meta.pid) &&
+            typeof meta.jobId === 'string' &&
+            SAFE_JOB_ID_FOR_DIR_RE.test(meta.jobId) &&
+            typeof meta.attempt === 'number' &&
+            Number.isInteger(meta.attempt) &&
+            meta.attempt >= 1;
+        }
+      } catch {
+        owned = false;
+      }
+    }
+    if (!owned) continue;
+    try {
+      const cstFinal = lstatSync(candidateDir);
+      if (cstFinal.isSymbolicLink() || cstFinal.dev !== cst.dev || cstFinal.ino !== cst.ino) {
+        continue;
+      }
+      rmSync(candidateDir, { recursive: true, force: true });
+      if (candidateDir !== qPath) {
+        try {
+          rmdirSync(qPath);
+        } catch {
+          // ignore
+        }
+      }
+      removedList.push(`quarantine:${qEntry}`);
+    } catch {
+      // keep for next sweep
+    }
+  }
+}
+
+export function cleanupWorkerLocalDirs(options: {
+  userHome?: string;
+  nowMs?: number;
+  activeWorkDirs?: ReadonlySet<string>;
+  orphanWorkGraceMs?: number;
+} = {}): { removedFailed: string[]; removedOrphanWork: string[] } {
+  const nowMs = options.nowMs ?? Date.now();
+  const removedFailed: string[] = [];
+  const removedOrphanWork: string[] = [];
+
+  const failedRoot = resolveWorkerFailedRoot(options.userHome);
+  if (existsSync(failedRoot)) {
+    try {
+      assertNoSymlinkAncestors(failedRoot);
+      const rootStat = lstatSync(failedRoot);
+      if (!rootStat.isSymbolicLink() && rootStat.isDirectory()) {
+        for (const entry of readdirSync(failedRoot)) {
+          if (!MANAGED_FAILED_DIR_RE.test(entry)) continue;
+          const dirPath = join(failedRoot, entry);
+          let st: ReturnType<typeof lstatSync>;
+          try {
+            st = lstatSync(dirPath);
+          } catch {
+            continue;
+          }
+          if (st.isSymbolicLink() || !st.isDirectory()) continue;
+          const dirIdentity = { dev: st.dev, ino: st.ino };
+          const verifyFailedMeta = (targetDir: string): boolean => {
+            try {
+              const metaPath = join(targetDir, 'retained.json');
+              const mStat = lstatSync(metaPath);
+              if (mStat.isSymbolicLink() || !mStat.isFile()) return false;
+              const meta = JSON.parse(readFileSync(metaPath, 'utf8')) as {
+                jobId?: unknown;
+                attempt?: unknown;
+                expiresAt?: string;
+              };
+              const expMs = meta.expiresAt ? Date.parse(meta.expiresAt) : NaN;
+              if (
+                typeof meta.jobId !== 'string' ||
+                !SAFE_JOB_ID_FOR_DIR_RE.test(meta.jobId) ||
+                typeof meta.attempt !== 'number' ||
+                !Number.isInteger(meta.attempt) ||
+                meta.attempt < 1 ||
+                !Number.isFinite(expMs) ||
+                expMs > nowMs
+              ) {
+                return false;
+              }
+              const canonicalBase = `${meta.jobId}-a${meta.attempt}`;
+              return (
+                entry === canonicalBase ||
+                (entry.startsWith(canonicalBase) &&
+                  HEX6_SUFFIX_RE.test(entry.slice(canonicalBase.length)))
+              );
+            } catch {
+              return false;
+            }
+          };
+          if (verifyFailedMeta(dirPath) && safeRemoveVerifiedDir(dirPath, dirIdentity, verifyFailedMeta)) {
+            removedFailed.push(entry);
+          }
+        }
+        sweepAbandonedQuarantineDirs(failedRoot, 'failed', nowMs, removedFailed);
+      }
+    } catch {
+      // Skip unsafe/symlinked root cleanly
+    }
+  }
+
+  const workRoot = resolveWorkerWorkRoot(options.userHome);
+  const graceMs = options.orphanWorkGraceMs ?? 60_000;
+  void graceMs;
+  if (existsSync(workRoot)) {
+    try {
+      assertNoSymlinkAncestors(workRoot);
+      const rootStat = lstatSync(workRoot);
+      if (!rootStat.isSymbolicLink() && rootStat.isDirectory()) {
+        for (const entry of readdirSync(workRoot)) {
+          if (!MANAGED_WORK_DIR_RE.test(entry)) continue;
+          if (options.activeWorkDirs?.has(entry)) continue;
+          const dirPath = join(workRoot, entry);
+          let st: ReturnType<typeof lstatSync>;
+          try {
+            st = lstatSync(dirPath);
+          } catch {
+            continue;
+          }
+          if (st.isSymbolicLink() || !st.isDirectory()) continue;
+          const dirIdentity = { dev: st.dev, ino: st.ino };
+          const verifyDeadOrphanOwner = (targetDir: string): boolean => {
+            try {
+              const ownerPath = join(targetDir, '.tekon-owner.json');
+              const oStat = lstatSync(ownerPath);
+              if (oStat.isSymbolicLink() || !oStat.isFile()) return false;
+              const ownerMeta = JSON.parse(readFileSync(ownerPath, 'utf8')) as {
+                pid?: unknown;
+                jobId?: unknown;
+                attempt?: unknown;
+              };
+              if (
+                typeof ownerMeta.pid !== 'number' ||
+                !Number.isInteger(ownerMeta.pid) ||
+                ownerMeta.pid <= 0 ||
+                ownerMeta.pid > 0x7fffffff ||
+                typeof ownerMeta.jobId !== 'string' ||
+                !SAFE_JOB_ID_FOR_DIR_RE.test(ownerMeta.jobId) ||
+                typeof ownerMeta.attempt !== 'number' ||
+                !Number.isInteger(ownerMeta.attempt) ||
+                ownerMeta.attempt < 1
+              ) {
+                return false;
+              }
+              const expectedPrefix = `tekon-wexec-${ownerMeta.jobId}-a${ownerMeta.attempt}`;
+              if (
+                !entry.startsWith(expectedPrefix) ||
+                !HEX8_SUFFIX_RE.test(entry.slice(expectedPrefix.length))
+              ) {
+                return false;
+              }
+              return !isPidAlive(ownerMeta.pid);
+            } catch {
+              return false;
+            }
+          };
+          if (
+            verifyDeadOrphanOwner(dirPath) &&
+            safeRemoveVerifiedDir(dirPath, dirIdentity, verifyDeadOrphanOwner)
+          ) {
+            removedOrphanWork.push(entry);
+          }
+        }
+        sweepAbandonedQuarantineDirs(workRoot, 'work', nowMs, removedOrphanWork);
+      }
+    } catch {
+      // Skip unsafe/symlinked root cleanly
+    }
+  }
+
+  return { removedFailed, removedOrphanWork };
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
@@ -311,15 +824,99 @@ export function probeLocalWorkerCapabilities(
 
   const labels = [...new Set([...policy.labels, ...(options.extraLabels ?? []), platform, osArch()])];
   const capabilities = [...new Set([...filteredTools, ...(hasGui ? ['gui'] : [])])];
+  const uniqueExecutors = [...new Set(executors)];
+  const executorAuth: Record<string, WorkerExecutorAuthState> = {};
+  for (const ex of uniqueExecutors) {
+    executorAuth[ex] = ex === 'mock' ? 'authenticated' : 'unknown';
+  }
 
   return {
-    executors: [...new Set(executors)],
+    executors: uniqueExecutors,
     models: {},
     tools: filteredTools,
     capabilities,
     hasGui,
     computerUse: hasGui && filteredTools.includes('xcrun'),
     labels,
+    executorAuth,
+    protocolFeatures: [...WORKER_PROTOCOL_FEATURES],
+  };
+}
+
+/**
+ * Async capability & executor auth probe.
+ * - `claude-code`: strong auth status via `probeProvider`
+ * - `codex` / `agy`: explicit API key -> `authenticated`, explicit `none` -> `unauthenticated`,
+ *   weak file/dir existence (`stored-login`) -> `unknown`
+ * - Preserves runtime-confirmed `unauthenticated` locks so 5-min refresh with weak evidence
+ *   never re-admits a broken executor into the routing pool!
+ */
+export async function probeLocalWorkerCapabilitiesAsync(
+  policy: WorkerLocalPolicy,
+  options: {
+    extraLabels?: string[];
+    extraTools?: string[];
+    skipSystemProbe?: boolean;
+    userHome?: string;
+    probeRunner?: (bin: string, args: string[]) => string;
+    runtimeUnauthenticated?: ReadonlySet<string>;
+    probeProviderFn?: typeof probeProvider;
+  } = {},
+): Promise<WorkerCapabilities> {
+  const base = probeLocalWorkerCapabilities(policy, options);
+  const authMap: Record<string, WorkerExecutorAuthState> = { ...(base.executorAuth ?? {}) };
+  const doProbe = options.probeProviderFn ?? probeProvider;
+
+  if (!options.skipSystemProbe) {
+    for (const ex of base.executors) {
+      if (ex === 'mock') {
+        authMap[ex] = 'authenticated';
+        continue;
+      }
+      if (ex === 'acp') {
+        authMap[ex] = options.runtimeUnauthenticated?.has(ex) ? 'unauthenticated' : 'unknown';
+        continue;
+      }
+      if (ex === 'claude-code' || ex === 'codex' || ex === 'agy') {
+        try {
+          const p = await doProbe(ex as ProbedProvider, { timeoutMs: 4_000 });
+          let mapped: WorkerExecutorAuthState;
+          if (p.auth === 'none') {
+            mapped = 'unauthenticated';
+          } else if (
+            p.auth === 'api-key' ||
+            p.auth === 'auth-token' ||
+            p.auth === 'oauth-token' ||
+            p.auth === 'subscription'
+          ) {
+            mapped = 'authenticated';
+          } else {
+            // Weak evidence (`stored-login` file presence or `unknown`) maps to `unknown`
+            mapped = 'unknown';
+          }
+          // Never let weak `unknown` override a runtime-confirmed `unauthenticated` failure!
+          if (options.runtimeUnauthenticated?.has(ex) && mapped !== 'authenticated') {
+            authMap[ex] = 'unauthenticated';
+          } else {
+            authMap[ex] = mapped;
+          }
+        } catch {
+          authMap[ex] = options.runtimeUnauthenticated?.has(ex) ? 'unauthenticated' : 'unknown';
+        }
+      }
+    }
+  } else {
+    for (const ex of base.executors) {
+      if (options.runtimeUnauthenticated?.has(ex)) {
+        authMap[ex] = 'unauthenticated';
+      }
+    }
+  }
+
+  return {
+    ...base,
+    executorAuth: authMap,
+    protocolFeatures: [...WORKER_PROTOCOL_FEATURES],
   };
 }
 
@@ -404,6 +1001,13 @@ export function createProductionWorkerExecutor(options: {
   fetchGitBundle?: (
     job: WorkerJobExecutionInput,
   ) => Promise<{ base64: string; sha256: string; headCommit: string } | null>;
+  /** Optional bounded WIP uploader wired by TekonWorkerDaemon. */
+  uploadWipBundle?: (
+    job: WorkerJobExecutionInput,
+    wip: WorkerWipUploadPayload,
+  ) => Promise<void>;
+  /** Optional active work directory tracker for orphan cleanup safety. */
+  activeWorkDirs?: Set<string>;
   /** Injectable container execution runner (defaults to real hardened OCI runtime). */
   containerRunner?: ContainerExecutionRunner;
   /** Injectable container runtime probe runner (used by container-mode tests). */
@@ -427,10 +1031,201 @@ export function createProductionWorkerExecutor(options: {
       throw new Error('WORKER_JOB_PROMPT_MISSING: 任务载荷缺少 prompt，拒绝空转执行。');
     }
 
-    const workDir = mkdtempSync(join(options.workRoot ?? tmpdir(), `tekon-wexec-${job.jobId}-`));
+    const workRoot = options.workRoot ?? resolveWorkerWorkRoot(options.userHome);
+    assertNoSymlinkAncestors(workRoot);
+    ensurePrivateDir(workRoot);
+    let workDirName = '';
+    let workDir = '';
+    let workDirIdentity: { dev: number; ino: number } | undefined;
+    for (let retry = 0; retry < 5; retry += 1) {
+      const candidateName = `tekon-wexec-${job.jobId}-a${job.attempt}-${randomBytes(4).toString('hex')}`;
+      const candidateDir = join(workRoot, candidateName);
+      try {
+        // Exclusive directory creation (no recursive!) prevents colliding with any pre-existing dir or symlink!
+        mkdirSync(candidateDir, { mode: 0o700 });
+        const createdSt = lstatSync(candidateDir);
+        workDirName = candidateName;
+        workDir = candidateDir;
+        workDirIdentity = { dev: createdSt.dev, ino: createdSt.ino };
+        break;
+      } catch (mkErr) {
+        if ((mkErr as NodeJS.ErrnoException)?.code === 'EEXIST' && retry < 4) continue;
+        throw mkErr;
+      }
+    }
     try {
-      let workspacePath = workDir;
-      // P0-06 + P1-16: Cross-device verified Git bundle transfer — FAIL CLOSED when `hasGitBundle === true`!
+      chmodSync(workDir, 0o700);
+      writeFileSync(
+        join(workDir, '.tekon-owner.json'),
+        JSON.stringify({
+          pid: process.pid,
+          jobId: job.jobId,
+          attempt: job.attempt,
+          createdAt: new Date().toISOString(),
+        }),
+        { mode: 0o600 },
+      );
+      options.activeWorkDirs?.add(workDirName);
+    } catch (initErr) {
+      options.activeWorkDirs?.delete(workDirName);
+      try {
+        if (
+          workDirIdentity &&
+          verifyOwnedWorkDir(workDir, process.pid, job.jobId, job.attempt, workDirIdentity)
+        ) {
+          safeRemoveVerifiedDir(workDir, workDirIdentity, (moved) =>
+            verifyOwnedWorkDir(moved, process.pid, job.jobId, job.attempt),
+          );
+        } else if (workDirIdentity) {
+          // Owner file not yet established: ONLY allow non-recursive rmdir of the exact empty dir we created!
+          const st = lstatSync(workDir);
+          if (
+            !st.isSymbolicLink() &&
+            st.isDirectory() &&
+            st.dev === workDirIdentity.dev &&
+            st.ino === workDirIdentity.ino
+          ) {
+            rmdirSync(workDir);
+          }
+        }
+      } catch {
+        // ignore
+      }
+      throw initErr;
+    }
+
+    const recentLogLines: string[] = [];
+    const emitSafeLine = (stream: 'stdout' | 'stderr', safe: string) => {
+      recentLogLines.push(`[${stream}] ${safe}`);
+      if (recentLogLines.length > 200) recentLogLines.shift();
+      job.onProgressLine?.(stream, safe);
+    };
+    const streamRedactors = {
+      stdout: createStreamingLineRedactor((safe) => emitSafeLine('stdout', safe)),
+      stderr: createStreamingLineRedactor((safe) => emitSafeLine('stderr', safe)),
+    };
+    // Complete-line callback (CommandGateway / container-sandbox already strip `\n`) emits immediately
+    // while preserving cross-line PEM state so continuous short lines never falsely trigger no-progress timeout!
+    const pushLogLine = (stream: 'stdout' | 'stderr', line: string) => {
+      streamRedactors[stream].pushLine(line);
+    };
+    const flushRemainingLogs = () => {
+      streamRedactors.stdout.flush();
+      streamRedactors.stderr.flush();
+    };
+
+    const effectiveReadOnly =
+      options.policy.readOnly || options.policy.sandboxMode === 'read-only' || !job.requiresWrite;
+    const writebackRequired = job.payload.writebackRequired === true && !effectiveReadOnly;
+    let workspacePath = join(workDir, 'workspace');
+    let isolatedGitDir: string | null = null;
+    let gitIntegritySnapshot: GitDirIntegritySnapshot | null = null;
+    let sourceCommit: string | null =
+      typeof job.payload.sourceCommit === 'string' && job.payload.sourceCommit.trim()
+        ? job.payload.sourceCommit.trim()
+        : null;
+
+    const retainFailureAndUploadWip = async (reason: string) => {
+      flushRemainingLogs();
+      if (effectiveReadOnly || !isolatedGitDir || !sourceCommit) return;
+      const failedRoot = resolveWorkerFailedRoot(options.userHome);
+      assertNoSymlinkAncestors(failedRoot);
+      ensurePrivateDir(failedRoot);
+      const dirBaseName = `${job.jobId}-a${job.attempt}`;
+      if (!MANAGED_FAILED_DIR_RE.test(dirBaseName)) return;
+      // NEVER recursively delete any pre-existing directory during failure retention!
+      // Exclusively allocate a fresh unique directory (`mkdirSync` without `recursive`) so a symlink
+      // or replaced pre-existing directory is ALWAYS preserved untouched.
+      let retainedDir = '';
+      for (let retry = 0; retry < 6; retry += 1) {
+        const candidateName =
+          retry === 0 ? dirBaseName : `${dirBaseName}-${randomBytes(3).toString('hex')}`;
+        const candidateDir = join(failedRoot, candidateName);
+        try {
+          mkdirSync(candidateDir, { mode: 0o700 });
+          retainedDir = candidateDir;
+          break;
+        } catch (mkErr) {
+          if ((mkErr as NodeJS.ErrnoException)?.code === 'EEXIST' && retry < 5) continue;
+          throw mkErr;
+        }
+      }
+      try {
+        chmodSync(retainedDir, 0o700);
+      } catch {
+        // ignore
+      }
+      const expiresAt = new Date(Date.now() + DEFAULT_FAILURE_RETENTION_TTL_MS).toISOString();
+      const safeLogs = redactSecrets(recentLogLines.join('\n')).content;
+      const logsPath = join(retainedDir, 'logs.redacted.txt');
+      writeFileSync(logsPath, safeLogs, { mode: 0o600 });
+      ensurePrivateFileMode(logsPath);
+
+      let wipSaved = false;
+      let wipSkippedReason: string | undefined;
+      let wipUpload: WorkerWipUploadPayload | null = null;
+      try {
+        const wipBundlePath = join(retainedDir, 'wip.bundle');
+        const created = await createIncrementalGitBundle({
+          gitDir: isolatedGitDir,
+          workTreeDir: workspacePath,
+          baseCommit: sourceCommit,
+          outBundlePath: wipBundlePath,
+          autoCommitWorktree: true,
+          commitMessage: `tekon wip (${job.jobId} attempt ${job.attempt})`,
+          integritySnapshot: gitIntegritySnapshot ?? undefined,
+          scanSecretsBeforeCommit: true,
+        });
+        if (created.hasChanges) {
+          wipSaved = true;
+          wipUpload = {
+            filename: `wip-${job.jobId}-a${job.attempt}.bundle`,
+            base64: readFileSync(created.bundlePath).toString('base64'),
+            baseCommit: created.baseCommit,
+            headCommit: created.headCommit,
+          };
+        } else {
+          wipSkippedReason = 'NO_CHANGES';
+        }
+      } catch (wipErr) {
+        const msg = wipErr instanceof Error ? wipErr.message : String(wipErr);
+        wipSkippedReason = msg.startsWith('WIP_SECRET_DETECTED')
+          ? 'SECRET_DETECTED'
+          : msg.startsWith('WORKER_GIT_CONFIG_TAMPERED')
+            ? 'GIT_CONFIG_TAMPERED'
+            : redactSecrets(msg).content.slice(0, 160);
+      }
+
+      const metaPath = join(retainedDir, 'retained.json');
+      writeFileSync(
+        metaPath,
+        JSON.stringify(
+          {
+            jobId: job.jobId,
+            attempt: job.attempt,
+            sourceCommit,
+            expiresAt,
+            reason: redactSecrets(reason).content.slice(0, 300),
+            wipSaved,
+            ...(wipSkippedReason ? { wipSkippedReason } : {}),
+          },
+          null,
+          2,
+        ),
+        { mode: 0o600 },
+      );
+      ensurePrivateFileMode(metaPath);
+
+      if (wipUpload && options.uploadWipBundle) {
+        // Bounded 15s background upload: local 0o700 retention already succeeded, never block slot release!
+        void options.uploadWipBundle(job, wipUpload).catch(() => undefined);
+      }
+    };
+
+    try {
+      // Ensure workspacePath inside unified cleanup try/catch so init failure cleans up workDir & activeWorkDirs!
+      ensurePrivateDir(workspacePath);
+      // Extract Hub Git Bundle with isolated external `gitdir`!
       if (job.payload.hasGitBundle === true) {
         if (!options.fetchGitBundle) {
           throw new Error('WORKER_BUNDLE_FETCH_UNAVAILABLE: 任务要求同步代码 Bundle，但执行器未配置 Bundle 拉取通道。');
@@ -451,16 +1246,24 @@ export function createProductionWorkerExecutor(options: {
         } finally {
           closeSync(bFd);
         }
-        const extracted = verifyAndExtractGitBundle({
+        const expectedCommit = sourceCommit ?? fetched.headCommit;
+        sourceCommit = expectedCommit;
+        const gitDirPath = join(workDir, 'gitdir');
+        const extracted = verifyAndExtractGitBundleIsolated({
           bundlePath: incomingPath,
-          destDir: join(workDir, 'repo'),
+          gitDir: gitDirPath,
+          workTreeDir: workspacePath,
           expectedSha256: fetched.sha256,
-          expectedHeadCommit:
-            typeof job.payload.sourceCommit === 'string' && job.payload.sourceCommit.trim()
-              ? job.payload.sourceCommit.trim()
-              : fetched.headCommit,
+          expectedHeadCommit: expectedCommit,
         });
-        workspacePath = extracted.destDir;
+        isolatedGitDir = extracted.gitDir;
+        gitIntegritySnapshot = extracted.integritySnapshot;
+        workspacePath = extracted.workTreeDir;
+        try {
+          unlinkSync(incomingPath);
+        } catch {
+          // ignore
+        }
       } else if (typeof job.payload.bundlePath === 'string' && job.payload.bundlePath.trim()) {
         const extracted = verifyAndExtractGitBundle({
           bundlePath: job.payload.bundlePath.trim(),
@@ -473,19 +1276,68 @@ export function createProductionWorkerExecutor(options: {
               : undefined,
         });
         workspacePath = extracted.destDir;
+        sourceCommit = sourceCommit ?? extracted.headCommit;
       }
 
-      const effectiveReadOnly =
-        options.policy.readOnly || options.policy.sandboxMode === 'read-only' || !job.requiresWrite;
+      const buildWritebackIfRequired = async (): Promise<WorkerJobWritebackOutput | undefined> => {
+        if (!writebackRequired || !sourceCommit) return undefined;
+        const outBundle = join(workDir, 'writeback.bundle');
+        const created = await createIncrementalGitBundle({
+          gitDir: isolatedGitDir ?? undefined,
+          workTreeDir: workspacePath,
+          baseCommit: sourceCommit,
+          outBundlePath: outBundle,
+          autoCommitWorktree: true,
+          commitMessage: `tekon node ${job.nodeId} (${job.jobId})`,
+          integritySnapshot: gitIntegritySnapshot ?? undefined,
+        });
+        if (!created.hasChanges) {
+          return {
+            mode: 'no_changes',
+            baseCommit: created.baseCommit,
+          };
+        }
+        const rawBytes = readFileSync(created.bundlePath);
+        return {
+          mode: 'bundle',
+          baseCommit: created.baseCommit,
+          headCommit: created.headCommit,
+          bundleBase64: rawBytes.toString('base64'),
+          descriptor: created.descriptor,
+        };
+      };
+
+      let cleaned = false;
+      const cleanupWorkDir = () => {
+        if (cleaned) return;
+        cleaned = true;
+        options.activeWorkDirs?.delete(workDirName);
+        if (
+          workDirIdentity &&
+          safeRemoveVerifiedDir(workDir, workDirIdentity, (movedDir) =>
+            verifyOwnedWorkDir(movedDir, process.pid, job.jobId, job.attempt, workDirIdentity),
+          )
+        ) {
+          return;
+        }
+        console.error(
+          `[worker] refused to delete unverified workDir ${workDirName} (ownership or inode identity mismatch)`,
+        );
+      };
+      const onPostExecFailure = async (reason: string) => {
+        if (cleaned) return;
+        await retainFailureAndUploadWip(reason);
+      };
 
       if (options.policy.sandboxMode === 'container') {
-        // M3 Strong Sandbox (P0-MF1): Execute strictly INSIDE the hardened OCI container — NEVER fall through to host process!
         const runtimeProbe = resolveContainerRuntimeProbeOrThrow(
           options.policy.containerRuntime ?? 'auto',
           options.containerProbeRunner,
         );
         const runtimeKind = runtimeProbe.kind;
-        const safeWs = assertSafeContainerWorkspace(workspacePath);
+        const safeWs = assertSafeContainerWorkspace(workspacePath, {
+          homeDir: options.userHome ?? process.env.TEKON_USER_HOME,
+        });
         if (!options.policy.containerImage) {
           throw new Error(
             'CONTAINER_IMAGE_REQUIRED: 已启用强容器沙箱（sandboxMode: container），但未配置 containerImage。',
@@ -524,6 +1376,9 @@ export function createProductionWorkerExecutor(options: {
             stdinText: prompt,
             signal: job.signal,
             timeoutMs: 30 * 60 * 1000,
+            onOutputLine: pushLogLine,
+            onOutputChunk: (stream, chunk) => streamRedactors[stream].push(chunk),
+            onOutputActivity: () => job.onOutputActivity?.(),
           },
         );
         if (containerRes.cancelled || job.signal.aborted) {
@@ -533,42 +1388,58 @@ export function createProductionWorkerExecutor(options: {
           throw new Error('CONTAINER_EXEC_TIMEOUT: 容器强沙箱任务执行超时。');
         }
         if (containerRes.exitCode !== 0) {
+          const safeStderr = redactSecrets(containerRes.stderr.trim()).content.slice(0, 400);
           throw new Error(
-            `CONTAINER_EXEC_FAILED: 容器执行失败 (exit=${containerRes.exitCode}): ${containerRes.stderr.trim().slice(0, 400)}`,
+            `CONTAINER_EXEC_FAILED: 容器执行失败 (exit=${containerRes.exitCode}): ${safeStderr}`,
           );
         }
         const outText = containerRes.stdout.trim();
         if (!outText) {
           throw new Error(`CONTAINER_EXEC_EMPTY: 容器内执行器 ${driver} 未返回有效输出。`);
         }
+        const writeback = await buildWritebackIfRequired();
+        flushRemainingLogs();
         return {
           summary: outText.slice(0, 600),
           documentContent: outText,
+          ...(writeback ? { writeback } : {}),
           extra: {
             sandboxMode: 'container',
             containerRuntime: runtimeKind,
             readOnlyWorkspace: effectiveReadOnly,
           },
+          onPostExecFailure,
+          cleanupWorkDir,
         };
       }
 
+      const safePathSeg = (seg: string, label: string): string => {
+        const trimmed = seg.trim();
+        if (!trimmed || trimmed === '.' || trimmed === '..' || /[/\\]/u.test(trimmed)) {
+          throw new Error(`WORKER_INVALID_PATH_SEGMENT: 非法的 ${label} 路径标识 '${seg}'。`);
+        }
+        return trimmed;
+      };
+      const workerStorageRoot = join(workDir, 'storage');
+      const outputDir = join(
+        workerStorageRoot,
+        '.tekon',
+        'runs',
+        safePathSeg(job.runId, 'runId'),
+        safePathSeg(job.nodeId, 'nodeId'),
+      );
+      ensurePrivateDir(workerStorageRoot);
+      ensurePrivateDir(outputDir);
       const resolver = createProviderAdapterResolver({
         repoPath: workspacePath,
         defaultDriver: driver,
         userHome: options.userHome,
+        artifactOutputRoots: [workerStorageRoot],
       });
       const resolved = resolver.resolve(driver);
 
       const roleId = typeof job.payload.roleId === 'string' ? job.payload.roleId : 'worker';
-      const outputDir = join(workDir, 'output');
-      ensurePrivateDir(outputDir);
-      const commandPolicy = commandPolicySchema.parse({
-        allow: [],
-        deny: [],
-        requiresHumanApproval: [],
-        cwdScope: [workspacePath],
-        network: 'disabled',
-      });
+      const commandPolicy = buildWorkerProviderCommandPolicy(driver, workspacePath);
       const result = await resolved.adapter.runAgent({
         roleConfig: { role: roleId, name: roleId },
         prompt,
@@ -580,7 +1451,7 @@ export function createProductionWorkerExecutor(options: {
           repoPath: workspacePath,
           branchName: `worker-${job.jobId}`,
           worktreePath: workspacePath,
-          baseHead: 'HEAD',
+          baseHead: sourceCommit ?? 'HEAD',
           createdAt: new Date().toISOString(),
         },
         outputDir,
@@ -595,42 +1466,101 @@ export function createProductionWorkerExecutor(options: {
         signal: job.signal,
         allowGeneralFallback: true,
         readOnlyWorkspace: effectiveReadOnly,
+        onOutputLine: (ev) => pushLogLine(ev.stream, ev.line),
+        onOutputActivity: () => job.onOutputActivity?.(),
         providerOverrides: {
           model: typeof job.payload.model === 'string' ? job.payload.model : undefined,
           effort: typeof job.payload.effort === 'string' ? job.payload.effort : undefined,
         },
       });
 
+      const hasKnownUsage =
+        result.tokenUsage != null &&
+        typeof result.tokenUsage.inputTokens === 'number' &&
+        Number.isFinite(result.tokenUsage.inputTokens) &&
+        typeof result.tokenUsage.outputTokens === 'number' &&
+        Number.isFinite(result.tokenUsage.outputTokens);
+      const usage: WorkerJobUsageReport | undefined = hasKnownUsage
+        ? {
+            inputTokens: result.tokenUsage!.inputTokens!,
+            outputTokens: result.tokenUsage!.outputTokens!,
+            cachedTokens: result.tokenUsage!.cachedInputTokens,
+            cacheWriteTokens: result.tokenUsage!.cacheWriteTokens,
+            costUsd: result.tokenUsage!.costUsd ?? null,
+            driver,
+            model: typeof job.payload.model === 'string' ? job.payload.model : undefined,
+          }
+        : undefined;
+
       if (job.signal.aborted) {
-        throw new Error('WORKER_JOB_ABORTED: 任务在执行期间被中断。');
+        throw new WorkerExecutorError('WORKER_JOB_ABORTED: 任务在执行期间被中断。', 'cancelled', usage);
       }
       if (result.exitCode !== 0) {
-        throw new Error(
-          result.diagnostic?.message || `执行器 ${driver} 退出码非零 (${result.exitCode})`,
+        const diagCode = result.diagnostic?.code ? `[${result.diagnostic.code}] ` : '';
+        const rawErrMsg = `${diagCode}${result.diagnostic?.message || `执行器 ${driver} 退出码非零 (${result.exitCode})`}`;
+        throw new WorkerExecutorError(
+          redactSecrets(rawErrMsg).content,
+          result.diagnostic?.code,
+          usage,
         );
       }
       let text = result.assistantText?.trim() || '';
-      if (!text && result.outputFiles?.length) {
-        const firstOut = result.outputFiles[0];
-        if (firstOut && existsSync(firstOut)) {
-          text = readFileSync(firstOut, 'utf8').trim();
+      try {
+        if (!text && result.outputFiles?.length) {
+          const firstOut = result.outputFiles[0];
+          if (firstOut && existsSync(firstOut)) {
+            text = readFileSync(firstOut, 'utf8').trim();
+          }
         }
+        if (!text) {
+          const mockTranscript = join(outputDir, 'mock-agent-transcript.txt');
+          if (existsSync(mockTranscript)) {
+            text = readFileSync(mockTranscript, 'utf8').trim();
+          }
+        }
+      } catch (readErr) {
+        const readMsg = readErr instanceof Error ? readErr.message : String(readErr);
+        throw new WorkerExecutorError(readMsg, 'output-read-failed', usage);
       }
       if (!text) {
-        const mockTranscript = join(outputDir, 'mock-agent-transcript.txt');
-        if (existsSync(mockTranscript)) {
-          text = readFileSync(mockTranscript, 'utf8').trim();
-        }
+        throw new WorkerExecutorError(`执行器 ${driver} 未返回任何有效输出。`, 'empty-output', usage);
       }
-      if (!text) {
-        throw new Error(`执行器 ${driver} 未返回任何有效输出。`);
+      flushRemainingLogs();
+      let writeback: WorkerJobWritebackOutput | undefined;
+      try {
+        writeback = await buildWritebackIfRequired();
+      } catch (wbErr) {
+        // Preserve already-observed real usage across post-exec writeback failures (R4-17)!
+        const wbMsg = wbErr instanceof Error ? wbErr.message : String(wbErr);
+        throw new WorkerExecutorError(wbMsg, 'writeback-build-failed', usage);
       }
       return {
         summary: text.slice(0, 600),
         documentContent: text,
+        ...(usage ? { usage } : {}),
+        ...(writeback ? { writeback } : {}),
+        onPostExecFailure,
+        cleanupWorkDir,
       };
-    } finally {
-      rmSync(workDir, { recursive: true, force: true });
+    } catch (err) {
+      flushRemainingLogs();
+      const reason = redactSecrets(err instanceof Error ? err.message : String(err)).content;
+      try {
+        await retainFailureAndUploadWip(reason);
+      } catch (retErr) {
+        // SF-R4-02: Directly emit redacted diagnostic reason (independent of progress buffer) without masking original error!
+        const retMsg = redactSecrets(retErr instanceof Error ? retErr.message : String(retErr)).content.slice(0, 200);
+        job.onProgressLine?.('stderr', `[retention-failed] ${retMsg}`);
+        console.error(`[tekon-worker] retention-failed (${job.jobId}-a${job.attempt}): ${retMsg}`);
+      } finally {
+        options.activeWorkDirs?.delete(workDirName);
+        if (workDirIdentity) {
+          safeRemoveVerifiedDir(workDir, workDirIdentity, (movedDir) =>
+            verifyOwnedWorkDir(movedDir, process.pid, job.jobId, job.attempt, workDirIdentity),
+          );
+        }
+      }
+      throw err;
     }
   };
 }
@@ -639,6 +1569,9 @@ export interface TekonWorkerDaemonOptions {
   credentials: SavedWorkerCredentials;
   policy?: WorkerLocalPolicy;
   capabilities?: WorkerCapabilities;
+  /** Enable periodic capability & auth re-probing even when an initial snapshot is passed (e.g. CLI). */
+  enablePeriodicCapabilityRefresh?: boolean;
+  extraLabels?: string[];
   userHome?: string;
   heartbeatIntervalMs?: number;
   pollIntervalMs?: number;
@@ -666,10 +1599,16 @@ export class TekonWorkerDaemon {
   private readonly creds: SavedWorkerCredentials;
   private readonly hubBaseUrl: string;
   private readonly policy: WorkerLocalPolicy;
-  private readonly capabilities: WorkerCapabilities;
+  private readonly userHome?: string;
+  private capabilities: WorkerCapabilities;
+  private readonly periodicCapabilityRefreshEnabled: boolean;
+  private readonly extraLabels: string[];
+  private readonly runtimeUnauthenticated = new Set<string>();
+  private readonly activeWorkDirs = new Set<string>();
   private readonly heartbeatIntervalMs: number;
   private readonly pollIntervalMs: number;
   private readonly leaseRenewIntervalMs: number;
+  private readonly progressIntervalMs: number;
   private readonly keepAlive: boolean;
   private readonly doFetch: typeof fetch;
   private readonly executeJobFn: (input: WorkerJobExecutionInput) => Promise<WorkerJobExecutionOutput>;
@@ -679,6 +1618,8 @@ export class TekonWorkerDaemon {
   private stopped = false;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
+  private capabilityRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  private cleanupTimer: ReturnType<typeof setInterval> | null = null;
   private reservedSlots = 0;
   private inFlight = new Set<Promise<void>>();
   private inFlightPolls = new Set<Promise<void>>();
@@ -688,6 +1629,7 @@ export class TekonWorkerDaemon {
 
   constructor(options: TekonWorkerDaemonOptions) {
     this.creds = options.credentials;
+    this.userHome = options.userHome;
     this.hubBaseUrl = assertTrustedHubUrl(options.credentials.hubUrl).origin;
     const basePolicy = options.policy ?? loadWorkerLocalPolicy({
       userHome: options.userHome,
@@ -708,12 +1650,19 @@ export class TekonWorkerDaemon {
           maxConcurrency: Math.min(basePolicy.maxConcurrency, ec.maxConcurrency),
         }
       : basePolicy;
+    this.periodicCapabilityRefreshEnabled =
+      options.enablePeriodicCapabilityRefresh ?? !Boolean(options.capabilities);
+    this.extraLabels = options.extraLabels ?? [];
     this.capabilities =
       options.capabilities ??
-      probeLocalWorkerCapabilities(this.policy, { userHome: options.userHome });
+      probeLocalWorkerCapabilities(this.policy, {
+        extraLabels: this.extraLabels,
+        userHome: options.userHome,
+      });
     this.heartbeatIntervalMs = Math.max(1_000, options.heartbeatIntervalMs ?? 10_000);
     this.pollIntervalMs = Math.max(100, options.pollIntervalMs ?? 1_500);
     this.leaseRenewIntervalMs = Math.max(200, options.leaseRenewIntervalMs ?? 8_000);
+    this.progressIntervalMs = Math.min(5_000, Math.max(250, Math.floor(this.leaseRenewIntervalMs / 2)));
     this.keepAlive = options.keepAlive ?? false;
     this.doFetch = options.fetchFn ?? fetch;
     this.onLog = options.onLog ?? (() => undefined);
@@ -722,8 +1671,88 @@ export class TekonWorkerDaemon {
       createProductionWorkerExecutor({
         policy: this.policy,
         userHome: options.userHome,
+        activeWorkDirs: this.activeWorkDirs,
         fetchGitBundle: (job) => this.fetchJobGitBundle(job),
+        uploadWipBundle: (job, wip) => this.uploadJobWipBundle(job, wip),
       });
+  }
+
+  private async uploadJobWipBundle(
+    job: WorkerJobExecutionInput,
+    wip: WorkerWipUploadPayload,
+  ): Promise<void> {
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), WIP_UPLOAD_TIMEOUT_MS);
+    if (!this.keepAlive && typeof timer.unref === 'function') timer.unref();
+    try {
+      await this.doFetch(`${this.hubBaseUrl}/api/worker/job/wip`, {
+        method: 'POST',
+        redirect: 'error',
+        headers: this.headers(),
+        signal: ac.signal,
+        body: JSON.stringify({
+          jobId: job.jobId,
+          workerId: this.creds.workerId,
+          leaseId: job.leaseId,
+          filename: wip.filename,
+          base64: wip.base64,
+          baseCommit: wip.baseCommit,
+          headCommit: wip.headCommit,
+        }),
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async postJobProgress(
+    jobId: string,
+    leaseId: string,
+    events: Array<{ type: string; ts: string; payload: Record<string, unknown> }>,
+    abortController: AbortController,
+  ): Promise<void> {
+    if (events.length === 0 || abortController.signal.aborted) return;
+    try {
+      const resp = await this.doFetch(`${this.hubBaseUrl}/api/worker/job/progress`, {
+        method: 'POST',
+        redirect: 'error',
+        headers: this.headers(),
+        signal: abortController.signal,
+        body: JSON.stringify({
+          jobId,
+          workerId: this.creds.workerId,
+          leaseId,
+          events,
+        }),
+      });
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => ({}))) as {
+          cancelRequested?: boolean;
+          error?: { message?: string };
+        };
+        if (
+          body.cancelRequested === true ||
+          body.error?.message?.startsWith('WORKER_JOB_CANCELLED')
+        ) {
+          this.onLog(`[worker] cancel signal received via progress for ${jobId}, aborting`);
+          abortController.abort(new Error('WORKER_JOB_CANCELLED: 任务已收到取消指令，立即中止。'));
+        }
+      }
+    } catch {
+      // Progress reporting failure (e.g. 404 on legacy Hub or transient net blip) never aborts job!
+    }
+  }
+
+  public markExecutorUnauthenticated(driver: string): void {
+    if (!driver) return;
+    this.runtimeUnauthenticated.add(driver);
+    this.capabilities = {
+      ...this.capabilities,
+      executorAuth: {
+        ...(this.capabilities.executorAuth ?? {}),
+        [driver]: 'unauthenticated',
+      },
+    };
   }
 
   private async fetchJobGitBundle(
@@ -873,9 +1902,14 @@ export class TekonWorkerDaemon {
     const abortController = new AbortController();
     this.activeAbortControllers.add(abortController);
     let renewTimer: ReturnType<typeof setInterval> | null = null;
+    let progressTimer: ReturnType<typeof setInterval> | null = null;
     let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
     let verifiedJobId: string | null = null;
     let verifiedLeaseId: string | null = null;
+    let verifiedDriver: string | null = null;
+    let verifiedModel: string | null = null;
+    let failedInsideExecutor = false;
+    let capturedExecUsage: WorkerJobUsageReport | undefined;
 
     const armLocalDeadline = (expiresAtIso: string | undefined): boolean => {
       if (deadlineTimer) {
@@ -928,6 +1962,13 @@ export class TekonWorkerDaemon {
       const env = verified.envelope;
       verifiedJobId = env.jobId;
       verifiedLeaseId = env.leaseId;
+      verifiedDriver = env.driver;
+      verifiedModel =
+        typeof verified.payload.model === 'string' && verified.payload.model.trim()
+          ? verified.payload.model.trim()
+          : env.driver === 'mock'
+            ? 'mock-default'
+            : null;
 
       // P0-02: Local deduplication on (jobId, attempt, leaseId)
       const dedupKey = `${env.jobId}:${env.attempt}:${env.leaseId}`;
@@ -994,6 +2035,18 @@ export class TekonWorkerDaemon {
         })
           .then(async (r) => {
             if (!r.ok) {
+              const rb = (await r.json().catch(() => ({}))) as {
+                cancelRequested?: boolean;
+                error?: { message?: string };
+              };
+              if (
+                rb.cancelRequested === true ||
+                rb.error?.message?.startsWith('WORKER_JOB_CANCELLED')
+              ) {
+                this.onLog(`[worker] cancel signal received via renew (${r.status}) for ${env.jobId}, aborting`);
+                abortController.abort(new Error('WORKER_JOB_CANCELLED: 任务已被取消，立即中止执行。'));
+                return;
+              }
               this.onLog(`[worker] lease renewal rejected (${r.status}) for ${env.jobId}, aborting`);
               abortController.abort(new Error(`WORKER_LEASE_LOST: 续租被拒 (${r.status})`));
               return;
@@ -1011,25 +2064,137 @@ export class TekonWorkerDaemon {
         renewTimer.unref();
       }
 
-      const output = await this.executeJobFn({
-        jobId: env.jobId,
-        projectId: env.projectId,
-        runId: env.runId,
-        nodeId: env.nodeId,
-        requestId: env.requestId,
-        jobKind: env.jobKind,
-        driver: env.driver,
-        leaseId: env.leaseId,
-        attempt: env.attempt,
-        requiresWrite: env.requiresWrite,
-        requiresCapabilities: [...env.requiresCapabilities],
-        payload: verified.payload,
-        envelope: env,
-        signal: abortController.signal,
-      });
+      // Throttled bounded progress batching reusing `agent-step-events` names.
+      // Track BOTH redacted line count AND raw output activity chunks so continuous newline-free
+      // streaming (e.g. ACP token deltas) NEVER falsely trips `no_progress_timeout`!
+      let pendingLines = 0;
+      let pendingActivityChunks = 0;
+      let latestTail = '';
+      void this.postJobProgress(
+        env.jobId,
+        env.leaseId,
+        [
+          {
+            type: 'step/start',
+            ts: new Date().toISOString(),
+            payload: { nodeId: env.nodeId, driver: env.driver, attempt: env.attempt },
+          },
+        ],
+        abortController,
+      );
+      const jobNoProgMs =
+        typeof verified.payload.noProgressTimeoutMs === 'number' &&
+        verified.payload.noProgressTimeoutMs > 0
+          ? verified.payload.noProgressTimeoutMs
+          : 0;
+      const effectiveProgressIntervalMs =
+        jobNoProgMs > 0
+          ? Math.min(this.progressIntervalMs, Math.max(250, Math.floor(jobNoProgMs / 3)))
+          : this.progressIntervalMs;
+      progressTimer = setInterval(() => {
+        if (
+          abortController.signal.aborted ||
+          this.stopped ||
+          (pendingLines === 0 && pendingActivityChunks === 0)
+        ) {
+          return;
+        }
+        const lines = pendingLines;
+        const activityChunks = pendingActivityChunks;
+        const tail = latestTail;
+        pendingLines = 0;
+        pendingActivityChunks = 0;
+        latestTail = '';
+        void this.postJobProgress(
+          env.jobId,
+          env.leaseId,
+          [
+            {
+              type: 'output/progress',
+              ts: new Date().toISOString(),
+              payload:
+                lines > 0
+                  ? { lines, ...(activityChunks > 0 ? { activityChunks } : {}), tail: tail.slice(0, 200) }
+                  : { lines: 0, activityChunks, status: 'streaming' },
+            },
+          ],
+          abortController,
+        );
+      }, effectiveProgressIntervalMs);
+      if (!this.keepAlive && typeof progressTimer.unref === 'function') {
+        progressTimer.unref();
+      }
+
+      let postExecFailureHook: ((reason: string) => Promise<void>) | undefined;
+      let deferredCleanup: (() => void) | undefined;
+      try {
+      let output: Awaited<ReturnType<typeof this.executeJobFn>>;
+      try {
+        output = await this.executeJobFn({
+          jobId: env.jobId,
+          projectId: env.projectId,
+          runId: env.runId,
+          nodeId: env.nodeId,
+          requestId: env.requestId,
+          jobKind: env.jobKind,
+          driver: env.driver,
+          leaseId: env.leaseId,
+          attempt: env.attempt,
+          requiresWrite: env.requiresWrite,
+          requiresCapabilities: [...env.requiresCapabilities],
+          payload: verified.payload,
+          envelope: env,
+          signal: abortController.signal,
+          onProgressLine: (_stream, line) => {
+            pendingLines += 1;
+            latestTail = line;
+          },
+          onOutputActivity: () => {
+            pendingActivityChunks += 1;
+          },
+        });
+      } catch (execErr) {
+        failedInsideExecutor = true;
+        throw execErr;
+      }
+      capturedExecUsage = output.usage;
+      postExecFailureHook = output.onPostExecFailure;
+      deferredCleanup = output.cleanupWorkDir;
 
       if (abortController.signal.aborted) {
-        throw new Error('WORKER_JOB_ABORTED: 任务因租约失效或停机被中止，放弃提交。');
+        const reasonErr = abortController.signal.reason;
+        const reasonMsg =
+          reasonErr instanceof Error ? reasonErr.message : 'WORKER_JOB_ABORTED: 任务被中止，放弃提交。';
+        throw new Error(reasonMsg);
+      }
+
+      // Always emit `step/end` (even for silent jobs with 0 output lines)
+      const finalEvents: Array<{ type: string; ts: string; payload: Record<string, unknown> }> = [];
+      if (pendingLines > 0 || pendingActivityChunks > 0) {
+        finalEvents.push({
+          type: 'output/progress',
+          ts: new Date().toISOString(),
+          payload:
+            pendingLines > 0
+              ? {
+                  lines: pendingLines,
+                  ...(pendingActivityChunks > 0 ? { activityChunks: pendingActivityChunks } : {}),
+                  tail: latestTail.slice(0, 200),
+                }
+              : { lines: 0, activityChunks: pendingActivityChunks, status: 'streaming' },
+        });
+      }
+      finalEvents.push({
+        type: 'step/end',
+        ts: new Date().toISOString(),
+        payload: { nodeId: env.nodeId, status: 'passed' },
+      });
+      await this.postJobProgress(env.jobId, env.leaseId, finalEvents, abortController);
+      if (abortController.signal.aborted) {
+        const reasonErr = abortController.signal.reason;
+        const reasonMsg =
+          reasonErr instanceof Error ? reasonErr.message : 'WORKER_JOB_ABORTED: 任务在收尾阶段被取消。';
+        throw new Error(reasonMsg);
       }
 
       // P1-11: Upload binary evidence ONCE via /api/worker/job/artifact and send ONLY artifactIds on complete!
@@ -1039,6 +2204,7 @@ export class TekonWorkerDaemon {
           method: 'POST',
           redirect: 'error',
           headers: this.headers(),
+          signal: abortController.signal,
           body: JSON.stringify({
             jobId: env.jobId,
             workerId: this.creds.workerId,
@@ -1062,10 +2228,64 @@ export class TekonWorkerDaemon {
         artifactIds.push(upBody.artifact.id);
       }
 
+      // Upload incremental writeback git_bundle artifact if produced
+      let writebackPayload: Record<string, unknown> | undefined;
+      if (output.writeback) {
+        if (output.writeback.mode === 'no_changes') {
+          writebackPayload = {
+            mode: 'no_changes',
+            baseCommit: output.writeback.baseCommit,
+          };
+        } else if (output.writeback.bundleBase64 && output.writeback.headCommit) {
+          if (abortController.signal.aborted) {
+            throw new Error('WORKER_JOB_CANCELLED: 任务已取消，中止回写上传。');
+          }
+          const wbResp = await this.doFetch(`${this.hubBaseUrl}/api/worker/job/artifact`, {
+            method: 'POST',
+            redirect: 'error',
+            headers: this.headers(),
+            signal: abortController.signal,
+            body: JSON.stringify({
+              jobId: env.jobId,
+              workerId: this.creds.workerId,
+              leaseId: env.leaseId,
+              kind: 'git_bundle',
+              filename: `writeback-${env.jobId}-a${env.attempt}.bundle`,
+              mimeType: 'application/x-git-bundle',
+              base64: output.writeback.bundleBase64,
+              baseCommit: output.writeback.baseCommit,
+              headCommit: output.writeback.headCommit,
+            }),
+          });
+          if (!wbResp.ok) {
+            const wbErr = (await wbResp.json().catch(() => ({}))) as { error?: { message?: string } };
+            throw new Error(
+              wbErr.error?.message || `WRITEBACK_UPLOAD_FAILED: 回写 Bundle 上传失败 (HTTP ${wbResp.status})`,
+            );
+          }
+          const wbBody = (await wbResp.json()) as { artifact?: { id: string; descriptor?: ArtifactDescriptor } };
+          if (!wbBody.artifact?.id) {
+            throw new Error('WRITEBACK_UPLOAD_FAILED: Hub 未返回回写产物 ID。');
+          }
+          writebackPayload = {
+            mode: 'bundle',
+            artifactId: wbBody.artifact.id,
+            baseCommit: output.writeback.baseCommit,
+            headCommit: output.writeback.headCommit,
+            // Use Hub-authoritative hub_worker_artifact descriptor (with matching location!)
+            ...(wbBody.artifact.descriptor ? { descriptor: wbBody.artifact.descriptor } : {}),
+          };
+        }
+      }
+
+      if (abortController.signal.aborted) {
+        throw new Error('WORKER_JOB_CANCELLED: 任务已取消，放弃最终提交。');
+      }
       const completeResp = await this.doFetch(`${this.hubBaseUrl}/api/worker/job/complete`, {
         method: 'POST',
         redirect: 'error',
         headers: this.headers(),
+        signal: abortController.signal,
         body: JSON.stringify({
           jobId: env.jobId,
           workerId: this.creds.workerId,
@@ -1075,6 +2295,8 @@ export class TekonWorkerDaemon {
             summary: output.summary,
             documentContent: output.documentContent,
             artifactIds,
+            ...(output.usage ? { usage: output.usage } : {}),
+            ...(writebackPayload ? { writeback: writebackPayload } : {}),
             executorIdentity: `worker:${this.creds.name} (${osPlatform()}/${osArch()})`,
             ...(output.extra ?? {}),
           },
@@ -1087,18 +2309,75 @@ export class TekonWorkerDaemon {
         );
       }
       this.onLog(`[worker] completed job ${env.jobId} (${env.nodeId})`);
+      } catch (postErr) {
+        if (postExecFailureHook) {
+          try {
+            await postExecFailureHook(postErr instanceof Error ? postErr.message : String(postErr));
+          } catch (retErr) {
+            const safeRetErr = redactSecrets(
+              retErr instanceof Error ? retErr.message : String(retErr),
+            ).content.slice(0, 240);
+            this.onLog(`[worker] failure retention error for job ${env.jobId}: ${safeRetErr}`);
+            console.error(`[worker] failure retention error for job ${env.jobId}: ${safeRetErr}`);
+          }
+        }
+        throw postErr;
+      } finally {
+        deferredCleanup?.();
+      }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.onLog(`[worker] failed job ${verifiedJobId ?? 'unknown'}: ${msg}`);
-      // Only report failure if we actually verified the envelope & lease isn't already lost/rejected on start
-      if (
-        verifiedJobId &&
-        verifiedLeaseId &&
-        !msg.startsWith('WORKER_LEASE_START_REJECTED') &&
-        !msg.startsWith('WORKER_LEASE_ALREADY_STARTED') &&
-        !msg.startsWith('WORKER_LEASE_LOST') &&
-        !msg.startsWith('WORKER_COMPLETE_REJECTED')
-      ) {
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const safeMsg = redactSecrets(rawMsg).content;
+      this.onLog(`[worker] failed job ${verifiedJobId ?? 'unknown'}: ${safeMsg}`);
+      // SF-R4-01: Typed WorkerExecutorError diagnostic takes STRICT precedence (never regex-match unclassified code!);
+      // only untyped legacy errors caught inside executor fall back to marker regex!
+      const isExecutorAuthError =
+        Boolean(verifiedDriver) &&
+        (err instanceof WorkerExecutorError
+          ? err.diagnosticCode === 'not-authenticated'
+          : failedInsideExecutor &&
+            /\[not-authenticated\]|PROVIDER_NOT_AUTHENTICATED/u.test(rawMsg) &&
+            !rawMsg.startsWith('WORKER_') &&
+            !rawMsg.startsWith('WRITEBACK_') &&
+            !rawMsg.startsWith('FORBIDDEN'));
+      if (isExecutorAuthError && verifiedDriver) {
+        this.markExecutorUnauthenticated(verifiedDriver);
+        void this.sendHeartbeat().catch(() => undefined);
+      }
+      let failureUsage: WorkerJobUsageReport | undefined =
+        err instanceof WorkerExecutorError && err.usage ? err.usage : capturedExecUsage;
+      if (!failureUsage) {
+        const postExecTok = extractTokenUsageFromError(err);
+        if (
+          postExecTok &&
+          typeof postExecTok.inputTokens === 'number' &&
+          typeof postExecTok.outputTokens === 'number'
+        ) {
+          failureUsage = {
+            inputTokens: postExecTok.inputTokens,
+            outputTokens: postExecTok.outputTokens,
+            ...(postExecTok.cachedInputTokens !== undefined
+              ? { cachedTokens: postExecTok.cachedInputTokens }
+              : {}),
+            ...(postExecTok.cacheWriteTokens !== undefined
+              ? { cacheWriteTokens: postExecTok.cacheWriteTokens }
+              : {}),
+            ...(postExecTok.costUsd !== undefined ? { costUsd: postExecTok.costUsd } : {}),
+            ...(verifiedDriver ? { driver: verifiedDriver } : {}),
+            ...(verifiedModel ? { model: verifiedModel } : {}),
+          };
+        }
+      }
+      // Report local execution & local writeback generation failures immediately; skip ONLY Hub commit-pending/lost-lease rejections!
+      const isHubCommitOrLeaseError =
+        rawMsg.startsWith('WORKER_LEASE_START_REJECTED') ||
+        rawMsg.startsWith('WORKER_LEASE_ALREADY_STARTED') ||
+        rawMsg.startsWith('WORKER_LEASE_LOST') ||
+        rawMsg.startsWith('WORKER_JOB_CANCELLED') ||
+        rawMsg.startsWith('WORKER_COMPLETE_REJECTED') ||
+        rawMsg.startsWith('WORKER_JOB_COMMIT_PENDING') ||
+        rawMsg.startsWith('WRITEBACK_COMMIT_OUTCOME_UNKNOWN');
+      if (verifiedJobId && verifiedLeaseId && !isHubCommitOrLeaseError) {
         try {
           await this.doFetch(`${this.hubBaseUrl}/api/worker/job/complete`, {
             method: 'POST',
@@ -1109,7 +2388,8 @@ export class TekonWorkerDaemon {
               workerId: this.creds.workerId,
               leaseId: verifiedLeaseId,
               status: 'failed',
-              errorMessage: msg,
+              errorMessage: safeMsg,
+              ...(failureUsage ? { result: { usage: failureUsage } } : {}),
             }),
           });
         } catch {
@@ -1118,6 +2398,7 @@ export class TekonWorkerDaemon {
       }
     } finally {
       if (renewTimer) clearInterval(renewTimer);
+      if (progressTimer) clearInterval(progressTimer);
       if (deadlineTimer) clearTimeout(deadlineTimer);
       this.activeAbortControllers.delete(abortController);
       this.reservedSlots = Math.max(0, this.reservedSlots - 1);
@@ -1128,6 +2409,25 @@ export class TekonWorkerDaemon {
     if (this.running) return;
     this.stopped = false;
     this.running = true;
+    try {
+      cleanupWorkerLocalDirs({ userHome: this.userHome, activeWorkDirs: this.activeWorkDirs });
+    } catch {
+      // Best-effort startup cleanup
+    }
+    if (this.periodicCapabilityRefreshEnabled) {
+      try {
+        this.capabilities = await probeLocalWorkerCapabilitiesAsync(this.policy, {
+          extraLabels: this.extraLabels,
+          userHome: this.userHome,
+          runtimeUnauthenticated: this.runtimeUnauthenticated,
+        });
+        for (const [drv, state] of Object.entries(this.capabilities.executorAuth ?? {})) {
+          if (state === 'authenticated') this.runtimeUnauthenticated.delete(drv);
+        }
+      } catch {
+        // Keep sync baseline capabilities
+      }
+    }
     try {
       await this.sendHeartbeat();
     } catch (err) {
@@ -1146,6 +2446,39 @@ export class TekonWorkerDaemon {
     // P1-05: Only unref timers when `keepAlive === false`; real CLI daemon stays alive!
     if (!this.keepAlive && typeof this.heartbeatTimer.unref === 'function') {
       this.heartbeatTimer.unref();
+    }
+
+    if (this.periodicCapabilityRefreshEnabled) {
+      this.capabilityRefreshTimer = setInterval(() => {
+        if (!this.running) return;
+        void probeLocalWorkerCapabilitiesAsync(this.policy, {
+          extraLabels: this.extraLabels,
+          userHome: this.userHome,
+          runtimeUnauthenticated: this.runtimeUnauthenticated,
+        })
+          .then((caps) => {
+            this.capabilities = caps;
+            for (const [drv, state] of Object.entries(caps.executorAuth ?? {})) {
+              if (state === 'authenticated') this.runtimeUnauthenticated.delete(drv);
+            }
+          })
+          .catch(() => undefined);
+      }, 5 * 60 * 1000);
+      if (typeof this.capabilityRefreshTimer.unref === 'function') {
+        this.capabilityRefreshTimer.unref();
+      }
+    }
+
+    this.cleanupTimer = setInterval(() => {
+      if (!this.running) return;
+      try {
+        cleanupWorkerLocalDirs({ userHome: this.userHome, activeWorkDirs: this.activeWorkDirs });
+      } catch {
+        // ignore
+      }
+    }, 60 * 60 * 1000);
+    if (typeof this.cleanupTimer.unref === 'function') {
+      this.cleanupTimer.unref();
     }
 
     const schedulePoll = () => {
@@ -1180,6 +2513,14 @@ export class TekonWorkerDaemon {
     if (this.pollTimer) {
       clearTimeout(this.pollTimer);
       this.pollTimer = null;
+    }
+    if (this.capabilityRefreshTimer) {
+      clearInterval(this.capabilityRefreshTimer);
+      this.capabilityRefreshTimer = null;
+    }
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer);
+      this.cleanupTimer = null;
     }
     // P1-04: Abort all in-flight polls AND running jobs, then await both sets cleanly!
     for (const ac of this.activePollAbortControllers) {

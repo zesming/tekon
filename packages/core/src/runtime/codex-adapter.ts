@@ -21,7 +21,7 @@ import {
 import type { AgentAdapter } from './agent-adapter.js';
 import type { RoleProviderOverrides } from './agent-adapter.js';
 import { assertSafeProviderOverrideValue } from '../role/override-safety.js';
-import { assertAgentProviderCapabilities } from './agent-adapter.js';
+import { AgentPostExecError, assertAgentProviderCapabilities } from './agent-adapter.js';
 import {
   ingestGeneralNodeOutput,
   isSessionNotFoundFailure,
@@ -158,6 +158,7 @@ export function createCodexAdapter(
   assertAgentProviderCapabilities(config);
 
   return {
+    providerName: 'codex',
     async runAgent(input) {
       const startedAt = Date.now();
       const manifestPath = join(input.outputDir, 'artifact-manifest.json');
@@ -205,6 +206,7 @@ export function createCodexAdapter(
           runId: input.runContext.runId,
           nodeId: input.runContext.nodeId,
           onOutputLine: input.onOutputLine,
+          onOutputActivity: input.onOutputActivity,
         });
         return { command, result };
       };
@@ -266,6 +268,12 @@ export function createCodexAdapter(
             parsedStdout?.protocolError,
           )
         ) {
+          if (input.onBeforeFallbackInvocation) {
+            await input.onBeforeFallbackInvocation({
+              tokenUsage: parsedStdout?.tokenUsage,
+              exitCode: result.exitCode,
+            });
+          }
           sessionResumeFallback = true;
           ({ command, result } = await executeOnce(
             undefined,
@@ -329,6 +337,7 @@ export function createCodexAdapter(
           exitCode: 1,
           durationMs: result.durationMs,
           outputFiles: [result.stdoutPath, result.stderrPath],
+          tokenUsage: resolvedStdout.tokenUsage,
           timedOut: result.timedOut,
           ...(sessionResumeFallback ? { sessionResumeFallback: true } : {}),
           diagnostic: classifyProviderFailure({
@@ -349,6 +358,7 @@ export function createCodexAdapter(
           durationMs: result.durationMs,
           outputFiles: [result.stdoutPath, result.stderrPath],
           artifacts: [],
+          tokenUsage: resolvedStdout.tokenUsage,
           ...(sessionResumeFallback ? { sessionResumeFallback: true } : {}),
           cancelled: Boolean(input.signal?.aborted),
           timedOut: result.timedOut,
@@ -372,10 +382,18 @@ export function createCodexAdapter(
         (input.readOnlyWorkspace ||
           (input.allowGeneralFallback && !existsSync(manifestPath)))
       ) {
-        const ingested = await ingestGeneralNodeOutput({
-          runInput: input,
-          assistantText: resolvedStdout.assistantText,
-        });
+        let ingested: Awaited<ReturnType<typeof ingestGeneralNodeOutput>>;
+        try {
+          ingested = await ingestGeneralNodeOutput({
+            runInput: input,
+            assistantText: resolvedStdout.assistantText,
+          });
+        } catch (error) {
+          if (resolvedStdout.tokenUsage) {
+            throw new AgentPostExecError(error, resolvedStdout.tokenUsage);
+          }
+          throw error;
+        }
         artifacts = ingested.artifacts;
         artifactOutputFiles = artifacts.map((a) => a.path);
         handoffBrief = ingested.handoffBrief;
@@ -391,6 +409,9 @@ export function createCodexAdapter(
               durationMs: result.durationMs,
               outputFiles: [result.stdoutPath, result.stderrPath],
               artifacts,
+              ...(resolvedStdout.tokenUsage
+                ? { tokenUsage: resolvedStdout.tokenUsage }
+                : {}),
               timedOut: result.timedOut,
               diagnostic,
             };
@@ -413,6 +434,9 @@ export function createCodexAdapter(
               exitCode: result.exitCode,
               durationMs: result.durationMs,
               outputFiles: [result.stdoutPath, result.stderrPath],
+              ...(resolvedStdout.tokenUsage
+                ? { tokenUsage: resolvedStdout.tokenUsage }
+                : {}),
               timedOut: result.timedOut,
               ...(diagnostic ? { diagnostic } : {}),
             };
@@ -422,6 +446,9 @@ export function createCodexAdapter(
             exitCode: 1,
             durationMs: result.durationMs,
             outputFiles: [result.stdoutPath, result.stderrPath],
+            ...(resolvedStdout.tokenUsage
+              ? { tokenUsage: resolvedStdout.tokenUsage }
+              : {}),
             timedOut: result.timedOut,
             ...(diagnostic ? { diagnostic } : {}),
           };
@@ -483,6 +510,9 @@ export function createCodexAdapter(
             ...artifactOutputFiles,
           ],
           artifacts,
+          ...(resolvedStdout.tokenUsage
+            ? { tokenUsage: resolvedStdout.tokenUsage }
+            : {}),
           timedOut: result.timedOut,
           ...(missingRequiredDiagnostic
             ? { diagnostic: missingRequiredDiagnostic }
@@ -586,10 +616,17 @@ function assertSafeCodexArtifactOutputDir(
     throw new Error('codex artifact output directory is required');
   }
   const normalizedOutputDir = normalize(outputDir);
-  const runStoragePath = config.permissionProfile.filesystemScope
-    .map((scope) => tekonRunStoragePath(scope, normalizedOutputDir))
-    .find((path) => path !== undefined);
-  if (!isAbsolute(normalizedOutputDir) || !runStoragePath) {
+  const allowedStorageRoots = [
+    ...config.permissionProfile.filesystemScope,
+    ...(config.artifactOutputRoots ?? []),
+  ];
+  const matchedRoot = allowedStorageRoots.find(
+    (scope) => tekonRunStoragePath(scope, normalizedOutputDir) !== undefined,
+  );
+  const runStoragePath = matchedRoot
+    ? tekonRunStoragePath(matchedRoot, normalizedOutputDir)
+    : undefined;
+  if (!isAbsolute(normalizedOutputDir) || !runStoragePath || !matchedRoot) {
     throw new Error(
       'codex artifact output directory must be under Tekon run storage',
     );
@@ -606,6 +643,7 @@ function assertSafeCodexArtifactOutputDir(
     );
   }
   if (
+    pathIncludesSymlink(matchedRoot, normalizedOutputDir) ||
     config.permissionProfile.filesystemScope.some((scope) =>
       pathIncludesSymlink(scope, normalizedOutputDir),
     )

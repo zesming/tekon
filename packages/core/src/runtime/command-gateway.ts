@@ -79,6 +79,7 @@ export interface CommandGatewayRunInput {
     line: string;
     timestamp: string;
   }) => void;
+  onOutputActivity?: () => void;
 }
 
 export type CommandEnvironmentMode = 'safe-default' | 'inherit' | 'exact';
@@ -140,6 +141,7 @@ export function createCommandGateway(
         registry: input.registry,
         registryKey: input.registryKey,
         onOutputLine: input.onOutputLine,
+        onOutputActivity: input.onOutputActivity,
       });
     },
   };
@@ -379,6 +381,7 @@ async function runProcess(input: {
     line: string;
     timestamp: string;
   }) => void;
+  onOutputActivity?: () => void;
 }): Promise<CommandGatewayResult> {
   if (input.signal?.aborted) {
     return {
@@ -452,9 +455,19 @@ async function runProcess(input: {
 
   child.stdout.on('data', (chunk: unknown) => {
     progress.recordOutput('stdout', chunk);
+    try {
+      input.onOutputActivity?.();
+    } catch {
+      // ignore
+    }
   });
   child.stderr.on('data', (chunk: unknown) => {
     progress.recordOutput('stderr', chunk);
+    try {
+      input.onOutputActivity?.();
+    } catch {
+      // ignore
+    }
   });
   child.stdout.pipe(stdoutRedactor).pipe(stdout);
   child.stderr.pipe(stderrRedactor).pipe(stderr);

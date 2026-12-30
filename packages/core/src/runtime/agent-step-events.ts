@@ -5,9 +5,24 @@ import type {
   AgentRunInput,
   AgentRunResult,
 } from './agent-adapter.js';
-import { sanitizeAgentRunDiagnostic } from './agent-adapter.js';
+import {
+  extractTokenUsageFromError,
+  sanitizeAgentRunDiagnostic,
+} from './agent-adapter.js';
 import type { Role } from '../types/domain.js';
 import { redactSecrets } from '../security/secrets.js';
+import {
+  RunBudgetExceededError,
+  type ReserveRunBudgetInput,
+  type ReserveRunBudgetResult,
+  type SettleRunBudgetInput,
+  type SettleRunBudgetResult,
+} from '../workflow/run-budget.js';
+
+export interface StepBudgetHooks {
+  reserve: (input: ReserveRunBudgetInput) => ReserveRunBudgetResult;
+  settle: (input: SettleRunBudgetInput) => SettleRunBudgetResult;
+}
 
 /**
  * Minimal event sink for agent-loop step events (phase 2 S3). The dual-write
@@ -69,9 +84,100 @@ export async function runAgentWithStepEvents(
   input: AgentRunInput,
   meta: StepEventMeta,
   sink?: AgentEventSink,
+  budget?: StepBudgetHooks,
 ): Promise<AgentRunResult> {
   const stepId = `step_${randomUUID()}`;
   const base = { runId: meta.runId, correlationId: stepId };
+
+  // Enforce Run-level 5-dimension hard budget admission BEFORE invoking Provider adapter
+  // AND before any internal session-resume fallback second invocation!
+  let budgetReservationId: string | null = null;
+  let fallbackReservationId: string | null = null;
+  const adapterWithMeta = adapter as AgentAdapter & { providerName?: string };
+  const providerName =
+    adapterWithMeta.providerName ??
+    (meta as StepEventMeta & { provider?: string }).provider ??
+    null;
+  const isMock = providerName === 'mock';
+  const effectiveModel = input.providerOverrides?.model ?? (isMock ? 'mock-default' : null);
+  if (budget) {
+    const res = budget.reserve({
+      runId: meta.runId,
+      kind: 'local_invocation',
+      invocationId: `${stepId}:inv1`,
+      attemptUnits: 1,
+      fanoutSlots: 1,
+      maxCallTokens: isMock ? 100 : null,
+      maxCallCostUsd: isMock ? 0.0001 : null,
+      driver: providerName,
+      model: effectiveModel,
+    });
+    if (!res.allowed) {
+      throw new RunBudgetExceededError(
+        `RUN_BUDGET_EXCEEDED: Run 预算熔断 (${res.trip.dimension}: ${res.trip.reason})，已拒绝派发节点 '${meta.nodeId}'。`,
+        res.trip,
+      );
+    }
+    budgetReservationId = res.reservationId;
+  }
+
+  const origBeforeFallback = input.onBeforeFallbackInvocation;
+  const effectiveInput: AgentRunInput = budget
+    ? {
+        ...input,
+        onBeforeFallbackInvocation: async (firstAttempt) => {
+          if (origBeforeFallback) await origBeforeFallback(firstAttempt);
+          // Settle failed resume attempt 1 with its actual observed usage & strictly reserve attempt 2 BEFORE fallback executes!
+          if (budgetReservationId) {
+            const ft = firstAttempt?.tokenUsage;
+            const hasFirstUsage =
+              ft != null &&
+              typeof ft.inputTokens === 'number' &&
+              Number.isInteger(ft.inputTokens) &&
+              typeof ft.outputTokens === 'number' &&
+              Number.isInteger(ft.outputTokens);
+            budget.settle({
+              runId: meta.runId,
+              idempotencyKey: `step:${stepId}:resume_miss`,
+              source: 'local_invocation',
+              reservationId: budgetReservationId,
+              invocationId: `${stepId}:inv1`,
+              attemptUnits: 1,
+              usage: hasFirstUsage
+                ? {
+                    inputTokens: ft.inputTokens!,
+                    outputTokens: ft.outputTokens!,
+                    cachedTokens: ft.cachedInputTokens ?? null,
+                    cacheWriteTokens: ft.cacheWriteTokens ?? null,
+                    costUsd: ft.costUsd ?? null,
+                    driver: providerName,
+                    model: effectiveModel,
+                  }
+                : null,
+            });
+            budgetReservationId = null;
+          }
+          const fbRes = budget.reserve({
+            runId: meta.runId,
+            kind: 'local_invocation',
+            invocationId: `${stepId}:inv2`,
+            attemptUnits: 1,
+            fanoutSlots: 1,
+            maxCallTokens: isMock ? 100 : null,
+            maxCallCostUsd: isMock ? 0.0001 : null,
+            driver: providerName,
+            model: effectiveModel,
+          });
+          if (!fbRes.allowed) {
+            throw new RunBudgetExceededError(
+              `RUN_BUDGET_EXCEEDED: 会话回退重放触发 Run 预算熔断 (${fbRes.trip.dimension}: ${fbRes.trip.reason})。`,
+              fbRes.trip,
+            );
+          }
+          fallbackReservationId = fbRes.reservationId;
+        },
+      }
+    : input;
 
   // Emit helper: swallow any sink error so event emission can never break the
   // agent run or governance path (C1). The sink itself is also best-effort;
@@ -99,8 +205,31 @@ export async function runAgentWithStepEvents(
 
   let result: AgentRunResult;
   try {
-    result = await adapter.runAgent(input);
+    result = await adapter.runAgent(effectiveInput);
   } catch (error) {
+    const activeResId = fallbackReservationId ?? budgetReservationId;
+    if (budget && activeResId && !(error instanceof RunBudgetExceededError)) {
+      const errUsage = extractTokenUsageFromError(error);
+      budget.settle({
+        runId: meta.runId,
+        idempotencyKey: `step:${stepId}:error`,
+        source: 'local_invocation',
+        reservationId: activeResId,
+        invocationId: fallbackReservationId ? `${stepId}:inv2` : `${stepId}:inv1`,
+        attemptUnits: 1,
+        usage: errUsage
+          ? {
+              inputTokens: errUsage.inputTokens!,
+              outputTokens: errUsage.outputTokens!,
+              cachedTokens: errUsage.cachedInputTokens ?? null,
+              cacheWriteTokens: errUsage.cacheWriteTokens ?? null,
+              costUsd: errUsage.costUsd ?? null,
+              driver: providerName ?? null,
+              model: effectiveModel ?? (providerName === 'mock' ? 'mock-default' : null),
+            }
+          : null,
+      });
+    }
     // Adapter threw (e.g. subprocess crash): surface an error event, then
     // rethrow so node-executor's existing catch handles interrupted bookkeeping.
     await emit('agent/error', {
@@ -116,6 +245,41 @@ export async function runAgentWithStepEvents(
       durationMs: Date.now() - startedAt,
     });
     throw error;
+  }
+
+  if (budget) {
+    const tu = result.tokenUsage;
+    const hasUsage =
+      tu != null &&
+      typeof tu.inputTokens === 'number' &&
+      Number.isFinite(tu.inputTokens) &&
+      typeof tu.outputTokens === 'number' &&
+      Number.isFinite(tu.outputTokens);
+    const settled = budget.settle({
+      runId: meta.runId,
+      idempotencyKey: `step:${stepId}:done`,
+      source: 'local_invocation',
+      reservationId: fallbackReservationId ?? budgetReservationId,
+      invocationId: fallbackReservationId ? `${stepId}:inv2` : `${stepId}:inv1`,
+      attemptUnits: 1,
+      usage: hasUsage
+        ? {
+            inputTokens: tu.inputTokens!,
+            outputTokens: tu.outputTokens!,
+            cachedTokens: tu.cachedInputTokens ?? null,
+            cacheWriteTokens: tu.cacheWriteTokens ?? null,
+            costUsd: tu.costUsd ?? null,
+            driver: providerName ?? result.provider,
+            model: effectiveModel ?? (result.provider === 'mock' ? 'mock-default' : null),
+          }
+        : null,
+    });
+    if (settled.tripped && settled.trip) {
+      throw new RunBudgetExceededError(
+        `RUN_BUDGET_EXCEEDED: Run 预算熔断 (${settled.trip.dimension}: ${settled.trip.reason})。`,
+        settled.trip,
+      );
+    }
   }
 
   // Cancel path FIRST (design M1): a cancelled run has exitCode=null, which

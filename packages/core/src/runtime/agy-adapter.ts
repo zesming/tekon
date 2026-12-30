@@ -8,7 +8,7 @@ import type {
   AgentAdapter,
   RoleProviderOverrides,
 } from './agent-adapter.js';
-import { assertAgentProviderCapabilities } from './agent-adapter.js';
+import { AgentPostExecError, assertAgentProviderCapabilities } from './agent-adapter.js';
 import type { CommandGateway } from './command-gateway.js';
 import {
   ingestGeneralNodeOutput,
@@ -217,7 +217,10 @@ function assertSafeAgyAddDir(
   }
   const normalized = normalize(addDir);
   const realCandidate = resolveRealPrefix(normalized);
-  const scopes = config.permissionProfile.filesystemScope;
+  const scopes = [
+    ...config.permissionProfile.filesystemScope,
+    ...(config.artifactOutputRoots ?? []),
+  ];
 
   let matchedScope: { raw: string; real: string } | undefined;
   for (const scope of scopes) {
@@ -396,6 +399,7 @@ export function createAgyAdapter(
   assertAgentProviderCapabilities(config);
 
   return {
+    providerName: 'agy',
     async runAgent(input) {
       const startedAt = Date.now();
       const manifestPath = join(input.outputDir, 'artifact-manifest.json');
@@ -435,6 +439,7 @@ export function createAgyAdapter(
           runId: input.runContext.runId,
           nodeId: input.runContext.nodeId,
           onOutputLine: input.onOutputLine,
+          onOutputActivity: input.onOutputActivity,
         });
         return { command, result };
       };
@@ -461,6 +466,12 @@ export function createAgyAdapter(
           parsedStdout?.protocolError,
         )
       ) {
+        if (input.onBeforeFallbackInvocation) {
+          await input.onBeforeFallbackInvocation({
+            tokenUsage: parsedStdout?.tokenUsage,
+            exitCode: result.exitCode,
+          });
+        }
         sessionResumeFallback = true;
         ({ command, result } = await executeOnce(
           undefined,
@@ -498,6 +509,7 @@ export function createAgyAdapter(
           outputFiles: [result.stdoutPath, result.stderrPath],
           timedOut: result.timedOut,
           cancelled: Boolean(input.signal?.aborted),
+          ...(parsedStdout?.tokenUsage ? { tokenUsage: parsedStdout.tokenUsage } : {}),
           diagnostic: classifyProviderFailure({
             provider: 'agy',
             command: command.tool,
@@ -516,6 +528,7 @@ export function createAgyAdapter(
           durationMs: result.durationMs,
           outputFiles: [result.stdoutPath, result.stderrPath],
           timedOut: result.timedOut,
+          ...(parsedStdout?.tokenUsage ? { tokenUsage: parsedStdout.tokenUsage } : {}),
           diagnostic: classifyProviderFailure({
             provider: 'agy',
             command: command.tool,
@@ -533,10 +546,18 @@ export function createAgyAdapter(
         input.readOnlyWorkspace ||
         (input.allowGeneralFallback && !existsSync(manifestPath))
       ) {
-        const ingested = await ingestGeneralNodeOutput({
-          runInput: input,
-          assistantText: parsedStdout?.assistantText,
-        });
+        let ingested: Awaited<ReturnType<typeof ingestGeneralNodeOutput>>;
+        try {
+          ingested = await ingestGeneralNodeOutput({
+            runInput: input,
+            assistantText: parsedStdout?.assistantText,
+          });
+        } catch (error) {
+          if (parsedStdout?.tokenUsage) {
+            throw new AgentPostExecError(error, parsedStdout.tokenUsage);
+          }
+          throw error;
+        }
         artifacts = ingested.artifacts;
         artifactOutputFiles = artifacts.map((a) => a.path);
         handoffBrief = ingested.handoffBrief;
@@ -552,6 +573,9 @@ export function createAgyAdapter(
               durationMs: result.durationMs,
               outputFiles: [result.stdoutPath, result.stderrPath],
               artifacts,
+              ...(parsedStdout?.tokenUsage
+                ? { tokenUsage: parsedStdout.tokenUsage }
+                : {}),
               timedOut: result.timedOut,
               diagnostic,
             };
@@ -570,6 +594,9 @@ export function createAgyAdapter(
             exitCode: 1,
             durationMs: result.durationMs,
             outputFiles: [result.stdoutPath, result.stderrPath],
+            ...(parsedStdout?.tokenUsage
+              ? { tokenUsage: parsedStdout.tokenUsage }
+              : {}),
             timedOut: result.timedOut,
             diagnostic: artifactDiagnosticFromError(error),
           };
@@ -592,6 +619,9 @@ export function createAgyAdapter(
               ...artifactOutputFiles,
             ],
             artifacts,
+            ...(parsedStdout?.tokenUsage
+              ? { tokenUsage: parsedStdout.tokenUsage }
+              : {}),
             timedOut: result.timedOut,
             diagnostic,
           };

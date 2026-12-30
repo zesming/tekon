@@ -266,12 +266,24 @@ describe('P1-A: Cross-Agent Capability Handoff (External Task + EvidenceStore + 
       const storedBytes = readFileSync(join(repoPath, evidence[0]!.filePath));
       expect(storedBytes.equals(pngBytes)).toBe(true);
 
-      // Idempotent replay with same idempotencyKey succeeds without error or duplicate node run!
+      // Idempotent replay with matching idempotencyKey + payload/evidence succeeds without duplicate node run,
+      // while omitting evidence or changing payload on the same idempotencyKey is rejected with HANDOFF_IDEMPOTENCY_CONFLICT!
+      await expect(
+        runtime.submitExternalHandoff(created.runId, {
+          requestId: activeHandoff!.task.requestId,
+          handoffToken: activeHandoff!.handoffToken!,
+          idempotencyKey: 'idem_001',
+          summary: 'iOS 模拟器登录页点击通过，首屏渲染正常。',
+        }),
+      ).rejects.toThrow(/HANDOFF_IDEMPOTENCY_CONFLICT/u);
+
       const replay = await runtime.submitExternalHandoff(created.runId, {
         requestId: activeHandoff!.task.requestId,
         handoffToken: activeHandoff!.handoffToken!,
         idempotencyKey: 'idem_001',
         summary: 'iOS 模拟器登录页点击通过，首屏渲染正常。',
+        documentContent: '# 模拟器实测报告\n\n- 登录页按钮响应 < 120ms\n- 截图已归档',
+        evidencePaths: [realPng],
       });
       expect(replay.status).toBe('passed');
       expect(executedLocalNodes).toHaveLength(2);

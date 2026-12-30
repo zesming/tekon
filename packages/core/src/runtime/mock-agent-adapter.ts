@@ -29,6 +29,7 @@ const builtInArtifactTypes: ArtifactType[] = [
 
 export function createMockAgentAdapter(): AgentAdapter {
   return {
+    providerName: 'mock',
     async runAgent(input) {
       if (input.signal?.aborted) {
         return {

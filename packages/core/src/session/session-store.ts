@@ -1090,7 +1090,7 @@ function interruptJobTxn(db: TekonDatabase, row: JobRow & { run_id: string | nul
     .run(cancelled ? 'cancelled':'interrupted',now,row.id,row.owner,row.status,cutoff,cutoff);
   if (!changed.changes) return 0;
   if (execution && row.run_id && latestExecutionJob(db,row.run_id)?.id === row.id) {
-    db.prepare("update workflow_instances set status='interrupted',updated_at=? where id=? and status not in ('passed','failed','cancelled')").run(now,row.run_id);
+    db.prepare("update workflow_instances set status='interrupted',updated_at=? where id=? and status not in ('passed','failed','cancelled') and coalesce(pause_reason, '') != 'budget_exceeded'").run(now,row.run_id);
     const authoritative = db.prepare('select status from workflow_instances where id=?').get(row.run_id) as { status: string } | undefined;
     if (authoritative?.status === 'interrupted') db.prepare("update sessions set status='awaiting-input',updated_at=? where id=?").run(now,row.session_id);
   }

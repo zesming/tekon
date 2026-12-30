@@ -212,21 +212,28 @@ export function refreshHubProjectStatus(
   if (!rec) {
     throw new Error(`PROJECT_NOT_FOUND: 未找到项目 ${projectId}`);
   }
-  const { status, fingerprint } = evaluateProjectStatus(
+  const hasRegisteredFp = Boolean(rec.gitFingerprint && rec.gitFingerprint.trim());
+  const { status: rawStatus } = evaluateProjectStatus(
     rec.repoPath,
     rec.gitFingerprint,
   );
+  // NEVER backfill a missing git_fingerprint during ordinary refresh — trust can ONLY be
+  // established by explicit addHubProject or rebindHubProjectPath!
+  const status = hasRegisteredFp
+    ? rawStatus
+    : rawStatus === 'unavailable'
+      ? 'unavailable'
+      : 'repo_mismatch';
   const now = new Date().toISOString();
-  const nextFp = rec.gitFingerprint ?? fingerprint;
   db.prepare(
     `update hub_projects
-     set status = ?, git_fingerprint = ?, last_checked_at = ?, updated_at = ?
+     set status = ?, last_checked_at = ?, updated_at = ?
      where id = ?`,
-  ).run(status, nextFp, now, now, projectId);
+  ).run(status, now, now, projectId);
   return {
     ...rec,
     status,
-    gitFingerprint: nextFp,
+    gitFingerprint: rec.gitFingerprint,
     lastCheckedAt: now,
     updatedAt: now,
   };
@@ -283,11 +290,30 @@ export function rebindHubProjectPath(
   const fp = computeGitRepoFingerprint(realPath);
   const { status } = evaluateProjectStatus(realPath, fp);
   const now = new Date().toISOString();
-  db.prepare(
-    `update hub_projects
-     set repo_path = ?, git_fingerprint = ?, status = ?, last_checked_at = ?, updated_at = ?
-     where id = ?`,
-  ).run(realPath, fp, status, now, now, projectId);
+  const tx = db.transaction(() => {
+    // Reject path rebind while any WIP pull commit for this project is actively holding `wip_pull_lock_id`!
+    const hasJobsTable = db
+      .prepare("select 1 from sqlite_master where type = 'table' and name = 'hub_worker_jobs'")
+      .get();
+    if (hasJobsTable) {
+      const lockedWip = db
+        .prepare(
+          `select id from hub_worker_jobs where project_id = ? and wip_pull_lock_id is not null limit 1`,
+        )
+        .get(projectId) as { id: string } | undefined;
+      if (lockedWip) {
+        throw new Error(
+          `PROJECT_REBIND_BLOCKED: 项目 '${projectId}' 正在执行 WIP 代码拉回提交 (${lockedWip.id})，请稍后再重新绑定路径。`,
+        );
+      }
+    }
+    db.prepare(
+      `update hub_projects
+       set repo_path = ?, git_fingerprint = ?, status = ?, last_checked_at = ?, updated_at = ?
+       where id = ?`,
+    ).run(realPath, fp, status, now, now, projectId);
+  });
+  tx.immediate();
 
   appendHubAuditEvent(db, {
     type: 'hub.project.rebound',
@@ -329,4 +355,53 @@ export function removeHubProject(
     projectId,
     payload: { name: rec.name, repoPath: rec.repoPath },
   });
+}
+
+/**
+ * Shared authoritative project identity & Git repository fingerprint gate.
+ * Every Hub/CLI Git bundle read, writeback landing, crash recovery, WIP pull, and
+ * cross-DB handoff reconcile MUST pass this check before touching the repository or project DB.
+ */
+export function assertRegisteredProjectRepoIdentity(
+  db: TekonDatabase,
+  projectId: string,
+  options: { requireInitializedDb?: boolean } = {},
+): {
+  project: HubProjectRecord;
+  repoPath: string;
+  dbPath: string;
+  fingerprint: string;
+} {
+  const proj = getHubProject(db, projectId);
+  if (!proj) {
+    throw new Error(`PROJECT_NOT_FOUND: 未找到已注册项目 '${projectId}'。`);
+  }
+  if (!proj.gitFingerprint || !proj.gitFingerprint.trim()) {
+    throw new Error(
+      `PROJECT_FINGERPRINT_MISSING: 项目 '${projectId}' 缺少已登记的 Git 仓库指纹，请先执行 rebind 重新建立可信绑定。`,
+    );
+  }
+  const evalRes = evaluateProjectStatus(proj.repoPath, proj.gitFingerprint);
+  if (evalRes.status === 'repo_mismatch') {
+    throw new Error(
+      `PROJECT_REPO_MISMATCH: 项目 '${projectId}' 路径下的 Git 仓库指纹与注册记录不匹配，拒绝访问。`,
+    );
+  }
+  if (evalRes.status === 'unavailable' || !evalRes.fingerprint) {
+    throw new Error(
+      `PROJECT_UNAVAILABLE: 项目 '${projectId}' 路径不可用或不是有效 Git 仓库，拒绝访问。`,
+    );
+  }
+  const dbPath = join(proj.repoPath, '.tekon', 'tekon.sqlite');
+  if (options.requireInitializedDb && !existsSync(dbPath)) {
+    throw new Error(
+      `PROJECT_DB_MISSING: 项目 '${projectId}' 尚未初始化 .tekon/tekon.sqlite 数据库，拒绝自动建库绕过。`,
+    );
+  }
+  return {
+    project: proj,
+    repoPath: proj.repoPath,
+    dbPath,
+    fingerprint: evalRes.fingerprint,
+  };
 }

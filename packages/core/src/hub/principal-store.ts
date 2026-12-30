@@ -390,16 +390,97 @@ export function revokeHubPrincipal(
         .prepare('select id from hub_workers where principal_id = ?')
         .all(principalId) as Array<{ id: string }>;
       for (const bw of boundWorkers) {
-        db.prepare(
-          `update hub_workers
-           set status = 'revoked', revoked_at = coalesce(revoked_at, ?), active_jobs = 0, updated_at = ?
-           where id = ?`,
-        ).run(now, now, bw.id);
+        const toInterrupt = db
+          .prepare(
+            `select id, project_id, run_id, attempt, dispatch_admitted, budget_reservation_attempted, payload_json
+             from hub_worker_jobs
+             where assigned_worker_id = ?
+               and status in ('leased', 'running')
+               and (handoff_commit_state is null or handoff_commit_state != 'pending')
+               and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded'))`,
+          )
+          .all(bw.id) as Array<{
+          id: string;
+          project_id: string;
+          run_id: string;
+          attempt: number;
+          dispatch_admitted: number;
+          budget_reservation_attempted: number;
+          payload_json: string;
+        }>;
         db.prepare(
           `update hub_worker_jobs
            set status = 'interrupted', error_message = ?, updated_at = ?
-           where assigned_worker_id = ? and status in ('leased', 'running')`,
+           where assigned_worker_id = ?
+             and status in ('leased', 'running')
+             and (handoff_commit_state is null or handoff_commit_state != 'pending')
+             and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded'))`,
         ).run('Worker 关联令牌已吊销，在途任务进入 interrupted 等待人工显式恢复。', now, bw.id);
+        const hasOutbox = db
+          .prepare("select 1 from sqlite_master where type = 'table' and name = 'hub_worker_budget_outbox'")
+          .get();
+        if (hasOutbox) {
+          for (const row of toInterrupt) {
+            let isStandalone = false;
+            try {
+              isStandalone = (JSON.parse(row.payload_json) as Record<string, unknown>)?.standaloneManual === true;
+            } catch {
+              isStandalone = false;
+            }
+            if (!isStandalone) {
+              if (row.dispatch_admitted === 1) {
+                db.prepare(
+                  `insert or ignore into hub_worker_budget_outbox (
+                     idempotency_key, project_id, run_id, job_id, attempt,
+                     invocation_id, reservation_id, source, attempt_units, reassignment_units,
+                     usage_json, unknown_reason, created_at, updated_at
+                   ) values (?, ?, ?, ?, ?, 'inv1', ?, 'worker_job', 1, 0, null, '__INTERRUPT__', ?, ?)`,
+                ).run(
+                  `worker_job:${row.id}:${row.attempt}:inv1`,
+                  row.project_id,
+                  row.run_id,
+                  row.id,
+                  row.attempt,
+                  `wres:${row.id}:a${row.attempt}:inv1`,
+                  now,
+                  now,
+                );
+              } else if (Number(row.budget_reservation_attempted ?? 0) > 0) {
+                // Undispatched lease interrupted by principal revocation AFTER reservation attempt -> enqueue release_reservation!
+                db.prepare(
+                  `insert or ignore into hub_worker_budget_outbox (
+                     idempotency_key, project_id, run_id, job_id, attempt,
+                     invocation_id, reservation_id, source, attempt_units, reassignment_units,
+                     usage_json, unknown_reason, created_at, updated_at
+                   ) values (?, ?, ?, ?, ?, 'inv1', ?, 'release_reservation', 0, 0, null, ?, ?, ?)`,
+                ).run(
+                  `worker_release:${row.id}:${row.attempt}:inv1`,
+                  row.project_id,
+                  row.run_id,
+                  row.id,
+                  row.attempt,
+                  `wres:${row.id}:a${row.attempt}:inv1`,
+                  Number(row.budget_reservation_attempted) === 1 ? 'MAYBE_UNPERSISTED' : null,
+                  now,
+                  now,
+                );
+              }
+            }
+          }
+        }
+        const remaining = (
+          db
+            .prepare(
+              `select count(*) as cnt from hub_worker_jobs
+               where assigned_worker_id = ? and status in ('leased', 'running')`,
+            )
+            .get(bw.id) as { cnt: number }
+        ).cnt;
+        db.prepare(
+          `update hub_workers
+           set status = 'revoked', revoked_at = coalesce(revoked_at, ?), active_jobs = ?, updated_at = ?
+           where id = ?`,
+        ).run(now, remaining, now, bw.id);
       }
     }
 

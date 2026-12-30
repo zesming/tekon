@@ -1038,15 +1038,27 @@ nodes:
         .prepare(`update nodes set pause_reason = null where run_id = ?`)
         .run(extRunId);
 
-      // Replaying submitExternalHandoff MUST backfill BOTH missing artifact (using persisted verified docContent,
-      // NOT the tampered replay input!) AND missing handoff entry, then complete confirm_checkpoint!
+      // Tampered replay with different summary/body MUST be rejected with HANDOFF_IDEMPOTENCY_CONFLICT!
+      await expect(
+        rtExt.submitExternalHandoff(extRunId, {
+          requestId: offer.task.requestId,
+          handoffToken: offer.handoffToken!,
+          idempotencyKey: 'ext-crash-replay-1',
+          executorIdentity: 'chatgpt-desktop',
+          summary: 'TAMPERED REPLAY SUMMARY',
+          documentContent: 'TAMPERED REPLAY BODY',
+        }),
+      ).rejects.toThrow(/HANDOFF_IDEMPOTENCY_CONFLICT/u);
+
+      // Replaying submitExternalHandoff with the matching frozen payload MUST backfill BOTH missing artifact
+      // AND missing handoff entry, then complete confirm_checkpoint!
       const replayedExt = await rtExt.submitExternalHandoff(extRunId, {
         requestId: offer.task.requestId,
         handoffToken: offer.handoffToken!,
         idempotencyKey: 'ext-crash-replay-1',
         executorIdentity: 'chatgpt-desktop',
-        summary: 'TAMPERED REPLAY SUMMARY',
-        documentContent: 'TAMPERED REPLAY BODY',
+        summary: 'External verification passed',
+        documentContent: '# Verified External Report\nAll UI checks green.',
       });
       expect(replayedExt.pauseReason).toBe('confirm_checkpoint');
       expect(replayedExt.nodes[0]!.status).toBe('paused');
@@ -1100,12 +1112,22 @@ nodes:
       dbExt
         .prepare(`update workflow_instances set pause_reason = 'awaiting_external' where id = ?`)
         .run(extRunId);
+      await expect(
+        rtExt.submitExternalHandoff(extRunId, {
+          requestId: offerV2.task.requestId,
+          handoffToken: offerV2.handoffToken!,
+          idempotencyKey: 'ext-v2-key',
+          executorIdentity: 'chatgpt-desktop',
+          summary: 'TAMPERED V2',
+        }),
+      ).rejects.toThrow(/HANDOFF_IDEMPOTENCY_CONFLICT/u);
       const v2Replay = await rtExt.submitExternalHandoff(extRunId, {
         requestId: offerV2.task.requestId,
         handoffToken: offerV2.handoffToken!,
         idempotencyKey: 'ext-v2-key',
         executorIdentity: 'chatgpt-desktop',
-        summary: 'TAMPERED V2',
+        summary: 'V2 verified',
+        documentContent: '# Verified V2 Report\nUpdated after rework.',
       });
       expect(v2Replay.pauseReason).toBe('confirm_checkpoint');
       const afterV2ReplayArts = dbExt
@@ -1138,6 +1160,7 @@ nodes:
         idempotencyKey: 'ext-v2-key',
         executorIdentity: 'chatgpt-desktop',
         summary: 'V2 verified',
+        documentContent: '# Verified V2 Report\nUpdated after rework.',
       });
       expect(adoptV2Replay.pauseReason).toBe('confirm_checkpoint');
       const artsAfterAdopt = dbExt
@@ -1193,7 +1216,8 @@ nodes:
         handoffToken: offer.handoffToken!,
         idempotencyKey: 'ext-crash-replay-1',
         executorIdentity: 'chatgpt-desktop',
-        summary: 'Stale replay from ext1',
+        summary: 'External verification passed',
+        documentContent: '# Verified External Report\nAll UI checks green.',
       });
       expect(staleReplay.pauseReason).toBe('awaiting_external');
       expect(staleReplay.currentNodeId).toBe(atExt2.nodes[1]!.id);

@@ -144,6 +144,8 @@ export interface PreparedAdmissionData {
   allowDirtyBase: boolean;
   planSnapshot: string;
   planDigest: string;
+  /** Optional serialized Run hard budget limits persisted atomically at admission time. */
+  budgetJson?: string | null;
   providerSnapshot?: {
     provider: string;
     configSummary: Record<string, unknown>;
@@ -331,8 +333,8 @@ export function createAdmissionStore(options: {
         // 3. Workflow instance
         db.prepare(
           "insert into workflow_instances (" +
-          " id, project_id, demand_id, status, kind, allow_dirty_base, plan_snapshot, plan_digest, created_at, updated_at" +
-          ") values (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?)"
+          " id, project_id, demand_id, status, kind, allow_dirty_base, plan_snapshot, plan_digest, budget_json, created_at, updated_at" +
+          ") values (?, ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?)"
         ).run(
           data.runId,
           data.projectId,
@@ -341,6 +343,7 @@ export function createAdmissionStore(options: {
           data.allowDirtyBase ? 1 : 0,
           data.planSnapshot,
           data.planDigest,
+          data.budgetJson ?? null,
           createdAt,
           createdAt
         );

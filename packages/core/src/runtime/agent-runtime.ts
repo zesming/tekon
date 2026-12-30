@@ -38,6 +38,7 @@ export interface AgentRuntimeConfig {
   runtime?: ProviderRuntimeOverrides;
   approvalDefault?: ApprovalDefault;
   userHome?: string;
+  artifactOutputRoots?: string[];
 }
 
 export interface AgentRuntimeResult {

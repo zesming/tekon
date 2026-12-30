@@ -72,6 +72,8 @@ export interface AgentRunInput {
   fallbackPrompt?: string;
   /** 节流流式输出行回调，用于驱动实时进度与私有日志归档。 */
   onOutputLine?: (event: OutputStreamLine) => void;
+  /** 原始流式输出活跃信号（即使尚未收到完整换行，也用于保活防误判无进展）。 */
+  onOutputActivity?: () => void;
   /** 通用线性节点允许在无 artifact-manifest.json 时降级从助手输出提取结论。 */
   allowGeneralFallback?: boolean;
   /** 当节点 workspace='none' 时强制启用只读沙箱（Codex --sandbox read-only / Claude 禁用写工具）。 */
@@ -80,6 +82,11 @@ export interface AgentRunInput {
   mountedMcps?: TrustedMcpEntry[];
   /** M3 (#14): 流式执行器在 turn 进行中注册实时 mid-turn steer 回调，返回注销函数。 */
   onRegisterLiveSteer?: (deliver: (instruction: string) => Promise<boolean>) => () => void;
+  /** Optional pre-flight hook invoked BEFORE an adapter executes a stateless session-resume fallback call, carrying first-attempt usage if available. */
+  onBeforeFallbackInvocation?: (firstAttempt?: {
+    tokenUsage?: AgentRunResult['tokenUsage'];
+    exitCode?: number | null;
+  }) => void | Promise<void>;
 }
 
 /**
@@ -115,6 +122,86 @@ export type AgentRunDiagnosticCode =
   | 'approval-blocked'
   /** A custom adapter reported a code Tekon does not know. */
   | 'unclassified';
+
+/**
+ * Non-mutating error wrapper preserving observed Provider `tokenUsage` even when the
+ * underlying post-exec failure is a frozen Error (`Object.freeze`) or primitive value (R4-17).
+ */
+export class AgentPostExecError extends Error {
+  readonly tokenUsage?: AgentRunResult['tokenUsage'];
+  override readonly cause: unknown;
+
+  constructor(cause: unknown, tokenUsage?: AgentRunResult['tokenUsage']) {
+    super(cause instanceof Error ? cause.message : String(cause));
+    this.name = cause instanceof Error ? cause.name : 'AgentPostExecError';
+    this.cause = cause;
+    this.tokenUsage = tokenUsage;
+  }
+}
+
+/**
+ * Shared post-exec token usage extractor for ALL adapter execution call sites
+ * (both `runAgentWithStepEvents` and Workbench direct execution paths).
+ * Safely reads preserved `tokenUsage` from `AgentPostExecError` or error objects
+ * without mutating frozen errors or dropping known consumption.
+ */
+export function extractTokenUsageFromError(
+  error: unknown,
+): AgentRunResult['tokenUsage'] | undefined {
+  if (!error || typeof error !== 'object') return undefined;
+  const raw = (
+    error as {
+      tokenUsage?: {
+        inputTokens?: unknown;
+        outputTokens?: unknown;
+        cachedInputTokens?: unknown;
+        cachedTokens?: unknown;
+        cacheWriteTokens?: unknown;
+        totalInputTokens?: unknown;
+        cacheReusePercent?: unknown;
+        costUsd?: unknown;
+      };
+    }
+  ).tokenUsage;
+  if (!raw || typeof raw !== 'object') return undefined;
+  if (
+    typeof raw.inputTokens !== 'number' ||
+    !Number.isFinite(raw.inputTokens) ||
+    typeof raw.outputTokens !== 'number' ||
+    !Number.isFinite(raw.outputTokens)
+  ) {
+    return undefined;
+  }
+  const cachedInputTokens =
+    typeof raw.cachedInputTokens === 'number' && Number.isFinite(raw.cachedInputTokens)
+      ? raw.cachedInputTokens
+      : typeof raw.cachedTokens === 'number' && Number.isFinite(raw.cachedTokens)
+        ? raw.cachedTokens
+        : undefined;
+  const cacheWriteTokens =
+    typeof raw.cacheWriteTokens === 'number' && Number.isFinite(raw.cacheWriteTokens)
+      ? raw.cacheWriteTokens
+      : undefined;
+  const totalInputTokens =
+    typeof raw.totalInputTokens === 'number' && Number.isFinite(raw.totalInputTokens)
+      ? raw.totalInputTokens
+      : undefined;
+  const cacheReusePercent =
+    typeof raw.cacheReusePercent === 'number' && Number.isFinite(raw.cacheReusePercent)
+      ? raw.cacheReusePercent
+      : undefined;
+  const costUsd =
+    typeof raw.costUsd === 'number' && Number.isFinite(raw.costUsd) ? raw.costUsd : undefined;
+  return {
+    inputTokens: raw.inputTokens,
+    outputTokens: raw.outputTokens,
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheWriteTokens !== undefined ? { cacheWriteTokens } : {}),
+    ...(totalInputTokens !== undefined ? { totalInputTokens } : {}),
+    ...(cacheReusePercent !== undefined ? { cacheReusePercent } : {}),
+    ...(costUsd !== undefined ? { costUsd } : {}),
+  };
+}
 
 export interface AgentRunDiagnostic {
   code: AgentRunDiagnosticCode;
@@ -224,6 +311,8 @@ export interface AgentRunResult {
 }
 
 export interface AgentAdapter {
+  /** Authoritative provider/driver identifier for billing & budget identity. */
+  providerName?: string;
   runAgent(input: AgentRunInput): Promise<AgentRunResult>;
 }
 

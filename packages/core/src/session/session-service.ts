@@ -85,6 +85,8 @@ export interface SessionServiceStartRunInput<TEngineInput = SessionServiceEngine
    * it directly. Persisted to workflow_instances.plan_digest via the engine.
    */
   planDigest?: string;
+  /** Optional serialized Run hard budget JSON persisted atomically during workflow admission. */
+  budgetJson?: string | null;
 }
 
 export interface SessionServiceStartRunResult {
@@ -334,9 +336,18 @@ export function createSessionService<TEngineInput = SessionServiceEngineInput>(
             : { templateName: input.templateName }),
         ...(input.planDigest !== undefined
           ? { planDigest: input.planDigest } : {}),
+        ...(typeof input.budgetJson === 'string' && input.budgetJson.trim().length > 0
+          ? { budget: JSON.parse(input.budgetJson) as Record<string, number> }
+          : typeof input.budgetJson === 'string'
+            ? (() => {
+                throw new Error('INVALID_BUDGET_LIMITS: 运行预算参数不可为空白字符串。');
+              })()
+            : {}),
       };
       const prepared = engine.buildPreparedRun(prepareInput);
       if (!prepared.providerSnapshot) throw new Error('ADMISSION_PROVIDER_REQUIRED');
+      // Always persist the single canonical budget produced by `engine.buildPreparedRun`
+      // (never allow raw `input.budgetJson: null` to overwrite planSnapshot's validated budget!).
       const outcome = await admissionStore.admitRun({
         ...prepared,
         requestId,
@@ -652,6 +663,15 @@ export function createSessionService<TEngineInput = SessionServiceEngineInput>(
   async function requestCancel(input: {
     runId: string;
   }): Promise<SessionServiceCancelResult> {
+    // Respect active project writeback commit lock before terminalizing Run.
+    if (
+      repositories.hasPendingWriteback &&
+      (await repositories.hasPendingWriteback(input.runId))
+    ) {
+      throw new Error(
+        `WRITEBACK_COMMIT_PENDING: 运行 '${input.runId}' 正有节点执行远端代码回写提交，请待回写收敛后再取消。`,
+      );
+    }
     // Persist the terminal winner before delivery; observation can be repaired.
     try {
       await writeWorkflowTerminal(repositories, input.runId, 'cancelled');

@@ -34,6 +34,14 @@ import { type WorktreeLease, worktreeLeaseSchema } from '../types/config.js';
 import { createAdmissionStore, type AdmissionStore } from './admission-store.js';
 import type { TekonDatabase } from './connection.js';
 import { createWriteQueue, type WriteQueue } from './write-queue.js';
+import {
+  reserveRunBudgetSlot,
+  settleRunBudgetEvent,
+  type ReserveRunBudgetInput,
+  type ReserveRunBudgetResult,
+  type SettleRunBudgetInput,
+  type SettleRunBudgetResult,
+} from '../workflow/run-budget.js';
 
 type NodeRow = {
   id: string;
@@ -245,6 +253,9 @@ export interface TekonRepositories {
   createNode(node: NodeInput): Promise<Node>;
   getNode(nodeId: string): Promise<Node | null>;
   listNodes(runId: string): Promise<Node[]>;
+  hasPendingWriteback?(runId: string): Promise<boolean>;
+  reserveRunBudget?(input: ReserveRunBudgetInput): ReserveRunBudgetResult;
+  settleRunBudget?(input: SettleRunBudgetInput): SettleRunBudgetResult;
   transitionNode(nodeId: string, status: NodeStatus): Promise<void>;
   recordGateResult(gateResult: GateResult): Promise<GateResult>;
   updateGateResultStatus(
@@ -546,24 +557,23 @@ export function createRepositories(
 
     async updateWorkflowInstanceStatusIfActive(runId, status, currentNodeId) {
       return writeQueue.enqueue(() => {
-        // Terminal-state monotonicity guard: the UPDATE is scoped with a
-        // `status not in (terminal)` predicate so a stale/fenced executor's
-        // interrupt write can never clobber a run another owner has already
-        // settled to passed/failed/cancelled. When the run is terminal the
-        // UPDATE matches 0 rows and the current (terminal) row is returned.
+        // Terminal-state & budget_exceeded monotonicity guard: never overwrite terminal
+        // states OR a `budget_exceeded` pause from a stale/fenced interrupt write.
         if (currentNodeId === undefined) {
           db.prepare(
             `update workflow_instances
              set status = @status, updated_at = @now
              where id = @runId
-               and status not in ('passed', 'failed', 'cancelled')`,
+               and status not in ('passed', 'failed', 'cancelled')
+               and coalesce(pause_reason, '') != 'budget_exceeded'`,
           ).run({ status, now: now(), runId });
         } else {
           db.prepare(
             `update workflow_instances
              set status = @status, current_node_id = @nodeId, updated_at = @now
              where id = @runId
-               and status not in ('passed', 'failed', 'cancelled')`,
+               and status not in ('passed', 'failed', 'cancelled')
+               and coalesce(pause_reason, '') != 'budget_exceeded'`,
           ).run({ status, nodeId: currentNodeId, now: now(), runId });
         }
 
@@ -576,34 +586,53 @@ export function createRepositories(
 
     async casWorkflowInstanceStatus(runId, expectedFrom, to, currentNodeId) {
       return writeQueue.enqueue(() => {
-        // currentNodeId semantics match updateWorkflowInstanceStatus:
-        //   undefined → leave current_node_id unchanged
-        //   null      → clear it (terminal `passed` clears the pointer)
-        //   string    → set it (terminal `cancelled`/`failed` record the node)
-        const result =
-          currentNodeId === undefined
-            ? db
-                .prepare(
-                  `update workflow_instances
-                   set status = @to, updated_at = @now
-                   where id = @runId and status = @expectedFrom`,
-                )
-                .run({ to, now: now(), runId, expectedFrom })
-            : db
-                .prepare(
-                  `update workflow_instances
-                   set status = @to, current_node_id = @nodeId, updated_at = @now
-                   where id = @runId and status = @expectedFrom`,
-                )
-                .run({ to, nodeId: currentNodeId, now: now(), runId, expectedFrom });
+        const tx = db.transaction(() => {
+          if (to === 'cancelled') {
+            const lockedNode = db
+              .prepare(
+                `select 1 as locked from nodes where run_id = ? and pending_writeback_job_id is not null limit 1`,
+              )
+              .get(runId) as { locked: number } | undefined;
+            const lockedExt = db
+              .prepare(
+                `select 1 as locked from external_tasks where run_id = ? and pending_writeback_job_id is not null limit 1`,
+              )
+              .get(runId) as { locked: number } | undefined;
+            if (lockedNode || lockedExt) {
+              throw new Error(
+                `WRITEBACK_COMMIT_PENDING: 运行 '${runId}' 正有节点执行远端代码回写提交，请待回写收敛后再取消。`,
+              );
+            }
+          }
+          // Never let ordinary CAS transitions overwrite a budget_exceeded pause unless explicitly cancelling!
+          const budgetGuardSql =
+            to !== 'cancelled' ? " and coalesce(pause_reason, '') != 'budget_exceeded'" : '';
+          const result =
+            currentNodeId === undefined
+              ? db
+                  .prepare(
+                    `update workflow_instances
+                     set status = @to, updated_at = @now
+                     where id = @runId and status = @expectedFrom${budgetGuardSql}`,
+                  )
+                  .run({ to, now: now(), runId, expectedFrom })
+              : db
+                  .prepare(
+                    `update workflow_instances
+                     set status = @to, current_node_id = @nodeId, updated_at = @now
+                     where id = @runId and status = @expectedFrom${budgetGuardSql}`,
+                  )
+                  .run({ to, nodeId: currentNodeId, now: now(), runId, expectedFrom });
 
-        const row = db
-          .prepare('select * from workflow_instances where id = ?')
-          .get(runId) as WorkflowInstanceRow | undefined;
-        return {
-          changed: result.changes === 1,
-          workflow: row ? mapWorkflowInstance(row) : null,
-        };
+          const row = db
+            .prepare('select * from workflow_instances where id = ?')
+            .get(runId) as WorkflowInstanceRow | undefined;
+          return {
+            changed: result.changes === 1,
+            workflow: row ? mapWorkflowInstance(row) : null,
+          };
+        });
+        return tx.immediate();
       });
     },
 
@@ -672,6 +701,29 @@ export function createRepositories(
         )
         .all(runId) as NodeRow[];
       return rows.map(mapNode);
+    },
+
+    async hasPendingWriteback(runId) {
+      const nodeRow = db
+        .prepare(
+          `select 1 as locked from nodes where run_id = ? and pending_writeback_job_id is not null limit 1`,
+        )
+        .get(runId) as { locked: number } | undefined;
+      if (nodeRow) return true;
+      const extRow = db
+        .prepare(
+          `select 1 as locked from external_tasks where run_id = ? and pending_writeback_job_id is not null limit 1`,
+        )
+        .get(runId) as { locked: number } | undefined;
+      return Boolean(extRow);
+    },
+
+    reserveRunBudget(input) {
+      return reserveRunBudgetSlot(db, input);
+    },
+
+    settleRunBudget(input) {
+      return settleRunBudgetEvent(db, input);
     },
 
     async transitionNode(nodeId, status) {

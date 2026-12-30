@@ -6,7 +6,7 @@ import type { AgentAdapterConfig, CommandPolicy } from '../types/config.js';
 import type { Artifact, CommandInvocation } from '../types/domain.js';
 import type { CommandGateway } from './command-gateway.js';
 import type { AgentAdapter, RoleProviderOverrides } from './agent-adapter.js';
-import { assertAgentProviderCapabilities } from './agent-adapter.js';
+import { AgentPostExecError, assertAgentProviderCapabilities } from './agent-adapter.js';
 import { buildClaudeProviderEnv } from './claude-code-support.js';
 import { compileClaudePermissions } from './claude-code-permissions.js';
 import {
@@ -132,6 +132,7 @@ export function createClaudeCodeAdapter(
   assertAgentProviderCapabilities(config);
 
   return {
+    providerName: 'claude-code',
     async runAgent(input) {
       const startedAt = Date.now();
       const manifestPath = join(input.outputDir, 'artifact-manifest.json');
@@ -199,6 +200,7 @@ export function createClaudeCodeAdapter(
           runId: input.runContext.runId,
           nodeId: input.runContext.nodeId,
           onOutputLine: input.onOutputLine,
+          onOutputActivity: input.onOutputActivity,
         });
         return { command, result };
       };
@@ -230,6 +232,12 @@ export function createClaudeCodeAdapter(
             parsedStdout?.protocolError,
           )
         ) {
+          if (input.onBeforeFallbackInvocation) {
+            await input.onBeforeFallbackInvocation({
+              tokenUsage: parsedStdout?.tokenUsage,
+              exitCode: result.exitCode,
+            });
+          }
           sessionResumeFallback = true;
           ({ command, result } = await executeOnce(
             undefined,
@@ -274,6 +282,7 @@ export function createClaudeCodeAdapter(
           exitCode: result.exitCode === 0 ? 1 : result.exitCode,
           durationMs: result.durationMs,
           outputFiles: [result.stdoutPath, result.stderrPath],
+          tokenUsage: parsedStdout?.tokenUsage,
           timedOut: result.timedOut,
           cancelled: Boolean(input.signal?.aborted),
           diagnostic: classifyProviderFailure({
@@ -295,6 +304,7 @@ export function createClaudeCodeAdapter(
           exitCode: 1,
           durationMs: result.durationMs,
           outputFiles: [result.stdoutPath, result.stderrPath],
+          tokenUsage: parsedStdout?.tokenUsage,
           timedOut: result.timedOut,
           diagnostic: classifyProviderFailure({
             provider: 'claude-code',
@@ -313,10 +323,18 @@ export function createClaudeCodeAdapter(
         input.readOnlyWorkspace ||
         (input.allowGeneralFallback && !existsSync(manifestPath))
       ) {
-        const ingested = await ingestGeneralNodeOutput({
-          runInput: input,
-          assistantText: parsedStdout?.assistantText,
-        });
+        let ingested: Awaited<ReturnType<typeof ingestGeneralNodeOutput>>;
+        try {
+          ingested = await ingestGeneralNodeOutput({
+            runInput: input,
+            assistantText: parsedStdout?.assistantText,
+          });
+        } catch (error) {
+          if (parsedStdout?.tokenUsage) {
+            throw new AgentPostExecError(error, parsedStdout.tokenUsage);
+          }
+          throw error;
+        }
         artifacts = ingested.artifacts;
         artifactOutputFiles = artifacts.map((a) => a.path);
         handoffBrief = ingested.handoffBrief;
@@ -332,6 +350,9 @@ export function createClaudeCodeAdapter(
               durationMs: result.durationMs,
               outputFiles: [result.stdoutPath, result.stderrPath],
               artifacts,
+              ...(parsedStdout?.tokenUsage
+                ? { tokenUsage: parsedStdout.tokenUsage }
+                : {}),
               timedOut: result.timedOut,
               diagnostic,
             };
@@ -351,6 +372,9 @@ export function createClaudeCodeAdapter(
             exitCode: 1,
             durationMs: result.durationMs,
             outputFiles: [result.stdoutPath, result.stderrPath],
+            ...(parsedStdout?.tokenUsage
+              ? { tokenUsage: parsedStdout.tokenUsage }
+              : {}),
             timedOut: result.timedOut,
             ...(diagnostic ? { diagnostic } : {}),
           };
@@ -373,6 +397,9 @@ export function createClaudeCodeAdapter(
               ...artifactOutputFiles,
             ],
             artifacts,
+            ...(parsedStdout?.tokenUsage
+              ? { tokenUsage: parsedStdout.tokenUsage }
+              : {}),
             timedOut: result.timedOut,
             diagnostic,
           };

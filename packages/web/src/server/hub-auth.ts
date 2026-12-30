@@ -169,6 +169,7 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   // Approval checkpoints
   'task.approveCheckpoint': { requiredScope: 'approve', requiresProject: true },
   'task.confirmBlueprint': { requiredScope: 'approve', requiresProject: true },
+  'task.updateBudget': { requiredScope: 'approve', requiresProject: true },
   'task.resolveMergeConflict': { requiredScope: 'operate', requiresProject: true },
   'task.steer': { requiredScope: 'operate', requiresProject: true },
   'gate.approve': { requiredScope: 'approve', requiresProject: true },
@@ -201,6 +202,9 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   'worker.listJobs': { requiredScope: 'read', requiresProject: false },
   'worker.routePreview': { requiredScope: 'read', requiresProject: false },
   'worker.enqueueJob': { requiredScope: 'operate', requiresProject: false },
+  'worker.cancelJob': { requiredScope: 'operate', requiresProject: false },
+  'worker.jobProgress': { requiredScope: 'read', requiresProject: false },
+  'worker.pullWip': { requiredScope: 'operate', requiresProject: false },
   'worker.resumeJob': { requiredScope: 'operate', requiresProject: false },
   'worker.sweepLeases': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
   'worker.approveCrossBoundary': { requiredScope: 'approve', requiresProject: false },

@@ -156,6 +156,7 @@ const codexDefinition: ProviderDefinition = {
         }),
         ...(repoConfig?.profile ? { profile: repoConfig.profile } : {}),
         ...(repoConfig?.passthroughEnv ? { passthroughEnv: repoConfig.passthroughEnv } : {}),
+        ...(config.artifactOutputRoots?.length ? { artifactOutputRoots: config.artifactOutputRoots } : {}),
       },
       config.runtime,
     );
@@ -210,6 +211,7 @@ const agyDefinition: ProviderDefinition = {
           approvalDefault: config.approvalDefault,
         }),
         ...(repoConfig?.passthroughEnv ? { passthroughEnv: repoConfig.passthroughEnv } : {}),
+        ...(config.artifactOutputRoots?.length ? { artifactOutputRoots: config.artifactOutputRoots } : {}),
       },
       config.runtime,
     );

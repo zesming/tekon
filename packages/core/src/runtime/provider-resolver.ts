@@ -38,6 +38,8 @@ export interface CreateProviderAdapterResolverOptions {
   registry?: ProviderRegistry;
   /** Optional explicit adapter map (used by tests & multi-provider stubs). */
   adapters?: Record<string, AgentAdapter>;
+  /** Optional private artifact storage roots permitted for `<root>/.tekon/runs/<runId>/<nodeId>` output directories. */
+  artifactOutputRoots?: string[];
 }
 
 export function createProviderAdapterResolver(
@@ -81,6 +83,7 @@ export function createProviderAdapterResolver(
         runtime: options.runtime,
         approvalDefault: options.approvalDefault,
         userHome: options.userHome,
+        artifactOutputRoots: options.artifactOutputRoots,
       });
       cache.set(effectiveDriver, created.adapter);
       return { driver: effectiveDriver, adapter: created.adapter };
