@@ -1,6 +1,6 @@
 # Tekon 运行时与 Harness 集成合同
 
-2026-12-29 · 适用 `v0.44.0`（当前版本以根 `package.json` 为准）· 状态：现行维护合同；验证结果见[正式审阅入口](../reviews/current.md) · [文档总索引](../README.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)
+2026-12-30 · 适用 `v0.48.2`（当前版本以根 `package.json` 为准）· 状态：现行维护合同（§13 为目标演进合同，未实现）；验证结果见[正式审阅入口](../reviews/current.md) · [文档总索引](../README.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)
 
 本文归并已落地的计划受理、Session/Job、运行控制和 Provider 边界。产品范围见[产品说明](../product/tekon-current-product-scope.md)，操作见[手册](../manual/tekon-user-manual.md)。规范描述预期不变式，不以本文代替发布验收。
 
@@ -28,7 +28,7 @@ Claude 子进程使用精确环境（[claude-code-support.ts](../../packages/cor
 | Session 事实源 | 持久 Run/Node/Job/Artifact/Gate/Audit/Delivery 是领域事实源；`session_events` 只做观察投影，完整模型历史、durable inbox 和全域 outbox 尚未实现。 |
 | Harness 接入 | headless 只用于 experimental Goal；SDK 与 ACP 是不同控制面，不能把 SDK 的初始化/提示接口解释成持续协作或完整权限合同。 |
 | 高风险动作 | push、创建 PR、合入、上线及权限扩大保留人工控制；Gateway 与角色提示不能扩大为 OS/provider 沙箱。 |
-| Collaborate 与导出 | 运行完成后多轮追问（`followUp`）已在工作台开放；运行中 steer、持续会话恢复和完整导出仍在独立工作项中，不能由 Session feed、分页或新接口名称推断已完成。 |
+| Collaborate 与导出 | 运行完成后多轮追问（`followUp`）、节点边界约束注入、经协议协商与显式确认的 ACP 实时 steer，以及脱敏只读 Run 证据包导出已开放；完整 Collaborate→Deliver 升级（#19）与全域权威事件日志（#13）仍为独立工作项，不能由 Session feed、分页或新接口名称推断已完成。 |
 
 PMO 的流程检查点提示将已通过或跳过的可见 Gate 结果以 JSON 提供，包含持久记录中的 nodeId、gateType、gateKey 和 status；模型必须逐字复制稳定 key，缺失时登记 missingInformation，不能重构或缩写。process-completeness 仍按真实节点、产物与 Gate 状态精确验证。评审返工生成的节点把产物和 Gate 结果记在原节点上，原节点 Gate 会重跑，所以只检查返工节点的状态，不单独要求它的产物和 Gate 证据。QA 的 AC 证据继续使用 gateResultId，不能与 gateKey 混用。
 
@@ -129,7 +129,7 @@ Web/CLI 审批后恢复共用守卫：能预见退出风险时不写审批；审
 
 ## 7. Session 观察合同
 
-事件携带 schema version、sessionId、单调 seq、时间、payload、visibility/modelVisible 和可选关联来源。未知事件可忽略；`modelVisible: true` 表示该事件可进入模型上下文，不保证模型实际看到了完整历史。legacy adapter 将一次 `runAgent` 映射为一个 Step，合成 Tool 与 Artifact 摘要；DSH 使用官方最终 assistant 文本。工作台已支持运行完成后的多轮 `followUp`；当前仍不支持逐块模型原文 streaming、运行中 steer 或持续会话恢复。
+事件携带 schema version、sessionId、单调 seq、时间、payload、visibility/modelVisible 和可选关联来源。未知事件可忽略；`modelVisible: true` 表示该事件可进入模型上下文，不保证模型实际看到了完整历史。legacy adapter 将一次 `runAgent` 映射为一个 Step，合成 Tool 与 Artifact 摘要；DSH 使用官方最终 assistant 文本。工作台已支持运行完成后的多轮 `followUp`，节点边界约束注入与协商确认的 ACP 实时 steer 见现行产品范围；逐块模型原文 streaming 与持续会话恢复仍未开放。
 
 SSE 使用 token 鉴权和物理仓库 scope，先订阅后回放，按 sinceSeq/Last-Event-ID 去重追平。在线回放有界，超预算明确告知切换最近记录；历史仍可分页。首连/重连及治理变更触发领域快照刷新，迟到响应不能覆盖新状态。分页、事件 replay 和 API 字段不代表完整导出、durable inbox 或权威上下文重建。
 
@@ -149,7 +149,7 @@ DSH 要求 Node `^22.19.0 || >=24.0.0`，Tekon 主合同为 `^20.19.0 || >=22.12
 
 验证需覆盖受理回滚/并发重试、计划漂移/历史兼容、取消补偿/终态赢家、真实 SQLite 多连接 owner 竞争、Job scope 退出、确认过期/无 Job、queued 暂停的认领交错、工作台双层上下文与外部交接校验以及 CLI/Web 恢复。真实进程用例证明执行与退出边界；真实 Provider 交付还需 Artifact、实际 Gate、同 Run 中断恢复、Audit 和 eval，不以 mock 代替。
 
-早期技术方案、架构草案、ADR 与 PR #37 全面审查的有效结论已全部归并至本合同及产品、设计、手册固定入口，重复过程正文已从工作树移除；需要追溯历史讨论时可从 Git 历史检索，正式验收证据保留在 `docs/reviews/`。未实现的持续协作、跨设备 Worker 与强隔离档位统一在[现行产品范围](../product/tekon-current-product-scope.md)与[ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)中标注。
+早期技术方案、架构草案、ADR 与 PR #37 全面审查的有效结论已全部归并至本合同及产品、设计、手册固定入口，重复过程正文已从工作树移除；需要追溯历史讨论时可从 Git 历史检索，正式验收证据保留在 `docs/reviews/`。未实现的持续协作能力、Worker 执行网已知缺口与 M4 双层主控规划统一在[现行产品范围](../product/tekon-current-product-scope.md)与[ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)中标注。
 
 ## 10. 工作台回溯、只读隔离与跨 Agent 能力交接合同（v0.42.0 / Schema v9）
 
@@ -166,3 +166,51 @@ DSH 要求 Node `^22.19.0 || >=24.0.0`，Tekon 主合同为 `^20.19.0 || >=22.12
 3. **自动容灾与无损脏工作树保护**：`archiveAndResetDirtyWorktree()` 对 `git status --porcelain=v1 -uall -z` 原始路径字节流、已提交/暂存/未暂存 Diff 以及未跟踪文件执行严格 UTF-8 校验（`fatal: true, ignoreBOM: true`，保留 BOM 与 POSIX 权限位），遇二进制、符号链接、非 UTF-8 路径/内容、超 2 MiB 或 `opened_tree_digest` 变化时按 fail-closed 拒绝重置并保留现场；重置前原子落盘脱敏补丁及 `0o600` 本地无损恢复快照（`.recovery.local.json`）。`releaseLease()` 默认启用脏保护（与 `cleanupRun()` 共用 `isWorktreeDirtyForCleanup()` `-uall -z` 检测），`cleanupRun()` 在 `rev-list` 失败或存在未提升提交时按 fail-closed 保留节点分支。
 4. **Code Diff 行级审阅、单飞返工与并行 DAG**：Schema v10 新增 `diff_review_batches` / `diff_review_comments` 及相关状态列；`git-diff.ts` 仅按前两个 `\t` 分割以完整保留含制表符文件名；`commitDiffReviewBatch` 校验幂等语义一致性（`action`/`targetNodeId`/`scopeKind`），`executeReworkFromNode` 以同步进程内单飞锁 + 单 SQLite 事务条件 CAS 绑定 `triggered_attempt_generation`，`rollbackDiffReviewBatch` 严禁回滚已生效批次。DAG 准入使用单遍 Glob 静态写域互斥检查（保留 POSIX 反斜杠字面量）；多层未汇合分支后继（如 `A -> C -> Merge <- B`）延迟提升并由 Fan-in 裁剪冗余祖先分支，在 detached 临时工作树顺序合并并拒绝清理含未暂存人工修改的工作树（`MERGE_WORKTREE_DIRTY` / `MERGE_WORKTREE_EXISTS`），最终通过前强制全量祖先复核。
 5. **检查点原子性与外部交接确定性产物**：串行、并行与外部交接的 `confirmAfter` 节点在人工批准前统一保持 `status = 'paused'` 且 `pause_reason = 'confirm_checkpoint'`，审批与 `decision_version` CAS 在单一事务内原子提交，`retryNode` / `reworkFromNode` 显式阻断绕过未审批确认点与未解决合并冲突。外部交接提交时清洗调用方传入的 `__verified*` 保留键并原子预分配确定性产物 ID（`artifact_ext_<externalTaskId>`），崩溃恢复重放按三重绑定（`pause_reason` / `current_node_id` / `attempt_generation`）及预分配 ID 精确幂等补齐，免疫时钟回拨与跨 attempt 误认领。
+
+## 12. M2 跨设备执行网现行合同（v0.46–v0.48）
+
+本节只记录已落地行为与已知缺口；代码入口为 [worker-daemon.ts](../../packages/core/src/worker/worker-daemon.ts)、[worker-jobs.ts](../../packages/core/src/worker/worker-jobs.ts)、[worker-router.ts](../../packages/core/src/worker/worker-router.ts) 与 `packages/web/src/server/http.ts` 的 `/api/worker/*` 路由段。
+
+1. **通信方向**：Worker 不开入站端口，只出站调用 `enroll`、`heartbeat`、`poll`、`job/start`、`job/renew`、`job/bundle`、`job/artifact`、`job/complete` 与 `GET tools-lock`。默认领任务轮询约 1.5 秒、心跳约 10 秒、执行中续租约 8 秒。`worker` 主体不能访问控制面 RPC 与 SSE。没有进度或日志上报端点，心跳只带活动任务数。
+2. **任务与租约**：任务信封全部执行字段由 Hub Ed25519 签名，Worker 只使用验签后的对象，并受本地 `~/.tekon/worker.yaml` 策略上限约束（空执行器列表拒绝全部任务）。`job/start` 以 `leased → running` CAS 独占启动；续租被拒或本地截止时间到达时立即中止执行。Hub 定时回收过期租约，任务转 `interrupted`，不自动重跑。显式恢复时，`handoff_claim` 先做 CLI/Web 共享的跨库三态对账；两类任务最终都以 attempt 加一重新入队并清空跨边界审批。没有单任务取消，Run 取消不下传到 Worker；中止远端执行只能吊销整台 Worker（其 leased/running 任务转 `interrupted`，后续续租被拒）或等租约过期。
+3. **任务来源**：自动入队只发生在外部交接（`handoff/offered`）被匹配到在线 Worker 时，生成 `handoff_claim` 任务；`human` 节点不会自动入队。`node_exec` 任务只经 `worker.enqueueJob` 手动入队，其载荷由调用方提供；匹配到同信任域 Worker 时自动视为已批准跨边界。
+4. **路由**：显式指定 Worker 未命中时，路由决策返回外部交接，但 `worker.enqueueJob` 仍以该 Worker 为目标入队，领取时按目标过滤，因此不会被替换，也没有排队时限。动态匹配按能力、系统、执行器、本地策略、项目授权与负载选择，信任域以 Hub 记录为准，不采信 Worker 自报。能力探测只检查执行器命令是否存在（`--version`），不检查登录状态。
+5. **代码与产物方向**：需要代码上下文时，Hub 经 `job/bundle` 下发指定提交的 git bundle（上限 20 MiB，校验 SHA-256 与提交，失败拒跑）。Worker 在临时目录执行，结束时删除目录；回传只有摘要（截断 600 字）、文档内容与经 `job/artifact` 上传的证据。`git_bundle` 产物类型在存储层预留，没有生产方和消费方，**可写任务的代码改动不回传**。
+6. **强容器模式**：`sandboxMode: container` 在没有可用运行时时拒绝执行，不降级到宿主进程。默认 `--network=none`；`allowContainerNetwork: true` 时 Docker/Podman 使用 `bridge`、Apple container 使用 `default`，即不受限出网，不是端点白名单。容器只挂载工作区，拦截 `OPENAI_`、`ANTHROPIC_`、`GEMINI_`、`GOOGLE_`、`GH_` 等前缀的环境变量，不注入任何凭据，因此当前只适合不调用模型 API 的执行器；真实 Agent 既缺出网也缺凭据。宿主进程模式下，Agent 子进程与 Worker 同一用户，可以读取该用户的 `gh` 登录态（`~/.config/gh`），Tekon 不能阻止其自行推送。
+
+## 13. 双层主控与 Worker 协同目标合同（M4 规划，未实现）
+
+本节是演进目标，不构成当前能力；产品方案与分期见 [ADE 产品蓝图 §9](../product/tekon-ade-product-blueprint.md)。
+
+### 13.1 主控命令契约
+
+- 主控 Agent 使用独立的 `orchestrator` 主体，只能经带类型的命令访问控制面，不直接写数据库或状态。每条命令带幂等键与期望版本，复用 `decision_version` / `attempt_generation` CAS，并写审计。
+- 派发与改派只针对已确认蓝图中的节点；载荷由服务端从冻结计划生成，主体只能提供节点 ID 与设备偏好。`worker.enqueueJob` 不向该主体开放。
+- 该主体没有审批、push、创建 PR、跨信任域批准与扩权能力。
+- 新蓝图版本自动应用须满足风险包络单调：写域为原范围子集，不新增信任域、执行器或写权限，且在剩余预算内；否则进入人工确认。
+- 自动改派只接受瞬时类失败（网络、429、租约丢失）；未安装、未登录、配置无效、本地策略拒绝等确定性失败转人工，沿用 [provider-diagnostics.ts](../../packages/core/src/runtime/provider-diagnostics.ts) 的分类。
+- 编排以带租约的单 owner Job 只在 Hub 进程内运行；每轮从持久状态重建事实，由领域事件唤醒（至少一次投递加幂等命令），不依赖 #13 全域事件日志。Worker 回传内容作为不可信数据进入上下文。
+
+### 13.2 Run 级硬熔断
+
+每个 Run 按 token、费用、attempt 次数、改派次数与并行扇出数设上限。触顶时 Run 进入暂停并通知人，不自动放宽。熔断同时覆盖现有容灾链与返工循环，是 13.1 上线的前提。
+
+### 13.3 Worker 进度与增量回写
+
+- 新增有界、脱敏的任务进度上报，复用 `agent-step-events` 的步骤事件；心跳按执行器上报登录状态，路由排除已登出的 Worker；增加无进展超时与“需要 Worker 本机人工处理”状态。
+- 可写任务完成后回传 `sourceCommit..head` 的增量 git bundle：基线必须等于 `sourceCommit`；Hub 只做快进落到 `tekon/<run>/<node>`；按节点写域复核改动路径并做凭据扫描；越界或非快进拒收。落地后进入现有提升、Gate、Diff 审阅与人工 PR 流程。
+- 显式指定 Worker 未命中时返回阻断，排队超过时限转人工，不回退、不替换。
+- 支持单任务取消，Run 取消下传到其在途 Worker 任务；Worker 在下一次续租或进度上报时收到取消并中止。
+- 失败现场按时效保留（权限 `0o700`），可经 Hub 拉回半成品作为工作中分支接管。
+
+### 13.4 ArtifactTransport
+
+产物统一描述为类型、内容 sha256、大小与位置。控制消息只走 Hub；载体可以是内联、EvidenceStore、git bundle、受限中转镜像仓库或 Hub 签发的短时效只写一次预签名 URL。是否接受某个 hash 只由 Hub 裁决；GitHub PR 只用于 Gate 之后、经人工批准的最终交付。
+
+### 13.5 三条 Mesh-Ready 不变式
+
+1. Worker 只依赖版本化的 `/api/worker/*` 协议与签名信封；本机与远端执行在执行位置接口层统一，本机保留 worktree 租约、owner fence 与 Gate 直连路径。
+2. 产物内容寻址，Run、节点、attempt、Job 的 ID 全局唯一。
+3. 主控 Agent 只经 13.1 的命令访问状态机。
+
+签名公钥支持轮换，但只有一个签发者；不做多主、选主或 Worker 间点对点通信。

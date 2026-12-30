@@ -8,9 +8,9 @@
 
 | 文档 | 适合回答的问题 | 权威范围 |
 | --- | --- | --- |
-| [现行产品范围](product/tekon-current-product-scope.md) · [HTML](product/tekon-current-product-scope.html) | Tekon 当前（`v0.47.0`）已开放哪些能力？哪些动作仍由人控制？ | 当前已落地用户价值、开放场景、未开放能力、发布口径 |
-| [ADE 产品蓝图](product/tekon-ade-product-blueprint.md) · [HTML](product/tekon-ade-product-blueprint.html) | Tekon 面向「跨设备 × 跨 Agent ADE」的完整产品方案与 M1a–M3 路线是什么？ | 目标定位、四维正交绑定模型、跨设备旅程、安全红线与分期路线（规划，不构成当前承诺） |
-| [运行控制设计](design/tekon-run-control-design.md) · [HTML](design/tekon-run-control-design.html) | Web 页面如何发起、观察、暂停、取消、恢复和进入证据？ | 页面责任、反馈、错误、可访问性、视口与证据导航 |
+| [现行产品范围](product/tekon-current-product-scope.md) · [HTML](product/tekon-current-product-scope.html) | Tekon 当前（`v0.48.2`）已开放哪些能力？哪些动作仍由人控制？ | 当前已落地用户价值、开放场景、未开放能力、发布口径 |
+| [ADE 产品蓝图](product/tekon-ade-product-blueprint.md) · [HTML](product/tekon-ade-product-blueprint.html) | Tekon 面向「跨设备 × 跨 Agent ADE」的完整产品方案、M1a–M3 路线与 M4 双层主控规划是什么？ | 目标定位、四维正交绑定模型、跨设备旅程、安全红线、分期路线与双层主控协同架构（规划，不构成当前承诺） |
+| [运行控制设计](design/tekon-run-control-design.md) · [HTML](design/tekon-run-control-design.html) · [主控工作台设计稿](design/tekon-orchestrator-workbench-design.html) | Web 页面如何发起、观察、暂停、取消、恢复和进入证据？M4 主控界面长什么样？ | 页面责任、反馈、错误、可访问性、视口与证据导航；设计稿为规划，不代表已上线 |
 | [运行时与 Harness 合同](technical/tekon-runtime-contract.md) · [HTML](technical/tekon-runtime-contract.html) | Run、Session、Job、Gate、Artifact、恢复和 Provider 的事实源与边界是什么？ | 持久状态、事务、owner fence、退出证据、代次恢复、Harness 接入 |
 | [用户使用手册](manual/tekon-user-manual.md) · [HTML](manual/tekon-user-manual.html) | 用户怎样安装、发起、审阅、恢复和判断结果？ | CLI/Web 操作、参数、故障处理和限制 |
 | [验收与发布证据](reviews/current.md) · [HTML](reviews/current.html) | 哪些行为有正式证据？证据覆盖到哪里？ | 当前验收索引、保留的正式记录和证据资产 |
@@ -18,7 +18,7 @@
 
 ## 当前边界
 
-Tekon 当前（`v0.47.0`）已完整落地 ADE 蓝图全部四个里程碑（M1a 本地 ADE 核心闭环、M1b 随身控制面与飞书 IM、M2 跨 OS 分布式执行节点网与 L2 工具同步、M3 开放 ACP 生态/强容器沙箱/多用户 RBAC/项目记忆/Eval 推荐/脱敏导出与留存清理）：单进程多项目 Hub 与 5 角色团队 RBAC + 作用域令牌、零信任设备配对与响应式移动 PWA、RFC 8291 加密 Web Push、W3C WebAuthn Passkey 二次强认证、基于 `lark-cli` 的纯出站飞书 IM 双向控制、纯出站跨 OS Worker 执行节点网（Ed25519 签名信封、本地策略硬上限、强容器沙箱 `docker/podman/container`、4 级能力路由、历史提交 Git Bundle 传输、独占租约与跨库三态故障收敛）、L1/L2 统一工具链与跨设备同步、开放 ACP JSON-RPC 2.0 协议适配（实测 `agy acp --stdio`）与协商确认的实时流式 Mid-Turn Steer、跨任务项目记忆、Eval 贝叶斯模型推荐、脱敏只读 Run 证据包导出与 SHA-256 校验、3 态可恢复生命周期留存清理（永久保留审计链）、模型可用性自动容灾与无损脏工作树重置、Code Diff 行级批注打回与 IDE/终端逃生舱、写域互斥并行 DAG 与 Fan-in 合并、动态探测 5 级绑定，原生接入 `claude-code`、`codex`、`agy`、`acp` 及 P1-A 跨 Agent 外部任务交接。push、创建 PR、合入、上线及权限扩大始终保留人工控制（远程端须经 Passkey step-up，IM 端硬拒绝）。`Session` feed 仍为观察投影；容器强沙箱在宿主机未安装 Docker/Podman/Apple container 时按 fail-closed 拒绝降级执行。详见[ADE 产品蓝图](product/tekon-ade-product-blueprint.md)。
+Tekon 当前（`v0.48.2`）已落地 ADE 蓝图四个里程碑（M1a 本地 ADE 核心闭环、M1b 随身控制面与飞书 IM、M2 跨 OS 分布式执行节点网与 L2 工具同步、M3 开放 ACP 生态/强容器沙箱/多用户 RBAC/项目记忆/Eval 推荐/脱敏导出与留存清理）：单进程多项目 Hub 与 5 角色团队 RBAC + 作用域令牌、零信任设备配对与响应式移动 PWA、RFC 8291 加密 Web Push、W3C WebAuthn Passkey 二次强认证、基于 `lark-cli` 的纯出站飞书 IM 双向控制、纯出站跨 OS Worker 执行节点网（Ed25519 签名信封、本地策略硬上限、强容器沙箱 `docker/podman/container`、4 级能力路由、历史提交 Git Bundle 传输、独占租约与跨库三态故障收敛）、L1/L2 统一工具链与跨设备同步、开放 ACP JSON-RPC 2.0 协议适配（实测 `agy acp --stdio`）与协商确认的实时流式 Mid-Turn Steer、跨任务项目记忆、Eval 贝叶斯模型推荐、脱敏只读 Run 证据包导出与 SHA-256 校验、3 态可恢复生命周期留存清理（永久保留审计链）、模型可用性自动容灾与无损脏工作树重置、Code Diff 行级批注打回与 IDE/终端逃生舱、写域互斥并行 DAG 与 Fan-in 合并、动态探测 5 级绑定，原生接入 `claude-code`、`codex`、`agy`、`acp` 及 P1-A 跨 Agent 外部任务交接。push、创建 PR、合入、上线及权限扩大始终保留人工控制（远程端须经 Passkey step-up，IM 端硬拒绝）。`Session` feed 仍为观察投影；容器强沙箱在宿主机未安装 Docker/Podman/Apple container 时按 fail-closed 拒绝降级执行。Worker 执行网尚不回传代码改动、引擎节点不会自动派到 Worker、没有单任务取消，容器模式下真实 Agent 无法认证且联网选项等于不受限出网，完整缺口见[现行产品范围](product/tekon-current-product-scope.md#尚未开放与独立工作项)；M4 双层主控协同为规划。详见[ADE 产品蓝图](product/tekon-ade-product-blueprint.md)。
 
 角色 `tools.yaml`、`permissionProfile` 和 workflow helper 主要提供提示和顶层策略；它们不是 Provider 内部工具或 OS 沙箱。CommandGateway、工作树和 human gate 只覆盖 Tekon 管理且能观测到的动作，不能据编译或顶层调用测试宣称阻断 Agent 在 Provider 内部自行调用 `git`、`gh` 或其他外部工具。
 
