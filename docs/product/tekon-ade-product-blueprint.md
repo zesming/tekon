@@ -1,6 +1,6 @@
 # Tekon 跨设备 × 跨 Agent ADE 产品蓝图
 
-维护日期：2026-12-30 · 对齐基线：`v0.47.0` · 状态：M0 / M1a / M1b / M2 / M3 全里程碑已落地（见[现行产品范围](tekon-current-product-scope.md)与[验收索引](../reviews/current.md)）
+维护日期：2026-12-30 · 对齐基线：`v0.48.2` · 状态：M0 / M1a / M1b / M2 / M3 已落地，其中 M2 的 Worker 代码回写等缺口已勘误（见 §7）；M4 双层主控协同为规划（见 §9）。现状以[现行产品范围](tekon-current-product-scope.md)与[验收索引](../reviews/current.md)为准
 
 > **边界声明**：本文定义 Tekon 向标准 **跨设备 × 跨 Agent ADE（Agentic Development Environment）** 演进的完整产品方案与分期路线。**本文不构成当前版本的能力承诺**；每项能力均明确标注状态（`已落地 v0.43` / `M1a` / `M1b` / `M2` / `M3`），当前已开放行为以[现行产品范围](tekon-current-product-scope.md)和[正式验收索引](../reviews/current.md)为准。行业对标事实与外部来源详见[2026-12-29 主流 ADE 生态调研](../research/2026-12-29-ade-landscape.md)。
 
@@ -63,9 +63,9 @@ flowchart LR
   Surfaces -->|"私网 TLS / 零知识 E2E 隧道 · 范围令牌"| H["Tekon Hub 自托管控制面\n多仓库注册 · 工作流调度 · 上下文与文档 · 哈希链审计"]
 
   H -->|"本地执行 (已落地)"| L["Hub 本机 Agent\nClaude / Codex / AGY"]
-  H -->|"出站长连接 · 签名 Job 信封 (M2)"| W1["Worker: Mac mini\nxcrun / claude / codex"]
-  H -->|"出站长连接 · 签名 Job 信封 (M2)"| W2["Worker: Linux GPU\nagy / codex / docker"]
-  H -->|"出站长连接 · 签名 Job 信封 (M2)"| W3["Worker: Windows\nadb / hdc / desktop"]
+  H -->|"出站轮询 · 签名 Job 信封 (M2)"| W1["Worker: Mac mini\nxcrun / claude / codex"]
+  H -->|"出站轮询 · 签名 Job 信封 (M2)"| W2["Worker: Linux GPU\nagy / codex / docker"]
+  H -->|"出站轮询 · 签名 Job 信封 (M2)"| W3["Worker: Windows\nadb / hdc / desktop"]
   H -->|"Handoff Bundle + 带有效期回传令牌 (已落地)"| EX["外部交接\n人工 / 未托管桌面端"]
 ```
 
@@ -189,8 +189,11 @@ flowchart LR
 | **`M0`（基线对齐）** ✅ `v0.43.1` | **产品口径对齐** | 刷新[现行产品范围](tekon-current-product-scope.md)至 `v0.43.0`；沉淀[ADE 生态调研](../research/2026-12-29-ade-landscape.md)与本产品蓝图，整合清理历史过程文档 | 文档事实与代码一致、链接完整、MD/HTML 同步 |
 | **`M1a`** ✅ `v0.44.0` | **标准 ADE 单机核心** | 单 Hub 多仓库注册与多主体范围令牌基础；**角色完整档案**（全局 `~/.tekon/roles/` + 项目覆盖、本机 Skills 统一注入与受控 MCP 按角色挂载）；**模型可用性容灾**（`fallbacks` 默认 `cross_provider` 自动切换、短时熔断、成本倍率上限、脏 `worktree` 归档脱敏 diff 后重置回 `baseHead` 重跑）；**工作区 Code Diff 审阅器（含行级批注打回）**；一键 `Open Worktree in IDE / Terminal` 逃生舱（宿主本地打开，移动端给出 `ssh://`/`vscode-remote` 深链）；无写冲突 **DAG 并行分支（Fan-out + 显式 Fan-in）**；动态蓝图扩展支持 Agent/模型推荐 | 单 Hub 管理 ≥2 个真实仓库；实测模拟主模型 429/不可用自动切 Backup 且脏 worktree 干净重置留档；浏览器内完成行级 Diff 批注打回与 DAG 并行评审合并；全量单测与 Playwright E2E 绿灯 |
 | **`M1b`** ✅ `v0.45.0` | **随身控制面（Anywhere Access）** | 二维码设备配对与可吊销分权令牌；响应式 **移动 PWA**（Needs-You 收件箱、Diff/Gate 摘要、Web Push［含 iOS 16.4+ 添加到主屏］）；私网（Tailscale/SSH）接入指引 + 可选零知识 E2E 中继；**IM 网关（飞书优先** + 通用 `IMChannelAdapter` 预留 Telegram/Slack）；风险分级审批与 Passkey step-up；跨控制入口节点边界约束注入（steer）及既有暂停/返工/追问延伸；审计事件带设备归因 | 真机手机经 PWA 完成旅程 A（含 step-up 确认）；飞书完成旅程 C 且高危动作在 IM 被硬拒；审计链含设备 ID 且完整校验通过 |
-| **`M2`** ✅ `v0.46.0` | **跨设备执行网（Worker Mesh）** | `tekon worker` 跨 OS 守护进程（macOS / Linux / Windows）；出站长连接、签名 Job 信封、心跳租约与本地策略上限；**三层工具环境统一管理**（`tekon skill/mcp/tool install\|update\|remove\|sync` 与 `tools.lock.json` 跨设备对齐，L2 委托系统包管理器，凭据留本机）；能力上报与 4 级能力路由（含动态选设备与跨信任边界审批）；仓库分支/Bundle 同步与二进制证据回传；Worker 自动认领 P1-A 交接包；失联/分区显式恢复 | ≥2 台跨 OS 真实设备（如 Mac + Linux/Win）经 `tool/skill/mcp sync` 拉齐环境并跑通旅程 B；人为断网模拟 Worker 失联 → `interrupted` → 恢复不重复执行 |
+| **`M2`** ✅ `v0.46.0` | **跨设备执行网（Worker Mesh）** | `tekon worker` 跨 OS 守护进程（macOS / Linux / Windows）；出站轮询、签名 Job 信封、心跳租约与本地策略上限；**三层工具环境统一管理**（`tekon skill/mcp/tool install\|update\|remove\|sync` 与 `tools.lock.json` 跨设备对齐，L2 委托系统包管理器，凭据留本机）；能力上报与 4 级能力路由（含动态选设备与跨信任边界审批）；Hub→Worker Bundle 下发与二进制证据回传（代码回写见 §9 G0）；Worker 自动认领 P1-A 交接包；失联/分区显式恢复 | ≥2 台跨 OS 真实设备（如 Mac + Linux/Win）经 `tool/skill/mcp sync` 拉齐环境并跑通旅程 B；人为断网模拟 Worker 失联 → `interrupted` → 恢复不重复执行 |
 | **`M3`** ✅ `v0.47.0` | **开放生态、强沙箱与团队** | **ACP（Agent Client Protocol）通用适配器**；容器/microVM 强隔离 Worker 档位；Hub 多用户 RBAC；跨 Run 项目记忆与基于 Eval 的模型/角色推荐；轮次中途流式 Steer（#14）；完整只读导出与生命周期清理（#18/#33） | 第三方 ACP Agent 无缝接入异构工作流；容器 Worker 阻断越界写与网络出口实测；多用户权限隔离验收通过 |
+| **`M4`**（规划） | **双层主控 Hub × 远端 Worker 协同** | 先补齐 M2 缺口（G0），再依次落地 Worker 一等执行位置（G4）、主控命令接口（G2）、事件驱动重规划（G3）与常驻主控会话（G1），详见 §9 | 见 §9.7 各阶段退出口径 |
+
+**M2 勘误（`v0.48.2`）**：M2 已落地派发、执行、签名信封、租约与证据回传，但 Worker 上可写任务的代码改动目前不会回传 Hub（执行目录在任务结束时删除，回传只有摘要、文档和证据），引擎节点也不会自动派发到 Worker。这些缺口连同其他已知问题列在[现行产品范围](tekon-current-product-scope.md#尚未开放与独立工作项)，补齐工作归入 §9 的 G0。
 
 ---
 
@@ -206,3 +209,95 @@ flowchart LR
 | 角色模型容灾策略 | **默认 `cross_provider` 自动切换** | 配置 `fallbacks` 后遇 429/5xx/断网经退避与熔断自动切备选，受 `maxCostMultiplier` 与安全不降级约束；单角色/节点可覆盖为 `pin` / `same_provider` / `ask` |
 | 可写节点故障留脏文件 | **归档脱敏 diff 后自动重置回 `baseHead` 重跑** | 避免 Backup 模型在半成品上叠加修改；失败现场以脱敏补丁留档供复盘 |
 | 工具与 Agent 私有插件治理 | **三层分层治理（L1 全托管 / L2 委托包管理器 / L3 私有插件不强管）** | Skills 与 MCP 由 Tekon 统一安装与跨设备锁版本；CLI 工具声明+委托系统包管理器；厂商私有插件仅探测或放弃，不硬维护私有目录 |
+| 主控 Agent 的权限（M4） | **Agent 只提议，状态机裁决** | 主控 Agent 是控制面的客户端，只能对已确认蓝图中的节点发起派发或改派；拿不到审批、push、PR 和扩权能力 |
+| 跨机产物转接（M4） | **Hub 裁决内容 hash，PR 只做最终交付** | 节点间代码走 Worker→Hub 增量 git bundle；GitHub、对象存储等外部平台只负责搬运，不作为事实源或节点间总线 |
+| 多主 / Mesh（M4） | **不做** | 用冷备 Hub 与分层委派满足“换主控”的需要；只守住 §9.6 的三条边界 |
+
+---
+
+## 9. M4 规划：双层主控 Hub × 远端 Worker 协同
+
+> 本节全部为目标方案，尚未实现。现状事实与缺口以[现行产品范围](tekon-current-product-scope.md)和[运行时合同](../technical/tekon-runtime-contract.md) §12–§13为准。
+
+### 9.1 定位与原则
+
+Hub 分两层：**主控 Agent**负责理解目标、拆解任务、建议委派、诊断失败、与用户对话；**确定性控制面**负责状态机、调度准入、通信、数据与审计。原则是 **Agent 只提议，状态机裁决**：主控 Agent 是控制面的客户端，不嵌在控制面内部，所有动作经命令接口提交，与人工操作走同一套准入、CAS 和审计。主控 Agent 崩溃、限额或下线时，在跑的 Run 照常推进或安全暂停，不会卡死或越权。
+
+用户只与主控对话（指令面）。Worker 主动出站注册、领取任务、上报进度，在本机环境执行，结果经 Hub 校验后转接。
+
+### 9.2 职责边界
+
+| 必须由控制面硬控 | 交给主控 Agent |
+| --- | --- |
+| 状态迁移、幂等、租约与 fence、取消 | 任务拆解与蓝图起草 |
+| 准入：写域互斥、并发度、Run 级预算与扇出上限 | 角色、模型、执行设备的推荐（属于 `prefer`） |
+| 路由硬约束：能力、Worker 本地策略、信任域、`pin` | 失败诊断与重规划提议 |
+| Gate、产物 schema 校验与容灾触发分类 | 进度汇报与歧义澄清 |
+| 高危动作审批、凭据、审计哈希链 | 以 reviewer 节点形式做语义评审 |
+
+### 9.3 主控命令契约
+
+1. **命令面收口**：主控 Agent 使用独立的 `orchestrator` 主体，只能调用带类型的命令（提议或修订蓝图、对已确认节点请求重试或改派、暂停、取消、向用户提问、查询状态）。每条命令带幂等键与期望版本，复用现有 `decision_version` / `attempt_generation` CAS。
+2. **只派已确认的节点**：派发与改派只针对已确认蓝图中的节点，任务载荷由服务端从冻结计划生成，Agent 只提供节点 ID 与设备偏好。现有接受自由 prompt 的 `worker.enqueueJob` 不向 `orchestrator` 主体开放。
+3. **无高危工具**：工具集中没有审批、push、创建 PR、跨信任域批准与扩权；这些审批只绑定人类主体。改派到跨信任域 Worker 时仍生成待人工审批的任务。
+4. **风险包络单调**：新蓝图版本只有在不扩大已批准包络时才可自动应用，即写域是原范围的子集、不新增信任域、执行器或写权限，并在剩余预算内；否则停下等人确认。
+5. **失败分类门控**：只有瞬时类失败（网络、429、租约丢失）可以自动改派；未安装、未登录、配置无效、本地策略拒绝等确定性失败直接转人工，复用现有 Provider 失败分类。
+6. **Run 级硬熔断**：按 token、费用、attempt 次数、改派次数与扇出数设上限，触顶进入暂停并通知人。它也为现有容灾链与返工循环兜底，是主控 Agent 上线的前提。
+7. **单 owner 与无记忆决策**：编排以带租约的单 owner Job 只在 Hub 进程内运行；每一轮从数据库投影重建事实，由领域事件唤醒（节点失败、租约丢失、Gate 失败、等待外部交接），不轮询。会话记忆只服务对话体验，不作为决策依据。
+8. **不可信输入隔离**：Worker 回传的摘要与文档来自另一台机器，作为不可信数据进入主控上下文，不能借此获得任何额外能力。
+
+### 9.4 产物转接
+
+所有产物描述为“类型、内容 hash、大小、位置”。控制消息始终走 Hub，大载荷只传引用；**接受哪个 hash 由 Hub 裁决**，外部平台只负责搬运。
+
+| 载体 | 适用场景 | 约束 |
+| --- | --- | --- |
+| 内联 / EvidenceStore | 摘要、文档、截图、日志 | 现有能力 |
+| Hub→Worker git bundle | 下发代码上下文 | 现有能力，20 MiB 上限 |
+| **Worker→Hub 增量 git bundle** | 回传可写节点的代码改动（默认） | 只含 `sourceCommit..head`；基线必须等于 `sourceCommit`；只能快进到 `tekon/<run>/<node>`；按节点写域复核路径并做凭据扫描；之后走现有提升、Gate、Diff 审阅与人工 PR |
+| 预签名对象存储 URL | 超过 20 MiB 的录屏、数据集 | Hub 按任务签发短时效、只写一次的 URL，回传后校验 sha256；Worker 不持有长期 Drive/S3 凭据 |
+| 中转镜像仓库 | Worker 无法直连 Hub、跨组织协作 | 只能是独立镜像仓库（关闭 CI/Actions、不含生产 secrets、可整体吊销，绝不推主仓）。GitHub 官方文档证实 [Deploy Key](https://docs.github.com/en/authentication/connecting-to-github-with-ssh/managing-deploy-keys) 与 [Fine-grained PAT](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) 均为仓库级权限、不支持按 ref 授权；[Rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets) 仅作用于 `refs/heads/*` 与 `refs/tags/*`（不支持自定义 `refs/tekon/*` 命名空间），因此隔离必须依赖独立中转仓（或自托管 bare 仓）并在镜像仓按需对默认分支加 Ruleset 保护 |
+| GitHub PR | 最终交付 | 由 Hub 在 Gate 通过后准备、人工批准创建；不作为节点间总线 |
+
+不把 PR 或云盘当节点间总线的原因：每台 Worker 都要持有写凭据，与“push / 创建 PR 由人工控制”的红线冲突；分支与草稿 PR 泛滥、触发 CI 成本、通知越过主控直达人；ref 可被强推、云盘文件可变，审计链会断。
+
+### 9.5 单入口与三面控制
+
+“只与主控对话”只在指令面成立。运维面（Worker 健康、排障）与 Worker 机主的本地否决面（本地策略硬上限）本来就是双人控制。
+
+| 级别 | 谁来处理 | 内容 |
+| --- | --- | --- |
+| L0 | 主控 Agent | 在预算内自动重试瞬时失败 |
+| L1 | 用户经主控 | 排空、吊销、改派；查看脱敏进度与日志 |
+| L2 | Worker 本机操作员 | 本机状态、日志与诊断；失败现场按时效保留，权限 `0o700` |
+| L3 | 用户经 Hub | 拉回半成品代码作为工作中分支接管 |
+
+Worker 心跳需按执行器上报登录状态，路由排除已登出的 Worker；新增无进展超时与“需要 Worker 本机人工处理”状态。
+
+### 9.6 Mesh：不做，只守三条边界
+
+多主的根本障碍是单写者 SQLite、Hub 本地仓库路径、线性审计哈希链，以及 Worker 钉死的 Hub 地址与签名公钥。当前只守三条边界：
+
+1. Worker 只依赖版本化的 `/api/worker/*` 协议与签名信封，不触碰 Hub 数据库；Hub 本机执行与远端执行在“执行位置”接口层统一，各自实现，本机不改成 bundle 往返。
+2. 产物按 sha256 内容寻址，Run、节点、attempt、Job 的 ID 全局唯一。
+3. 主控 Agent 只经命令接口访问状态机。
+
+签名公钥支持轮换（卫生项），但不做多签发者。“Worker 升格为主控”用两种方式满足：**冷备 Hub**（`hub.sqlite` 备份与签名密钥轮换流程），以及**分层委派**（Worker 本机运行一个 Tekon 承接子 Run，子 Run 结束时把审计链头 hash 与产物清单锚定到父 attempt）。
+
+### 9.7 分期与退出口径
+
+| 阶段 | 内容 | 退出口径 |
+| --- | --- | --- |
+| **G0** 补齐 M2 | Worker→Hub 增量 bundle 回写；`pin` 未命中时阻断并加排队时限，超时转人工；Run 级硬熔断；心跳上报登录状态；单任务取消与 Run 取消下传；有界脱敏的任务进度上报；失败现场保留；产品范围勘误（本版已完成勘误） | 跨设备可写节点改动经 Hub 校验进入 Diff 审阅；未命中的 `pin` 不再无限排队；熔断触顶可复现地暂停 |
+| **G4** Worker 一等执行位置 | 调度器按 `pin` / `prefer` 自动把引擎节点派发到 Worker，不再借道外部交接 | 无人工入队完成一次跨设备串行与并行运行 |
+| **G2** 主控命令接口 | `orchestrator` 主体与 §9.3 命令集 | 越权命令全部被拒并留审计 |
+| **G3** 事件驱动重规划 | 领域事件唤醒、风险包络单调校验后自动应用或交人确认；使用现有事件总线的至少一次投递加幂等命令，不依赖全域事件日志（#13） | 注入瞬时与确定性失败，分别得到自动改派与转人工 |
+| **G1** 常驻主控会话 | 薄会话层，接 IM / PWA 入口 | 从手机或飞书完成一次“目标→蓝图→执行→交付”闭环 |
+| 远期 | 外部载体适配、分层委派、冷备 Hub；全域事件日志（#13）作为重放与迁移前提 | 按需立项 |
+
+### 9.8 已知限制
+
+- 容器模式目前只适合不调用模型 API 的执行器，真实 Agent 既缺出网也缺凭据：默认 `--network=none`，容器只挂载工作区并拦截模型与代码托管凭据类环境变量，即使打开网络，claude、codex、agy 也无法认证；把凭据打进镜像等于泄露。受控凭据注入是待补项。
+- 现有 `allowContainerNetwork` 打开后使用的“受限”网络在 Docker/Podman 上实际是 `bridge`、在 Apple container 上是 `default`，等于不受限出网。按模型端点设出口白名单是待补项。
+- 宿主进程模式下，Tekon 拦不住 Worker 上的 Agent 自行执行 `gh` 推送：`gh` 登录态在 `~/.config/gh`，同一用户的进程都能读到，只剔除环境变量挡不住。可行缓解是使用独立系统用户、不在 Worker 上登录 `gh`、容器内不挂载宿主 home。
+- Worker 通信为出站轮询，没有单任务取消，Run 取消也不下传到 Worker；只能吊销整台 Worker 或等租约过期。轮询延迟在个人规模可接受，后续再评估下行推送通道。

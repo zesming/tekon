@@ -1399,6 +1399,7 @@ WantedBy=default.target
    - 当 ACP 服务端协商声明 `steer: true` 并对 `session/steer` 返回显式确认时，`task.steer` 将直接实时注入当前运行轮次；并行多节点运行需显式指定 `nodeId`，且定向约束严格隔离于目标节点（不泄露至兄弟/下游节点或全局压缩摘要）。
 2. **强容器沙箱隔离（Docker / Podman / Apple `container`）**：
    - 在 Worker 本机 `~/.tekon/worker.yaml` 中设置 `sandboxMode: container` 与 `containerImage`（以及可选 `containerRuntime` / `allowContainerNetwork: false`），生产执行器将在硬化 OCI 容器内执行（`--rm`、`--init`、`--network=none`、`--read-only`、受限 `noexec,nosuid` `/tmp`、`--cap-drop=ALL`、`--security-opt=no-new-privileges:true`、严格拦截敏感目录挂载与 `TEKON_*`/`AWS_*`/`OPENAI_*` 等高敏宿主环境变量）。
+   - 当前限制：容器内不注入任何模型凭据，并拦截 `OPENAI_*`、`ANTHROPIC_*`、`GEMINI_*`、`GOOGLE_*`、`GH_*` 等环境变量，因此 claude、codex、agy 等真实 Agent 在容器模式下无法认证，只适合不调用模型 API 的执行器；`allowContainerNetwork: true` 时网络为 `bridge`（Apple container 为 `default`），等于不受限出网。完整缺口见[现行产品范围](../product/tekon-current-product-scope.md#尚未开放与独立工作项)。
    - 宿主机未安装可用容器运行时时，按 **fail-closed** 拒绝执行（`CONTAINER_RUNTIME_UNAVAILABLE`），绝不静默降级至宿主机进程；`sandboxMode: container` 与 `readOnly: true` 严格正交（只读容器以 `:ro` 挂载工作区并通过 stdin 传 Prompt）。
 3. **多用户团队 RBAC（5 角色模型）**：
    - 支持 `owner`、`admin`、`maintainer`、`operator`、`viewer` 五级角色与项目级覆盖，严格防提权；多项目成员令牌自动取各项目**最小有效角色**；禁用用户原子吊销其全部关联令牌并立即切断活跃 SSE：

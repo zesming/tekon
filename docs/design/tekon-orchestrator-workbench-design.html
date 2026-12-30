@@ -1,0 +1,2245 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tekon 双层主控协同工作台</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --font-sans: -apple-system, BlinkMacSystemFont, "PingFang SC", "SF Pro Text", "Hiragino Sans GB", "Noto Sans CJK SC", system-ui, sans-serif;
+      --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+      --text-lg: 1rem;
+      --text-base: 0.875rem;
+      --text-sm: 0.8125rem;
+
+      --bg: #f6f5f0;
+      --bg-sidebar: #f0efe9;
+      --bg-main: #fbfbf8;
+      --surface-subtle: #f1f0ea;
+      --surface-hover: rgba(22, 32, 37, 0.045);
+      --surface-active: rgba(22, 102, 95, 0.09);
+
+      --text: #162025;
+      --text-secondary: #394850;
+      --text-muted: #526068;
+
+      --line: rgba(22, 32, 37, 0.095);
+      --line-strong: rgba(22, 32, 37, 0.18);
+
+      --accent: #16665f;
+      --accent-hover: #10504a;
+      --accent-fg: #ffffff;
+      --accent-soft: rgba(22, 102, 95, 0.1);
+
+      --ok: #1a6b42;
+      --ok-bg: rgba(26, 107, 66, 0.09);
+      --warn: #8c4d08;
+      --warn-line: #b86a14;
+      --warn-bg: rgba(184, 106, 20, 0.075);
+      --danger: #b02a22;
+      --danger-bg: rgba(176, 42, 34, 0.08);
+
+      --diff-add-bg: rgba(22, 128, 72, 0.095);
+      --diff-add-fg: #145c36;
+      --diff-del-bg: rgba(185, 38, 30, 0.085);
+      --diff-del-fg: #9c231b;
+
+      --backdrop: rgba(16, 24, 28, 0.36);
+      --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    html[data-theme="dark"] {
+      color-scheme: dark;
+      --bg: #131719;
+      --bg-sidebar: #171c1f;
+      --bg-main: #131719;
+      --surface-subtle: #1c2226;
+      --surface-hover: rgba(236, 242, 240, 0.055);
+      --surface-active: rgba(61, 184, 171, 0.13);
+
+      --text: #edf1ef;
+      --text-secondary: #c1cbc8;
+      --text-muted: #8f9e9b;
+
+      --line: rgba(236, 242, 240, 0.095);
+      --line-strong: rgba(236, 242, 240, 0.2);
+
+      --accent: #3db8ab;
+      --accent-hover: #58c9bd;
+      --accent-fg: #0c1918;
+      --accent-soft: rgba(61, 184, 171, 0.14);
+
+      --ok: #5bc78e;
+      --ok-bg: rgba(91, 199, 142, 0.13);
+      --warn: #e9aa4c;
+      --warn-line: #d99532;
+      --warn-bg: rgba(233, 170, 76, 0.1);
+      --danger: #f07b70;
+      --danger-bg: rgba(240, 123, 112, 0.12);
+
+      --diff-add-bg: rgba(91, 199, 142, 0.12);
+      --diff-add-fg: #8be0b4;
+      --diff-del-bg: rgba(240, 123, 112, 0.12);
+      --diff-del-fg: #f7a69e;
+
+      --backdrop: rgba(0, 0, 0, 0.56);
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      font-size: 16px;
+    }
+
+    body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: var(--text-base);
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    button, input, textarea, select {
+      font-family: inherit;
+      color: inherit;
+    }
+
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    .tabular {
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* App Shell */
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      height: 100dvh;
+      min-height: 100vh;
+      overflow: hidden;
+    }
+
+    /* Single-Line Top Bar */
+    .topbar {
+      height: 52px;
+      flex-shrink: 0;
+      display: grid;
+      grid-template-columns: 1fr auto 1fr;
+      align-items: center;
+      gap: 12px;
+      padding: 0 20px;
+      background: var(--bg-main);
+      border-bottom: 1px solid var(--line);
+      z-index: 30;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .menu-toggle {
+      display: none;
+      width: 32px;
+      height: 32px;
+      padding: 0;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text);
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background-color 160ms var(--ease), border-color 160ms var(--ease);
+    }
+
+    .menu-toggle:hover {
+      background: var(--surface-hover);
+      border-color: var(--line-strong);
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      color: var(--text);
+      text-decoration: none;
+      white-space: nowrap;
+    }
+
+    .brand-mark {
+      width: 22px;
+      height: 22px;
+      flex-shrink: 0;
+      color: var(--accent);
+    }
+
+    .brand-name {
+      font-size: 0.9375rem;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+    }
+
+    /* Connected Segmented Control */
+    .view-switch {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      gap: 2px;
+    }
+
+    .view-tab {
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      padding: 5px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 160ms var(--ease), color 160ms var(--ease);
+    }
+
+    .view-tab:hover {
+      color: var(--text);
+    }
+
+    .view-tab[aria-selected="true"] {
+      background: var(--bg-main);
+      color: var(--text);
+      font-weight: 600;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 10px;
+    }
+
+    .theme-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 10px;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 160ms var(--ease), color 160ms var(--ease), border-color 160ms var(--ease);
+    }
+
+    .theme-toggle:hover {
+      background: var(--surface-hover);
+      color: var(--text);
+      border-color: var(--line-strong);
+    }
+
+    /* Views Container */
+    .views-root {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .view-panel {
+      display: none;
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+    }
+
+    .view-panel.active {
+      display: flex;
+    }
+
+    /* Drawer Backdrop */
+    .drawer-backdrop {
+      display: none;
+      position: fixed;
+      inset: 52px 0 0 0;
+      background: var(--backdrop);
+      z-index: 25;
+    }
+
+    .drawer-backdrop.open {
+      display: block;
+    }
+
+    /* View 1: Orchestrator Console */
+    .sidebar {
+      width: 248px;
+      flex-shrink: 0;
+      background: var(--bg-sidebar);
+      border-right: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      z-index: 26;
+    }
+
+    .sidebar-project {
+      padding: 14px 14px 12px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .project-label {
+      display: block;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+      margin-bottom: 6px;
+    }
+
+    .project-select {
+      width: 100%;
+      height: 34px;
+      padding: 0 10px;
+      border: 1px solid var(--line-strong);
+      border-radius: 6px;
+      background: var(--bg-main);
+      color: var(--text);
+      font-size: var(--text-base);
+      font-weight: 500;
+      cursor: pointer;
+      transition: border-color 160ms var(--ease);
+    }
+
+    .project-select:hover {
+      border-color: var(--accent);
+    }
+
+    .task-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .task-row {
+      width: 100%;
+      text-align: left;
+      border: none;
+      background: transparent;
+      padding: 10px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      transition: background-color 160ms var(--ease);
+    }
+
+    .task-row:hover {
+      background: var(--surface-hover);
+    }
+
+    .task-row.active {
+      background: var(--surface-active);
+    }
+
+    .task-row-title {
+      font-size: var(--text-base);
+      font-weight: 500;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .task-row.active .task-row-title {
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .task-row-meta {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    .console-main {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-main);
+    }
+
+    .console-scroll {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 28px 36px 24px;
+    }
+
+    .console-inner {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+
+    .page-title {
+      margin: 0;
+      font-size: 1.25rem;
+      font-weight: 650;
+      line-height: 1.35;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .goal-summary {
+      margin: 8px 0 0;
+      font-size: var(--text-base);
+      color: var(--text-secondary);
+      max-width: 64ch;
+    }
+
+    /* Single-line Budget Bar */
+    .budget-strip {
+      margin-top: 16px;
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .budget-line {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px 16px;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    .budget-primary {
+      color: var(--text-secondary);
+      font-weight: 500;
+    }
+
+    .budget-track {
+      width: 100%;
+      height: 3px;
+      background: var(--line);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+
+    .budget-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 2px;
+      transition: width 220ms var(--ease);
+    }
+
+    /* Flat Execution Steps */
+    .section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 22px 0 8px;
+    }
+
+    .section-title {
+      margin: 0;
+      font-size: var(--text-lg);
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .section-meta {
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    .step-list {
+      border-top: 1px solid var(--line);
+    }
+
+    .step-item {
+      border-bottom: 1px solid var(--line);
+    }
+
+    .step-trigger {
+      width: 100%;
+      border: none;
+      background: transparent;
+      padding: 13px 4px;
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 92px 156px;
+      align-items: center;
+      gap: 12px;
+      text-align: left;
+      cursor: pointer;
+      transition: background-color 160ms var(--ease);
+    }
+
+    .step-trigger:hover {
+      background: var(--surface-hover);
+    }
+
+    .step-name-cell {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
+    .step-icon {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      color: var(--text-muted);
+    }
+
+    .step-icon.done {
+      color: var(--ok);
+    }
+
+    .step-icon.running {
+      color: var(--accent);
+    }
+
+    .step-icon.warn {
+      color: var(--warn);
+    }
+
+    .step-name {
+      font-size: var(--text-base);
+      font-weight: 500;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .step-loc {
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .step-status {
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .step-status.running {
+      color: var(--accent);
+      font-weight: 500;
+    }
+
+    .step-status.done {
+      color: var(--ok);
+    }
+
+    .step-status.warn {
+      color: var(--warn);
+      font-weight: 500;
+    }
+
+    .step-detail {
+      display: none;
+      padding: 0 4px 14px 30px;
+      font-size: var(--text-sm);
+      color: var(--text-secondary);
+      line-height: 1.6;
+    }
+
+    .step-item.expanded .step-detail {
+      display: block;
+    }
+
+    .step-progress-bar {
+      margin-top: 8px;
+      width: 220px;
+      max-width: 100%;
+      height: 3px;
+      background: var(--line);
+      border-radius: 2px;
+      overflow: hidden;
+    }
+
+    .step-progress-fill {
+      height: 100%;
+      background: var(--accent);
+      border-radius: 2px;
+    }
+
+    /* Checkpoint Confirmation Row */
+    .gate-strip {
+      margin-top: 20px;
+      padding: 14px 16px;
+      background: var(--warn-bg);
+      border-left: 3px solid var(--warn-line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .gate-strip.resolved {
+      background: var(--ok-bg);
+      border-left-color: var(--ok);
+    }
+
+    .gate-copy {
+      margin: 0;
+      font-size: var(--text-base);
+      color: var(--text);
+      max-width: 56ch;
+    }
+
+    .gate-actions {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    /* Dialogue Log for New User Messages */
+    .dialogue-log {
+      margin-top: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .dialogue-log:empty {
+      display: none;
+    }
+
+    .dialogue-item {
+      padding: 12px 14px;
+      background: var(--surface-subtle);
+      border-radius: 6px;
+      font-size: var(--text-base);
+    }
+
+    .dialogue-role {
+      font-size: var(--text-sm);
+      font-weight: 600;
+      color: var(--text-secondary);
+      margin-bottom: 4px;
+    }
+
+    .dialogue-text {
+      margin: 0;
+      color: var(--text);
+    }
+
+    /* Bottom Composer */
+    .composer {
+      flex-shrink: 0;
+      border-top: 1px solid var(--line);
+      background: var(--bg-main);
+      padding: 14px 36px 18px;
+    }
+
+    .composer-inner {
+      max-width: 780px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .composer-input {
+      width: 100%;
+      min-height: 44px;
+      max-height: 112px;
+      resize: none;
+      padding: 10px 14px;
+      border: 1px solid var(--line-strong);
+      border-radius: 8px;
+      background: var(--surface-subtle);
+      color: var(--text);
+      font-size: var(--text-base);
+      line-height: 1.5;
+      transition: border-color 160ms var(--ease), background-color 160ms var(--ease);
+    }
+
+    .composer-input::placeholder {
+      color: var(--text-muted);
+    }
+
+    .composer-input:focus {
+      outline: none;
+      border-color: var(--accent);
+      background: var(--bg-main);
+    }
+
+    .composer-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .composer-hint {
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    /* Buttons (Strict CTA Hierarchy) */
+    .btn-primary {
+      height: 36px;
+      padding: 0 16px;
+      border: none;
+      border-radius: 6px;
+      background: var(--accent);
+      color: var(--accent-fg);
+      font-size: var(--text-base);
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 160ms var(--ease);
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-primary:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .btn-secondary {
+      height: 32px;
+      padding: 0 12px;
+      border: 1px solid var(--line-strong);
+      border-radius: 6px;
+      background: var(--bg-main);
+      color: var(--text);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color 160ms var(--ease), border-color 160ms var(--ease);
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-hover);
+      border-color: var(--accent);
+    }
+
+    .btn-link {
+      border: none;
+      background: transparent;
+      padding: 4px 2px;
+      color: var(--accent);
+      font-size: var(--text-sm);
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 160ms var(--ease);
+    }
+
+    .btn-link:hover {
+      color: var(--accent-hover);
+      text-decoration: underline;
+    }
+
+    .btn-link.muted {
+      color: var(--text-muted);
+    }
+
+    .btn-link.muted:hover {
+      color: var(--text);
+    }
+
+    /* View 2: Worker Nodes & Escape Hatch */
+    .page-scroll {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      overflow-y: auto;
+      background: var(--bg-main);
+      padding: 28px 36px 40px;
+    }
+
+    .nodes-inner {
+      max-width: 1020px;
+      margin: 0 auto;
+    }
+
+    .table-wrap {
+      margin-top: 22px;
+      width: 100%;
+      overflow-x: auto;
+    }
+
+    .node-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    .node-table th {
+      text-align: left;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      color: var(--text-muted);
+      padding: 10px 12px;
+      border-top: 1px solid var(--line);
+      border-bottom: 1px solid var(--line-strong);
+      white-space: nowrap;
+    }
+
+    .node-table td {
+      padding: 14px 12px;
+      border-bottom: 1px solid var(--line);
+      font-size: var(--text-base);
+      color: var(--text);
+      vertical-align: middle;
+    }
+
+    .node-table tbody tr.selected td {
+      background: var(--surface-active);
+    }
+
+    .node-table th:first-child,
+    .node-table td:first-child {
+      padding-left: 4px;
+    }
+
+    .node-table th:last-child,
+    .node-table td:last-child {
+      padding-right: 4px;
+      text-align: right;
+    }
+
+    .node-name {
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .cell-muted {
+      color: var(--text-secondary);
+      font-size: var(--text-sm);
+    }
+
+    .cell-warn {
+      color: var(--warn);
+      font-weight: 500;
+      font-size: var(--text-sm);
+    }
+
+    /* Semantic Status Cell (Table Only) */
+    .status-cell {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 4px;
+      font-size: var(--text-sm);
+      font-weight: 500;
+      white-space: nowrap;
+    }
+
+    .status-cell.ok {
+      background: var(--ok-bg);
+      color: var(--ok);
+    }
+
+    .status-cell.warn {
+      background: var(--warn-bg);
+      color: var(--warn);
+    }
+
+    .status-cell.drained {
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+    }
+
+    /* On-Demand Flat Escape Panel */
+    .escape-panel {
+      margin-top: 20px;
+      padding: 18px 20px;
+      background: var(--surface-subtle);
+      border-top: 1px solid var(--line-strong);
+      border-bottom: 1px solid var(--line-strong);
+      text-align: left;
+    }
+
+    .escape-panel[hidden] {
+      display: none;
+    }
+
+    .escape-heading {
+      margin: 0 0 12px;
+      font-size: var(--text-base);
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .escape-list {
+      border-top: 1px solid var(--line);
+    }
+
+    .escape-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 0;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .escape-item:last-child {
+      border-bottom: none;
+      padding-bottom: 2px;
+    }
+
+    .escape-info {
+      min-width: 0;
+    }
+
+    .escape-label {
+      font-size: var(--text-base);
+      font-weight: 500;
+      color: var(--text);
+    }
+
+    .escape-desc {
+      margin: 2px 0 0;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    .escape-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .failure-log {
+      display: none;
+      margin: 10px 0 4px;
+      padding: 12px 14px;
+      background: var(--bg-main);
+      border-left: 2px solid var(--danger);
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      line-height: 1.55;
+      color: var(--text-secondary);
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    .failure-log.open {
+      display: block;
+    }
+
+    .inline-feedback {
+      margin-top: 10px;
+      font-size: var(--text-sm);
+      color: var(--accent);
+      font-weight: 500;
+    }
+
+    .inline-feedback:empty {
+      display: none;
+    }
+
+    /* View 3: Delivery Review */
+    .delivery-shell {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-main);
+    }
+
+    .delivery-header {
+      padding: 24px 36px 18px;
+      border-bottom: 1px solid var(--line);
+      flex-shrink: 0;
+    }
+
+    .delivery-inner {
+      max-width: 1080px;
+      margin: 0 auto;
+    }
+
+    .delivery-meta {
+      margin-top: 10px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 14px;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    .delivery-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 0 36px;
+    }
+
+    .delivery-grid {
+      max-width: 1080px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 268px minmax(0, 1fr);
+      min-height: 100%;
+    }
+
+    .file-list-pane {
+      border-right: 1px solid var(--line);
+      padding: 18px 18px 24px 0;
+    }
+
+    .file-list-title {
+      margin: 0 0 10px;
+      font-size: var(--text-lg);
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .file-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .file-btn {
+      width: 100%;
+      border: none;
+      background: transparent;
+      padding: 10px 10px;
+      border-radius: 6px;
+      text-align: left;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+      transition: background-color 160ms var(--ease);
+    }
+
+    .file-btn:hover {
+      background: var(--surface-hover);
+    }
+
+    .file-btn.active {
+      background: var(--surface-active);
+    }
+
+    .file-path {
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .file-btn.active .file-path {
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .file-stats {
+      display: flex;
+      justify-content: space-between;
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    .stat-add {
+      color: var(--ok);
+    }
+
+    .stat-del {
+      color: var(--danger);
+      margin-left: 6px;
+    }
+
+    .diff-pane {
+      padding: 18px 0 24px 24px;
+      min-width: 0;
+    }
+
+    .diff-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--line);
+    }
+
+    .diff-file-name {
+      font-family: var(--font-mono);
+      font-size: var(--text-base);
+      font-weight: 600;
+      color: var(--text);
+      overflow-wrap: anywhere;
+    }
+
+    .diff-note {
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    .diff-code {
+      margin-top: 12px;
+      overflow-x: auto;
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      background: var(--bg-main);
+    }
+
+    .diff-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--font-mono);
+      font-size: var(--text-sm);
+      line-height: 1.6;
+    }
+
+    .diff-table td {
+      padding: 2px 12px;
+      vertical-align: top;
+      white-space: pre;
+    }
+
+    .diff-ln {
+      width: 38px;
+      padding: 2px 8px;
+      text-align: right;
+      color: var(--text-muted);
+      user-select: none;
+      border-right: 1px solid var(--line);
+    }
+
+    .diff-line-add {
+      background: var(--diff-add-bg);
+      color: var(--diff-add-fg);
+    }
+
+    .diff-line-del {
+      background: var(--diff-del-bg);
+      color: var(--diff-del-fg);
+    }
+
+    .diff-line-ctx {
+      color: var(--text-secondary);
+    }
+
+    .delivery-footer {
+      flex-shrink: 0;
+      border-top: 1px solid var(--line);
+      background: var(--bg-main);
+      padding: 14px 36px;
+    }
+
+    .delivery-footer-inner {
+      max-width: 1080px;
+      margin: 0 auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+
+    .delivery-policy {
+      font-size: var(--text-sm);
+      color: var(--text-muted);
+    }
+
+    .delivery-action-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    /* Mobile Responsive (<= 880px) */
+    @media (max-width: 880px) {
+      .topbar {
+        grid-template-columns: auto 1fr auto;
+        padding: 0 12px;
+        gap: 8px;
+      }
+
+      .menu-toggle.visible {
+        display: inline-flex;
+      }
+
+      .brand-mark {
+        display: none;
+      }
+
+      .view-switch {
+        justify-self: center;
+        padding: 2px;
+      }
+
+      .view-tab {
+        padding: 5px 9px;
+      }
+
+      .theme-label {
+        display: none;
+      }
+
+      .theme-toggle {
+        width: 32px;
+        padding: 0;
+        justify-content: center;
+      }
+
+      .sidebar {
+        position: fixed;
+        top: 52px;
+        bottom: 0;
+        left: 0;
+        width: 272px;
+        max-width: 82vw;
+        transform: translateX(-100%);
+        transition: transform 200ms var(--ease);
+      }
+
+      .sidebar.open {
+        transform: translateX(0);
+      }
+
+      .console-scroll,
+      .page-scroll {
+        padding: 16px 16px 20px;
+      }
+
+      .composer {
+        padding: 10px 16px 14px;
+      }
+
+      .composer-input {
+        min-height: 40px;
+        padding: 8px 12px;
+      }
+
+      .composer-foot {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 8px;
+      }
+
+      .step-trigger {
+        grid-template-columns: minmax(0, 1fr) auto;
+        grid-template-areas:
+          "name loc"
+          "status status";
+        gap: 4px 10px;
+        padding: 10px 2px;
+      }
+
+      .step-name-cell {
+        grid-area: name;
+      }
+
+      .step-loc {
+        grid-area: loc;
+        text-align: right;
+      }
+
+      .step-status {
+        grid-area: status;
+        text-align: left;
+        padding-left: 26px;
+      }
+
+      .gate-strip {
+        flex-direction: column;
+        align-items: flex-start;
+        padding: 12px 14px;
+        margin-top: 14px;
+      }
+
+      /* Responsive flat stacked rows for node table on narrow screens */
+      .table-wrap {
+        overflow-x: visible;
+      }
+
+      .node-table thead {
+        display: none;
+      }
+
+      .node-table,
+      .node-table tbody {
+        display: block;
+        width: 100%;
+      }
+
+      .node-table tbody tr {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 4px 12px;
+        padding: 14px 4px;
+        border-bottom: 1px solid var(--line);
+      }
+
+      .node-table tbody tr:first-child {
+        border-top: 1px solid var(--line);
+      }
+
+      .node-table tbody tr.selected {
+        background: var(--surface-active);
+        padding-left: 10px;
+        padding-right: 10px;
+      }
+
+      .node-table tbody tr.selected td {
+        background: transparent;
+      }
+
+      .node-table td {
+        display: block;
+        padding: 0;
+        border: none;
+        text-align: left;
+      }
+
+      .node-table td:first-child,
+      .node-table td:last-child {
+        padding: 0;
+      }
+
+      .node-table td[data-col="name"] {
+        grid-column: 1;
+        grid-row: 1;
+      }
+
+      .node-table td[data-col="status"] {
+        grid-column: 2;
+        grid-row: 1;
+        text-align: right;
+      }
+
+      .node-table td[data-col="os"] {
+        grid-column: 1;
+        grid-row: 2;
+      }
+
+      .node-table td[data-col="load"] {
+        grid-column: 2;
+        grid-row: 2;
+        text-align: right;
+        font-size: var(--text-sm);
+        color: var(--text-secondary);
+      }
+
+      .node-table td[data-col="auth"] {
+        grid-column: 1 / -1;
+        grid-row: 3;
+      }
+
+      .node-table td[data-col="policy"] {
+        grid-column: 1;
+        grid-row: 4;
+      }
+
+      .node-table td[data-col="action"] {
+        grid-column: 2;
+        grid-row: 4;
+        text-align: right;
+      }
+
+      .escape-panel {
+        padding: 16px 14px;
+      }
+
+      .escape-item {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 8px;
+      }
+
+      .delivery-header {
+        padding: 18px 16px 14px;
+      }
+
+      .delivery-body {
+        padding: 0 16px;
+      }
+
+      .delivery-grid {
+        grid-template-columns: 1fr;
+      }
+
+      .file-list-pane {
+        border-right: none;
+        border-bottom: 1px solid var(--line);
+        padding: 14px 0;
+      }
+
+      .diff-pane {
+        padding: 16px 0 24px;
+      }
+
+      .delivery-footer {
+        padding: 12px 16px;
+      }
+
+      .delivery-footer-inner {
+        flex-direction: column;
+        align-items: stretch;
+        gap: 10px;
+      }
+
+      .delivery-action-group {
+        justify-content: flex-end;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition: none !important;
+        animation: none !important;
+      }
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button type="button" class="menu-toggle visible" id="menuToggle" aria-label="展开或收起任务列表" aria-expanded="false">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+          </svg>
+        </button>
+        <a href="#console" class="brand" id="brandHome">
+          <svg class="brand-mark" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2.5" y="2.5" width="19" height="19" rx="4.5" stroke="currentColor" stroke-width="1.8" />
+            <path d="M7.5 8.5h9M12 8.5v7.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" />
+          </svg>
+          <span class="brand-name">Tekon</span>
+        </a>
+      </div>
+
+      <nav class="view-switch" role="tablist" aria-label="工作台视图">
+        <button type="button" class="view-tab" role="tab" id="tab-console" aria-controls="view-console" aria-selected="true" data-view="console">主控台</button>
+        <button type="button" class="view-tab" role="tab" id="tab-nodes" aria-controls="view-nodes" aria-selected="false" data-view="nodes">节点状态</button>
+        <button type="button" class="view-tab" role="tab" id="tab-delivery" aria-controls="view-delivery" aria-selected="false" data-view="delivery">交付审阅</button>
+      </nav>
+
+      <div class="topbar-right">
+        <button type="button" class="theme-toggle" id="themeToggle" aria-label="切换浅色或深色主题">
+          <svg id="themeIcon" width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.6 5.6 0 1 0 7.1 7.1Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />
+          </svg>
+          <span class="theme-label" id="themeLabel">深色</span>
+        </button>
+      </div>
+    </header>
+
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+
+    <!-- Main Views -->
+    <div class="views-root">
+      <!-- View 1: 主控台 -->
+      <section class="view-panel active" id="view-console" role="tabpanel" aria-labelledby="tab-console">
+        <aside class="sidebar" id="taskSidebar" aria-label="项目与任务">
+          <div class="sidebar-project">
+            <label for="projectSelect" class="project-label">当前项目</label>
+            <select id="projectSelect" class="project-select">
+              <option value="tekon-core">tekon-core</option>
+              <option value="mobile-client">mobile-client</option>
+              <option value="docs-site">docs-site</option>
+            </select>
+          </div>
+          <div class="task-list" id="taskList" role="list"></div>
+        </aside>
+
+        <main class="console-main">
+          <div class="console-scroll">
+            <div class="console-inner">
+              <h1 class="page-title" id="taskTitle"></h1>
+              <p class="goal-summary" id="taskGoal"></p>
+
+              <div class="budget-strip">
+                <div class="budget-line tabular">
+                  <span class="budget-primary" id="budgetUsage"></span>
+                  <span id="budgetGuard"></span>
+                </div>
+                <div class="budget-track" aria-hidden="true">
+                  <div class="budget-fill" id="budgetFill" style="width: 15.5%"></div>
+                </div>
+              </div>
+
+              <div class="section-head">
+                <h2 class="section-title">执行步骤</h2>
+                <span class="section-meta tabular" id="stepSummary"></span>
+              </div>
+
+              <div class="step-list" id="stepList"></div>
+
+              <div class="gate-strip" id="gateStrip" hidden>
+                <p class="gate-copy" id="gateCopy"></p>
+                <div class="gate-actions" id="gateActions">
+                  <button type="button" class="btn-secondary" id="gateApproveBtn">批准继续</button>
+                  <button type="button" class="btn-link muted" id="gateDeferBtn">暂缓</button>
+                </div>
+              </div>
+
+              <div class="dialogue-log" id="dialogueLog" aria-live="polite"></div>
+            </div>
+          </div>
+
+          <form class="composer" id="composerForm">
+            <div class="composer-inner">
+              <textarea
+                id="composerInput"
+                class="composer-input"
+                rows="1"
+                placeholder="输入目标、补充约束，或调整后续步骤..."
+              ></textarea>
+              <div class="composer-foot">
+                <span class="composer-hint">主控只负责拆解与调度，最终合并与创建 PR 始终由人工确认</span>
+                <button type="submit" class="btn-primary">发送给主控</button>
+              </div>
+            </div>
+          </form>
+        </main>
+      </section>
+
+      <!-- View 2: 节点状态 -->
+      <section class="view-panel" id="view-nodes" role="tabpanel" aria-labelledby="tab-nodes">
+        <main class="page-scroll">
+          <div class="nodes-inner">
+            <h1 class="page-title">执行节点状态</h1>
+            <p class="goal-summary">查看本机与远端节点的登录态、负载与写入上限，异常时按需展开处置。</p>
+
+            <div class="table-wrap">
+              <table class="node-table">
+                <thead>
+                  <tr>
+                    <th scope="col">节点名称</th>
+                    <th scope="col">系统环境</th>
+                    <th scope="col">登录状态</th>
+                    <th scope="col">负载</th>
+                    <th scope="col">策略上限</th>
+                    <th scope="col">状态</th>
+                    <th scope="col">处置</th>
+                  </tr>
+                </thead>
+                <tbody id="nodesTbody"></tbody>
+              </table>
+            </div>
+
+            <div class="escape-panel" id="escapePanel" hidden></div>
+          </div>
+        </main>
+      </section>
+
+      <!-- View 3: 交付审阅 -->
+      <section class="view-panel" id="view-delivery" role="tabpanel" aria-labelledby="tab-delivery">
+        <div class="delivery-shell">
+          <div class="delivery-header">
+            <div class="delivery-inner">
+              <h1 class="page-title">交付审阅</h1>
+              <p class="goal-summary">远端增量改动已由控制中心完成文件范围与凭据检查，确认后即可创建 PR。</p>
+              <div class="delivery-meta tabular">
+                <span>目标分支 main</span>
+                <span>来源分支 tekon/worker-bundle-sync</span>
+                <span>3 个文件变更</span>
+                <span class="stat-add">+96</span>
+                <span class="stat-del">-14</span>
+                <span>自动检查已通过</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="delivery-body">
+            <div class="delivery-grid">
+              <aside class="file-list-pane" aria-label="变更文件列表">
+                <h2 class="file-list-title">变更文件</h2>
+                <div class="file-list" id="fileList"></div>
+              </aside>
+
+              <main class="diff-pane" aria-label="代码差异预览">
+                <div class="diff-head">
+                  <span class="diff-file-name" id="diffFileName"></span>
+                  <span class="diff-note" id="diffFileNote"></span>
+                </div>
+                <div class="diff-code">
+                  <table class="diff-table" id="diffTable"></table>
+                </div>
+              </main>
+            </div>
+          </div>
+
+          <footer class="delivery-footer">
+            <div class="delivery-footer-inner">
+              <span class="delivery-policy" id="deliveryPolicy">PR 仅在你批准后由控制中心创建。</span>
+              <div class="delivery-action-group">
+                <button type="button" class="btn-primary" id="createPrBtn">人工批准后创建 PR</button>
+              </div>
+            </div>
+          </footer>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      const TASKS = [
+        {
+          id: "t1",
+          project: "tekon-core",
+          title: "补齐远端节点代码回传与校验",
+          shortStatus: "执行中 · 2/5",
+          updatedAt: "刚刚",
+          goal: "让远端节点完成修改后将增量改动回传至控制中心，核对文件范围与敏感凭据后再由你决定是否创建 PR。",
+          budgetUsage: "已用 12.4k / 80k tokens · $0.18",
+          budgetGuard: "自动重试 1 / 5 · 活跃并发 2 / 3",
+          budgetPercent: 15.5,
+          stepSummary: "已完成 2 步，进行中 1 步",
+          gate: {
+            pending: true,
+            copy: "需要人工确认：主控提议的新计划需要额外修改 packages/web，超出已批准范围，是否应用并继续？",
+            approvedCopy: "已批准继续：已将 packages/web 纳入本次允许改动范围，后续步骤将继续执行。"
+          },
+          steps: [
+            {
+              name: "梳理代码回传范围与检查规则",
+              location: "本机",
+              statusText: "已完成 · 1m 14s",
+              state: "done",
+              detail: "已确认只接受基于本次任务起点的新增改动，不会覆盖无关历史提交。"
+            },
+            {
+              name: "实现远端增量打包与回传接收",
+              location: "Mac mini",
+              statusText: "已完成 · 3m 42s",
+              state: "done",
+              detail: "增量改动已回传至控制中心，改动路径全部位于允许目录，凭据检查无异常。"
+            },
+            {
+              name: "执行跨平台集成测试与异常恢复",
+              location: "Linux GPU",
+              statusText: "进行中 · 14/18 项",
+              state: "running",
+              progress: 78,
+              detail: "已通过 14 项核心测试，主控发现需同步调整前端展示文件，超出原批准范围，等待确认。"
+            },
+            {
+              name: "独立审阅边界条件与权限隔离",
+              location: "本机",
+              statusText: "待上游完成",
+              state: "pending",
+              detail: "将在集成测试通过后启动独立审阅，重点复核异常回退与半成品接管路径。"
+            },
+            {
+              name: "整理变更摘要并等待人工建 PR",
+              location: "本机",
+              statusText: "等待确认",
+              state: "pending",
+              detail: "汇总最终变更与验证结论，进入交付审阅视图由你确认后创建 PR。"
+            }
+          ]
+        },
+        {
+          id: "t2",
+          project: "tekon-core",
+          title: "修复 iOS 模拟器截图路径超时",
+          shortStatus: "待审阅 · 可建 PR",
+          updatedAt: "24 分钟前",
+          goal: "排查 Mac mini 执行真机与模拟器截图时的临时目录等待超时，确保失败现场完整留存。",
+          budgetUsage: "已用 28.6k / 60k tokens · $0.41",
+          budgetGuard: "自动重试 0 / 4 · 活跃并发 0 / 2",
+          budgetPercent: 47.6,
+          stepSummary: "已完成 4 / 4 步",
+          gate: null,
+          steps: [
+            {
+              name: "复现模拟器截图等待阻塞",
+              location: "Mac mini",
+              statusText: "已完成 · 2m 05s",
+              state: "done",
+              detail: "确认并行截图命令共用同一临时输出路径导致锁等待。"
+            },
+            {
+              name: "为每次截图分配独立目录并加超时回收",
+              location: "Mac mini",
+              statusText: "已完成 · 4m 18s",
+              state: "done",
+              detail: "改为按任务步次隔离目录，并回传增量代码至控制中心。"
+            },
+            {
+              name: "回归验证模拟器截图与日志收集",
+              location: "Mac mini",
+              statusText: "已完成 · 2m 51s",
+              state: "done",
+              detail: "连续执行 10 次并发截图全部通过，平均耗时下降 42%。"
+            },
+            {
+              name: "独立审阅并生成交付清单",
+              location: "本机",
+              statusText: "已完成 · 1m 09s",
+              state: "done",
+              detail: "审阅通过，已准备交付审阅清单，可在交付审阅视图中确认创建 PR。"
+            }
+          ]
+        },
+        {
+          id: "t3",
+          project: "tekon-core",
+          title: "排查隔离环境凭据提示与降级",
+          shortStatus: "等待人工处理",
+          updatedAt: "1 小时前",
+          goal: "核对隔离环境缺少模型登录凭据时的错误提示，避免任务在远端静默失败。",
+          budgetUsage: "已用 6.2k / 40k tokens · $0.09",
+          budgetGuard: "自动重试 0 / 3 · 活跃并发 0 / 2",
+          budgetPercent: 15.5,
+          stepSummary: "已完成 1 步，暂停 1 步",
+          gate: {
+            pending: true,
+            copy: "节点提示：Linux GPU 上 Codex 登录已过期，建议前往节点状态页改派任务，或重新登录后恢复。",
+            approvedCopy: "已确认改派至 Mac mini，任务将在新节点上恢复执行。"
+          },
+          steps: [
+            {
+              name: "检查隔离环境启动前凭据预检提示",
+              location: "本机",
+              statusText: "已完成 · 52s",
+              state: "done",
+              detail: "确认执行前即明确提示当前环境不支持需联网认证的模型工具。"
+            },
+            {
+              name: "在远端节点验证登录失效提示",
+              location: "Linux GPU",
+              statusText: "已暂停 · 登录过期",
+              state: "warn",
+              detail: "心跳检测到节点登录状态失效，控制中心已暂停派发新步骤并保留现场。"
+            },
+            {
+              name: "补齐回归用例与用户说明",
+              location: "本机",
+              statusText: "待上游完成",
+              state: "pending",
+              detail: "待上游验证完成后更新对应说明。"
+            }
+          ]
+        }
+      ];
+
+      const NODES = [
+        {
+          id: "n-local",
+          name: "本机控制中心",
+          os: "macOS · arm64",
+          auth: "Claude / Codex 已登录",
+          authWarn: false,
+          load: "1 / 3 任务",
+          policy: "可写 · 独立分支",
+          status: "在线",
+          statusClass: "ok",
+          expanded: false,
+          autoRetryText: "近 24 小时运行正常，无需自动重试。",
+          failureLog: "暂无失败现场记录。",
+          hasPartialCode: false,
+          feedback: ""
+        },
+        {
+          id: "n-mac",
+          name: "Mac mini",
+          os: "macOS · arm64",
+          auth: "Claude / Codex 已登录",
+          authWarn: false,
+          load: "0 / 2 任务",
+          policy: "可写 · 隔离工作目录",
+          status: "在线",
+          statusClass: "ok",
+          expanded: false,
+          autoRetryText: "上一任务一次通过，未触发自动重试。",
+          failureLog: "暂无失败现场记录。",
+          hasPartialCode: false,
+          feedback: ""
+        },
+        {
+          id: "n-linux",
+          name: "Linux GPU",
+          os: "Ubuntu 24.04 · x86_64",
+          auth: "Codex 登录已过期",
+          authWarn: true,
+          load: "1 / 4 任务",
+          policy: "可写 · 宿主进程",
+          status: "需关注",
+          statusClass: "warn",
+          expanded: true,
+          autoRetryText: "登录已过期，不会自动重试，需在该节点重新登录后恢复。",
+          failureLog:
+            "时间: 2026-12-30 16:04:12\n" +
+            "步骤: 执行跨平台集成测试与异常恢复\n" +
+            "原因: 远端模型登录态已失效，已保留工作目录现场（有效期 24 小时）\n" +
+            "已产出改动: 2 个测试文件待确认，可安全拉回本机继续处理",
+          hasPartialCode: true,
+          logOpen: false,
+          feedback: ""
+        }
+      ];
+
+      const DIFF_FILES = [
+        {
+          path: "packages/core/src/worker/bundle-receive.ts",
+          add: 54,
+          del: 6,
+          note: "只改动了允许的文件，且基于本次任务的起点",
+          lines: [
+            { oldLn: "41", newLn: "41", type: "ctx", text: "export async function receiveWorkerChanges(input: ReceiveInput) {" },
+            { oldLn: "42", newLn: "", type: "del", text: "-  return { accepted: false, reason: 'not_implemented' };" },
+            { oldLn: "", newLn: "42", type: "add", text: "+  const baseCommit = await resolveTaskBaseCommit(input.taskId);" },
+            { oldLn: "", newLn: "43", type: "add", text: "+  const changedFiles = await inspectBundleChangedPaths(input.bundlePath, baseCommit);" },
+            { oldLn: "", newLn: "44", type: "add", text: "+  assertWithinWriteScope(changedFiles, input.allowedPaths);" },
+            { oldLn: "", newLn: "45", type: "add", text: "+  await scanChangedContentForSecrets(input.bundlePath);" },
+            { oldLn: "", newLn: "46", type: "add", text: "+  const targetRef = `tekon/${input.taskId}/${input.stepId}`;" },
+            { oldLn: "", newLn: "47", type: "add", text: "+  await fastForwardImport(input.bundlePath, targetRef);" },
+            { oldLn: "", newLn: "48", type: "add", text: "+  return { accepted: true, ref: targetRef, files: changedFiles };" },
+            { oldLn: "43", newLn: "49", type: "ctx", text: "}" }
+          ]
+        },
+        {
+          path: "packages/core/src/worker/write-scope-check.ts",
+          add: 28,
+          del: 4,
+          note: "在控制中心侧复核节点改动路径，拦截范围之外的修改",
+          lines: [
+            { oldLn: "18", newLn: "18", type: "ctx", text: "export function assertWithinWriteScope(paths: string[], allowed: string[]) {" },
+            { oldLn: "19", newLn: "", type: "del", text: "-  if (allowed.length === 0) return;" },
+            { oldLn: "", newLn: "19", type: "add", text: "+  if (allowed.length === 0) {" },
+            { oldLn: "", newLn: "20", type: "add", text: "+    throw new ScopeDeniedError('未声明允许写入目录，拒绝合入远端改动');" },
+            { oldLn: "", newLn: "21", type: "add", text: "+  }" },
+            { oldLn: "20", newLn: "22", type: "ctx", text: "  for (const filePath of paths) {" },
+            { oldLn: "", newLn: "23", type: "add", text: "+    if (hasParentTraversal(filePath) || !matchesAnyRule(filePath, allowed)) {" },
+            { oldLn: "", newLn: "24", type: "add", text: "+      throw new ScopeDeniedError(`超出允许写入范围: ${filePath}`);" },
+            { oldLn: "", newLn: "25", type: "add", text: "+    }" },
+            { oldLn: "21", newLn: "26", type: "ctx", text: "  }" },
+            { oldLn: "22", newLn: "27", type: "ctx", text: "}" }
+          ]
+        },
+        {
+          path: "packages/core/src/worker/heartbeat-auth.ts",
+          add: 14,
+          del: 4,
+          note: "心跳同时上报各工具登录态，避免向已登出节点派发任务",
+          lines: [
+            { oldLn: "72", newLn: "72", type: "ctx", text: "export async function collectNodeHealth(): Promise<NodeHealth> {" },
+            { oldLn: "73", newLn: "", type: "del", text: "-  const tools = await detectInstalledVersions();" },
+            { oldLn: "", newLn: "73", type: "add", text: "+  const tools = await detectInstalledAndSignedInTools();" },
+            { oldLn: "", newLn: "74", type: "add", text: "+  const expired = tools.filter((item) => item.installed && !item.signedIn);" },
+            { oldLn: "74", newLn: "75", type: "ctx", text: "  return {" },
+            { oldLn: "75", newLn: "76", type: "ctx", text: "    tools," },
+            { oldLn: "", newLn: "77", type: "add", text: "+    needsAttention: expired.length > 0," },
+            { oldLn: "76", newLn: "78", type: "ctx", text: "    activeTasks: runningCount()" },
+            { oldLn: "77", newLn: "79", type: "ctx", text: "  };" },
+            { oldLn: "78", newLn: "80", type: "ctx", text: "}" }
+          ]
+        }
+      ];
+
+      let activeTaskId = "t1";
+      let activeFileIndex = 0;
+      let expandedSteps = new Set([2]);
+      let prCreated = false;
+      const dialogueByTask = { t1: [], t2: [], t3: [] };
+
+      const rootEl = document.documentElement;
+      const themeToggle = document.getElementById("themeToggle");
+      const themeLabel = document.getElementById("themeLabel");
+      const themeIcon = document.getElementById("themeIcon");
+      const menuToggle = document.getElementById("menuToggle");
+      const sidebar = document.getElementById("taskSidebar");
+      const drawerBackdrop = document.getElementById("drawerBackdrop");
+
+      function applyTheme(theme) {
+        rootEl.setAttribute("data-theme", theme);
+        const isDark = theme === "dark";
+        themeLabel.textContent = isDark ? "浅色" : "深色";
+        themeIcon.innerHTML = isDark
+          ? '<circle cx="8" cy="8" r="3.2" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.8v1.4M8 12.8v1.4M1.8 8h1.4M12.8 8h1.4M3.6 3.6l1 1M11.4 11.4l1 1M12.4 3.6l-1 1M4.6 11.4l-1 1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>'
+          : '<path d="M13.2 9.9A5.5 5.5 0 0 1 6.1 2.8a5.6 5.6 0 1 0 7.1 7.1Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>';
+      }
+
+      themeToggle.addEventListener("click", function () {
+        const next = rootEl.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        applyTheme(next);
+      });
+
+      function setDrawerOpen(open) {
+        sidebar.classList.toggle("open", open);
+        drawerBackdrop.classList.toggle("open", open);
+        menuToggle.setAttribute("aria-expanded", String(open));
+      }
+
+      menuToggle.addEventListener("click", function () {
+        setDrawerOpen(!sidebar.classList.contains("open"));
+      });
+      drawerBackdrop.addEventListener("click", function () {
+        setDrawerOpen(false);
+      });
+
+      function switchView(viewName) {
+        document.querySelectorAll(".view-tab").forEach(function (tab) {
+          const selected = tab.getAttribute("data-view") === viewName;
+          tab.setAttribute("aria-selected", String(selected));
+        });
+        document.querySelectorAll(".view-panel").forEach(function (panel) {
+          panel.classList.toggle("active", panel.id === "view-" + viewName);
+        });
+        menuToggle.classList.toggle("visible", viewName === "console");
+        setDrawerOpen(false);
+      }
+
+      document.querySelectorAll(".view-tab").forEach(function (tab) {
+        tab.addEventListener("click", function () {
+          switchView(tab.getAttribute("data-view"));
+        });
+      });
+
+      document.getElementById("brandHome").addEventListener("click", function (e) {
+        e.preventDefault();
+        switchView("console");
+      });
+
+      function stepIconSvg(state) {
+        if (state === "done") {
+          return '<svg class="step-icon done" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.2 8.4l3 3 6.6-6.6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+        }
+        if (state === "running") {
+          return '<svg class="step-icon running" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.6" stroke-dasharray="22 12"/><circle cx="8" cy="8" r="2" fill="currentColor"/></svg>';
+        }
+        if (state === "warn") {
+          return '<svg class="step-icon warn" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 4.2v4.4M8 11.4v.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.4"/></svg>';
+        }
+        return '<svg class="step-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="5.2" stroke="currentColor" stroke-width="1.4"/></svg>';
+      }
+
+      function renderTaskList() {
+        const listEl = document.getElementById("taskList");
+        listEl.innerHTML = TASKS.map(function (t) {
+          const activeClass = t.id === activeTaskId ? " active" : "";
+          return (
+            '<button type="button" class="task-row' + activeClass + '" data-task-id="' + t.id + '">' +
+              '<span class="task-row-title">' + escapeHtml(t.title) + "</span>" +
+              '<span class="task-row-meta tabular"><span>' + escapeHtml(t.shortStatus) + "</span><span>" + escapeHtml(t.updatedAt) + "</span></span>" +
+            "</button>"
+          );
+        }).join("");
+
+        listEl.querySelectorAll(".task-row").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            activeTaskId = btn.getAttribute("data-task-id");
+            expandedSteps = new Set();
+            renderTaskList();
+            renderActiveTask();
+            setDrawerOpen(false);
+          });
+        });
+      }
+
+      function renderActiveTask() {
+        const task = TASKS.find(function (t) { return t.id === activeTaskId; }) || TASKS[0];
+        document.getElementById("taskTitle").textContent = task.title;
+        document.getElementById("taskGoal").textContent = task.goal;
+        document.getElementById("budgetUsage").textContent = task.budgetUsage;
+        document.getElementById("budgetGuard").textContent = task.budgetGuard;
+        document.getElementById("budgetFill").style.width = task.budgetPercent + "%";
+        document.getElementById("stepSummary").textContent = task.stepSummary;
+
+        const stepListEl = document.getElementById("stepList");
+        stepListEl.innerHTML = task.steps.map(function (s, idx) {
+          const expanded = expandedSteps.has(idx);
+          const progressHtml = typeof s.progress === "number"
+            ? '<div class="step-progress-bar" aria-hidden="true"><div class="step-progress-fill" style="width:' + s.progress + '%"></div></div>'
+            : "";
+          return (
+            '<div class="step-item' + (expanded ? " expanded" : "") + '">' +
+              '<button type="button" class="step-trigger" data-step-index="' + idx + '" aria-expanded="' + String(expanded) + '">' +
+                '<span class="step-name-cell">' + stepIconSvg(s.state) + '<span class="step-name">' + escapeHtml(s.name) + "</span></span>" +
+                '<span class="step-loc">' + escapeHtml(s.location) + "</span>" +
+                '<span class="step-status tabular ' + s.state + '">' + escapeHtml(s.statusText) + "</span>" +
+              "</button>" +
+              '<div class="step-detail">' + escapeHtml(s.detail) + progressHtml + "</div>" +
+            "</div>"
+          );
+        }).join("");
+
+        stepListEl.querySelectorAll(".step-trigger").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            const idx = Number(btn.getAttribute("data-step-index"));
+            if (expandedSteps.has(idx)) {
+              expandedSteps.delete(idx);
+            } else {
+              expandedSteps.add(idx);
+            }
+            renderActiveTask();
+          });
+        });
+
+        const gateStrip = document.getElementById("gateStrip");
+        const gateCopy = document.getElementById("gateCopy");
+        const gateActions = document.getElementById("gateActions");
+        if (task.gate) {
+          gateStrip.hidden = false;
+          gateStrip.classList.toggle("resolved", !task.gate.pending);
+          gateCopy.textContent = task.gate.pending ? task.gate.copy : task.gate.approvedCopy;
+          gateActions.hidden = !task.gate.pending;
+        } else {
+          gateStrip.hidden = true;
+        }
+
+        const logEl = document.getElementById("dialogueLog");
+        const entries = dialogueByTask[task.id] || [];
+        logEl.innerHTML = entries.map(function (item) {
+          return (
+            '<div class="dialogue-item">' +
+              '<div class="dialogue-role">' + escapeHtml(item.role) + "</div>" +
+              '<p class="dialogue-text">' + escapeHtml(item.text) + "</p>" +
+            "</div>"
+          );
+        }).join("");
+      }
+
+      document.getElementById("gateApproveBtn").addEventListener("click", function () {
+        const task = TASKS.find(function (t) { return t.id === activeTaskId; });
+        if (task && task.gate) {
+          task.gate.pending = false;
+          renderActiveTask();
+        }
+      });
+
+      document.getElementById("gateDeferBtn").addEventListener("click", function () {
+        const task = TASKS.find(function (t) { return t.id === activeTaskId; });
+        if (task && task.gate) {
+          task.gate.copy = "已暂缓处理：当前步骤保持等待状态，稍后可随时恢复或改派。";
+          renderActiveTask();
+        }
+      });
+
+      document.getElementById("composerForm").addEventListener("submit", function (e) {
+        e.preventDefault();
+        const input = document.getElementById("composerInput");
+        const text = input.value.trim();
+        if (!text) return;
+        const entries = dialogueByTask[activeTaskId] || (dialogueByTask[activeTaskId] = []);
+        entries.push({ role: "你", text: text });
+        entries.push({
+          role: "主控",
+          text: "已记录补充要求，将在当前步骤边界按冻结范围应用，不会越权扩大写入目录或自动创建 PR。"
+        });
+        input.value = "";
+        renderActiveTask();
+      });
+
+      let activeNodeId = "n-linux";
+
+      function renderNodes() {
+        const tbody = document.getElementById("nodesTbody");
+        const escapePanel = document.getElementById("escapePanel");
+
+        tbody.innerHTML = NODES.map(function (n) {
+          const isSelected = n.id === activeNodeId;
+          const authClass = n.authWarn ? "cell-warn" : "cell-muted";
+          const toggleLabel = isSelected ? "收起" : "展开";
+          return (
+            '<tr class="' + (isSelected ? "selected" : "") + '">' +
+              '<td data-col="name" class="node-name">' + escapeHtml(n.name) + "</td>" +
+              '<td data-col="os" class="cell-muted">' + escapeHtml(n.os) + "</td>" +
+              '<td data-col="auth" class="' + authClass + '">' + escapeHtml(n.auth) + "</td>" +
+              '<td data-col="load" class="tabular">' + escapeHtml(n.load) + "</td>" +
+              '<td data-col="policy" class="cell-muted">' + escapeHtml(n.policy) + "</td>" +
+              '<td data-col="status"><span class="status-cell ' + n.statusClass + '">' + escapeHtml(n.status) + "</span></td>" +
+              '<td data-col="action"><button type="button" class="btn-link" data-node-toggle="' + n.id + '">' + toggleLabel + "</button></td>" +
+            "</tr>"
+          );
+        }).join("");
+
+        const activeNode = NODES.find(function (n) { return n.id === activeNodeId; });
+        if (!activeNode) {
+          escapePanel.hidden = true;
+          escapePanel.innerHTML = "";
+        } else {
+          const logOpenClass = activeNode.logOpen ? " open" : "";
+          const reassignBtn = activeNode.authWarn
+            ? '<button type="button" class="btn-primary" data-node-action="reassign" data-node-id="' + activeNode.id + '">改派</button>'
+            : '<button type="button" class="btn-secondary" data-node-action="reassign" data-node-id="' + activeNode.id + '">改派</button>';
+          const pullButton = !activeNode.authWarn && activeNode.hasPartialCode
+            ? '<button type="button" class="btn-primary" data-node-action="pull" data-node-id="' + activeNode.id + '">拉回半成品代码</button>'
+            : '<button type="button" class="btn-secondary" data-node-action="pull" data-node-id="' + activeNode.id + '">拉回半成品代码</button>';
+
+          escapePanel.hidden = false;
+          escapePanel.innerHTML =
+            '<h2 class="escape-heading">' + escapeHtml(activeNode.name) + " · 异常处置与接管</h2>" +
+            '<div class="escape-list">' +
+              '<div class="escape-item">' +
+                '<div class="escape-info"><div class="escape-label">自动重试状态</div><p class="escape-desc">' + escapeHtml(activeNode.autoRetryText) + "</p></div>" +
+              "</div>" +
+              '<div class="escape-item">' +
+                '<div class="escape-info"><div class="escape-label">排空与改派</div><p class="escape-desc">停止向该节点派发新任务，或将等待中的步骤改派至其他在线节点。</p></div>' +
+                '<div class="escape-actions">' +
+                  '<button type="button" class="btn-secondary" data-node-action="drain" data-node-id="' + activeNode.id + '">排空</button>' +
+                  reassignBtn +
+                "</div>" +
+              "</div>" +
+              '<div class="escape-item">' +
+                '<div class="escape-info"><div class="escape-label">失败现场</div><p class="escape-desc">查看该节点保留的脱敏故障摘要，确认是否为登录失效或环境阻塞。</p></div>' +
+                '<div class="escape-actions">' +
+                  '<button type="button" class="btn-link" data-node-action="inspect" data-node-id="' + activeNode.id + '">' + (activeNode.logOpen ? "隐藏失败现场" : "查看失败现场") + "</button>" +
+                "</div>" +
+              "</div>" +
+              '<pre class="failure-log' + logOpenClass + '">' + escapeHtml(activeNode.failureLog) + "</pre>" +
+              '<div class="escape-item">' +
+                '<div class="escape-info"><div class="escape-label">接管半成品代码</div><p class="escape-desc">将该节点上已产出的部分改动安全拉回本机控制中心继续完成。</p></div>' +
+                '<div class="escape-actions">' + pullButton + "</div>" +
+              "</div>" +
+            "</div>" +
+            '<div class="inline-feedback">' + escapeHtml(activeNode.feedback) + "</div>";
+        }
+
+        tbody.querySelectorAll("[data-node-toggle]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            const id = btn.getAttribute("data-node-toggle");
+            activeNodeId = activeNodeId === id ? null : id;
+            renderNodes();
+          });
+        });
+
+        escapePanel.querySelectorAll("[data-node-action]").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            const id = btn.getAttribute("data-node-id");
+            const action = btn.getAttribute("data-node-action");
+            const node = NODES.find(function (n) { return n.id === id; });
+            if (!node) return;
+            if (action === "drain") {
+              node.status = "已排空";
+              node.statusClass = "drained";
+              node.feedback = "已将 " + node.name + " 设为排空状态，不再派发新步骤。";
+            } else if (action === "reassign") {
+              node.feedback = "已将等待中的步骤改派至 Mac mini，并保留原任务预算上限。";
+            } else if (action === "inspect") {
+              node.logOpen = !node.logOpen;
+            } else if (action === "pull") {
+              node.feedback = "已从 " + node.name + " 拉回半成品改动至本机隔离分支，可在交付审阅或本机继续处理。";
+            }
+            renderNodes();
+          });
+        });
+      }
+
+      function renderDelivery() {
+        const listEl = document.getElementById("fileList");
+        listEl.innerHTML = DIFF_FILES.map(function (f, idx) {
+          const activeClass = idx === activeFileIndex ? " active" : "";
+          const shortName = f.path.split("/").slice(-2).join("/");
+          return (
+            '<button type="button" class="file-btn' + activeClass + '" data-file-index="' + idx + '">' +
+              '<span class="file-path">' + escapeHtml(shortName) + "</span>" +
+              '<span class="file-stats tabular"><span>已校验</span><span><span class="stat-add">+' + f.add + '</span><span class="stat-del">-' + f.del + "</span></span></span>" +
+            "</button>"
+          );
+        }).join("");
+
+        listEl.querySelectorAll(".file-btn").forEach(function (btn) {
+          btn.addEventListener("click", function () {
+            activeFileIndex = Number(btn.getAttribute("data-file-index"));
+            renderDelivery();
+          });
+        });
+
+        const file = DIFF_FILES[activeFileIndex] || DIFF_FILES[0];
+        document.getElementById("diffFileName").textContent = file.path;
+        document.getElementById("diffFileNote").textContent = file.note;
+        document.getElementById("diffTable").innerHTML = file.lines.map(function (l) {
+          return (
+            '<tr class="diff-line-' + l.type + '">' +
+              '<td class="diff-ln tabular">' + escapeHtml(l.oldLn) + "</td>" +
+              '<td class="diff-ln tabular">' + escapeHtml(l.newLn) + "</td>" +
+              "<td>" + escapeHtml(l.text) + "</td>" +
+            "</tr>"
+          );
+        }).join("");
+      }
+
+      document.getElementById("createPrBtn").addEventListener("click", function () {
+        if (prCreated) return;
+        prCreated = true;
+        const btn = document.getElementById("createPrBtn");
+        const policy = document.getElementById("deliveryPolicy");
+        btn.textContent = "已批准并创建 PR #142";
+        btn.disabled = true;
+        policy.textContent = "PR #142 已由控制中心按本人确认创建，目标分支 main，全部检查与审计记录已关联。";
+      });
+
+      function escapeHtml(str) {
+        return String(str)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      // Allow URL query parameters for deterministic screenshot inspection
+      const params = new URLSearchParams(window.location.search);
+      const qTheme = params.get("theme");
+      if (qTheme === "dark" || qTheme === "light") {
+        applyTheme(qTheme);
+      } else {
+        applyTheme("light");
+      }
+
+      renderTaskList();
+      renderActiveTask();
+      renderNodes();
+      renderDelivery();
+
+      const qView = params.get("view");
+      if (qView === "nodes" || qView === "delivery" || qView === "console") {
+        switchView(qView);
+      }
+    })();
+  </script>
+</body>
+</html>
