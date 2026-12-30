@@ -1170,14 +1170,16 @@ describe('M3 Core: Strong Container Sandbox', () => {
     expect(runningApple.runtimes.find((r) => r.kind === 'container')?.version).toBe('1.8.0');
 
     // Preflight returns structured honest report and fails closed deterministically when no runtime is available
-    const preflight = detectContainerRuntimes();
+    const missingProbe = () => {
+      throw new Error('not found');
+    };
+    const preflight = detectContainerRuntimes(missingProbe);
+    expect(preflight.available).toBe(false);
     expect(preflight.runtimes.map((r) => r.kind)).toEqual(['docker', 'podman', 'container']);
-    expect(() =>
-      resolveContainerRuntimeOrThrow('auto', () => {
-        throw new Error('not found');
-      }),
-    ).toThrow(/CONTAINER_RUNTIME_UNAVAILABLE/);
-  });
+    expect(() => resolveContainerRuntimeOrThrow('auto', missingProbe)).toThrow(
+      /CONTAINER_RUNTIME_UNAVAILABLE/,
+    );
+  }, 15_000);
 
   it('MF-1: executes production worker jobs inside container sandbox for both writable & read-only modes without downgrading', async () => {
     const dir = makeTmp('tekon-m3-wexec-container-');
