@@ -1,5 +1,16 @@
 # 变更日志
 
+## 0.47.2 — 2026-12-30
+
+- **飞书独立 Profile 隔离（`lark-cli --profile`）、网关生命周期加固与真机双向实测验收**：
+  - **多机器人 Profile 隔离与 CLI / Hub 透传**：新增 `assertSafeLarkProfile`、`resolveLarkProfile` 与 `assertSafeLarkTarget`，在 `probeLarkCliStatus`、`LarkCliImAdapter`（事件消费、文本/卡片发送与回复、Card 2.0 回调更新）、`tekon im status|send-test --profile <name>` 及 `tekon ui --im-lark-profile <name>` / `TEKON_LARK_PROFILE` 全链路透传 `--profile`，使 Tekon 可在独立飞书机器人应用与独立 Event Bus 上运行，零干扰宿主机原有默认 `lark-cli` 助手；发送目标按 `ou_` 自动选择 `--user-id`、其余选 `--chat-id`，统一拒绝前导 `-`、空白及控制字符（并在 Hub 侧将非法 `TEKON_LARK_PROFILE` 隔离在 IM 诊断路径，不阻塞未启用 IM 的 Hub 启动）。
+  - **冷启动防竞态与严苛生命周期状态机**：
+    - `LarkCliImAdapter.start()` 改为顺序启动：先启动 `im.message.receive_v1` 并等待其严格就绪后再启动 `card.action.trigger`，彻底消除 `lark-cli` 独立 Event Bus 冷启动双消费者竞态退出（`code=3`）。
+    - `isLarkConsumerReadyStderrLine` 收紧为纯 ASCII 整行白名单语法（仅允许已知日志前缀、成对引号与安全元数据键，拒绝 `[event] started bus daemon`、`listening`、`ready=false`、`ready check started`、`[status=waiting] ready` 等误导日志）；stdout 仅在成功解析有效非错误事件后作为就绪证明，启动期事件进入有界缓冲（上限 128），启动失败即刻丢弃且零延迟业务副作用。
+    - 同时监听子进程 `exit` 与 `close`（防继承 stdio 延迟掩盖崩溃）、按 `startGeneration` 严格隔离启动任务与在途处理器集合，`stop()` 同步将自身 teardown 注册入 `pendingTeardowns` 以确保并发 `stop()` 与崩溃后关闭均完整等待历史代处理器结束且绝不污染新一代 `lastError`。
+  - **认证探活精准诊断与安全降级**：`probeLarkCliStatus` 默认调用 `auth status --json --verify` 解析 `appId`、`appName` 与 camelCase `identities.bot.openId`，仅依据进程启动 `err.code === 'ENOENT'` 判定未安装；仅在无结构化失败响应、无认证/凭证/其他旗标错误且确为精确 `--verify` 不支持或严格传输/DNS 离线错误时才降级为本地 `auth status --json`；同步修正手册 §13.9 飞书命令参数示例。
+  - **真实飞书机器人联调与独立审阅归档**：在隔离 `lark-cli` Profile `tekon`（飞书应用「糖糕」`cli_aa43610b9cb81cc1`、独立 Event Bus）上完成真机端到端双向闭环（未绑定拦截 `hub.im.unauthorized` → 活体绑定 → `/list` → `/run 飞书双向联调测试` 创建 `run_06d24e17-ac9` 并推送 Card 2.0 交互卡片 → 飞书客户端点击「确认执行计划」按钮触发 `card.action.trigger` 与 `hub.im.blueprint_confirmed` 驱动任务进入执行，全程 `lastError: null` 且默认助手零受影响）；经 Codex (`gpt-6.3-astra`) 7 轮独立对抗复审清零至 **`APPROVE / Must Fix: 0`**，完整证据归档于 [v0.47.2 真实飞书机器人隔离联调验收归档](docs/reviews/2026-12-30-v0.47.2-lark-live-acceptance.md)。
+
 ## 0.47.1 — 2026-12-30
 
 - **真实跨 OS 物理机、双容器运行时（Apple `container` 1.8.0 + Linux Docker 29.7.2）与双 ACP 服务端（`agy acp` + `traex acp`）实测补强**：

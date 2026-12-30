@@ -15,25 +15,166 @@ export interface LarkCliStatusSnapshot {
   botReady: boolean;
   userReady: boolean;
   brand?: string;
+  profile?: string;
+  appId?: string;
+  appName?: string;
   botOpenId?: string;
   error?: string;
 }
 
+const SAFE_LARK_PROFILE_RE = /^[A-Za-z0-9._-]{1,64}$/u;
+const CONTROL_CHARS_TEST_RE = /[\x00-\x1f\x7f]/u;
+const CONTROL_CHARS_REPLACE_RE = /[\x00-\x1f\x7f]/gu;
+
+function sanitizeDiagnosticValue(raw: string): string {
+  return raw.replace(CONTROL_CHARS_REPLACE_RE, '?').slice(0, 80);
+}
+
+export function assertSafeLarkProfile(profile?: string): string | undefined {
+  if (profile === undefined) return undefined;
+  if (CONTROL_CHARS_TEST_RE.test(profile)) {
+    throw new Error(
+      `LARK_INVALID_PROFILE: 非法的 lark-cli profile 名称 '${sanitizeDiagnosticValue(profile)}'。`,
+    );
+  }
+  const trimmed = profile.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('-') || !SAFE_LARK_PROFILE_RE.test(trimmed)) {
+    throw new Error(
+      `LARK_INVALID_PROFILE: 非法的 lark-cli profile 名称 '${sanitizeDiagnosticValue(profile)}'。`,
+    );
+  }
+  return trimmed;
+}
+
+export function resolveLarkProfile(
+  explicitProfile?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  if (explicitProfile !== undefined) {
+    return assertSafeLarkProfile(explicitProfile);
+  }
+  return assertSafeLarkProfile(env.TEKON_LARK_PROFILE);
+}
+
+export function assertSafeLarkTarget(target: string, label = '飞书发送目标'): string {
+  if (CONTROL_CHARS_TEST_RE.test(target)) {
+    throw new Error(`LARK_INVALID_TARGET: 非法的${label} '${sanitizeDiagnosticValue(target)}'。`);
+  }
+  const trimmed = target.trim();
+  if (!trimmed || trimmed.startsWith('-') || /\s/u.test(trimmed)) {
+    throw new Error(`LARK_INVALID_TARGET: 非法的${label} '${sanitizeDiagnosticValue(target)}'。`);
+  }
+  return trimmed;
+}
+
+function resolveLarkSendTargetArgs(
+  chatId: string,
+  replyToMessageId?: string,
+): { isReply: boolean; targetArgs: string[] } {
+  const safeChatId = assertSafeLarkTarget(chatId, '飞书发送目标');
+  if (replyToMessageId !== undefined && replyToMessageId !== '') {
+    const safeReplyId = assertSafeLarkTarget(replyToMessageId, '飞书回复消息 ID');
+    return { isReply: true, targetArgs: ['--message-id', safeReplyId] };
+  }
+  const targetFlag = safeChatId.startsWith('ou_') ? '--user-id' : '--chat-id';
+  return { isReply: false, targetArgs: [targetFlag, safeChatId] };
+}
+
+// MF-01-R4 / MF-02-R5: Strict ASCII whole-line allowlist — known log prefix only, paired quotes, known metadata keys only!
+const SAFE_READY_PREFIX = String.raw`(?:(?:\[(?:event|lark|bus|ws|info)\][ \t]*)?(?:event[ \t]+)?)`;
+const SAFE_READY_META_TOKEN = String.raw`(?:(?:event_key|event|profile|app_id|bus_pid|pid|sub|as|mode)=[A-Za-z0-9_.:/-]+)`;
+const READY_WORD_LINE_RE = new RegExp(
+  `^[ \\t]*${SAFE_READY_PREFIX}(?:ready|connected|subscribed)(?:[ \\t]+${SAFE_READY_META_TOKEN})*[ \\t]*$`,
+  'i',
+);
+const READY_STATUS_LINE_RE = new RegExp(
+  `^[ \\t]*${SAFE_READY_PREFIX}(?:status|state)[ \\t]*[:=][ \\t]*(?:ready|connected|subscribed|"(?:ready|connected|subscribed)"|'(?:ready|connected|subscribed)')(?:[ \\t]+${SAFE_READY_META_TOKEN})*[ \\t]*$`,
+  'i',
+);
+
+export function isLarkConsumerReadyStderrLine(line: string): boolean {
+  return READY_WORD_LINE_RE.test(line) || READY_STATUS_LINE_RE.test(line);
+}
+
+function withLarkProfileArgs(args: string[], profile?: string): string[] {
+  const safe = assertSafeLarkProfile(profile);
+  return safe ? ['--profile', safe, ...args] : args;
+}
+
+const ANY_CLI_FLAG_ERROR_LINE_RE =
+  /(?:(?:unknown|unrecognized|invalid|unexpected|unsupported)\s+(?:flag|option|argument)|flag\s+provided\s+but\s+not\s+defined|flag\s+needs\s+an?\s+argument|missing\s+argument\s+for\s+(?:flag|option))/iu;
+// Case-sensitive on `--verify` so `--VERIFY` or any other flag is NEVER accepted as a `--verify` mismatch!
+const EXACT_VERIFY_UNSUPPORTED_LINE_RE =
+  /^(?:(?:[Ee]rror|[Ff]atal)\s*:\s*)?(?:(?:[Uu]nknown|[Uu]nrecognized)\s+(?:[Ff]lag|[Oo]ption|[Aa]rgument)\s*:?\s*(?:--verify|"--verify"|'--verify'|`--verify`)|[Ff]lag provided but not defined:\s*--verify)[ \t.,;)]*$/;
+
+function shouldFallbackVerifyToLocalStatus(res: {
+  ok: boolean;
+  notInstalled: boolean;
+  timedOut: boolean;
+  stderr: string;
+  parsed?: Record<string, unknown>;
+}): boolean {
+  if (res.ok || res.notInstalled) return false;
+  // MF-01-R5: NEVER fall back if `lark-cli --verify` returned ANY structured JSON object on failure!
+  if (res.parsed !== undefined) {
+    return false;
+  }
+  if (
+    /\b(auth(?:entication|orization)?\s+failed|invalid_app_secret|invalid_token|invalid_secret|invalid_credentials|invalid_grant|token_expired|invalid\s+(?:secret|credential|credentials|token|app_id|app_secret)|unauthorized|forbidden|unrecognized\s+credentials|credentials?\s+(?:revoked|expired|invalid|missing|rejected)|token\s+(?:revoked|expired|invalid)|revoked|expired|app_secret|401|403)\b/iu.test(
+      res.stderr,
+    )
+  ) {
+    return false;
+  }
+  // MF-01-R6: Flag/argument errors ALWAYS take precedence over timeout/network fallback!
+  // Only fall back if EVERY flag-error line is an exact case-sensitive `--verify` unsupported error.
+  const flagErrorLines = res.stderr
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => ANY_CLI_FLAG_ERROR_LINE_RE.test(line));
+  if (flagErrorLines.length > 0) {
+    return flagErrorLines.every((line) => EXACT_VERIFY_UNSUPPORTED_LINE_RE.test(line));
+  }
+  if (res.timedOut) return true;
+  // Strict transport / DNS / offline connectivity errors only
+  return /\b(ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|network\s+(?:is\s+)?unreachable|no\s+such\s+host|dial\s+tcp\b|connection\s+refused|i\/o\s+timeout|context\s+deadline\s+exceeded)\b/iu.test(
+    res.stderr,
+  );
+}
+
 function runLarkCli(
   args: string[],
-  options: { bin?: string; timeoutMs?: number } = {},
-): Promise<{ ok: boolean; stdout: string; stderr: string; parsed?: Record<string, unknown> }> {
+  options: { bin?: string; profile?: string; timeoutMs?: number } = {},
+): Promise<{
+  ok: boolean;
+  notInstalled: boolean;
+  timedOut: boolean;
+  stdout: string;
+  stderr: string;
+  parsed?: Record<string, unknown>;
+}> {
   const bin = options.bin ?? 'lark-cli';
+  const finalArgs = withLarkProfileArgs(args, options.profile);
   return new Promise((resolve) => {
     execFile(
       bin,
-      args,
+      finalArgs,
       {
         encoding: 'utf8',
         timeout: options.timeoutMs ?? 15_000,
         maxBuffer: 4 * 1024 * 1024,
+        env: {
+          ...process.env,
+          LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+          LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
+        },
       },
       (err, stdout, stderr) => {
+        const execErr = err as (NodeJS.ErrnoException & { killed?: boolean; signal?: string }) | null;
+        // SF-03: Only treat process-spawn ENOENT as binary not installed (never stderr text!)
+        const notInstalled = execErr?.code === 'ENOENT';
+        const timedOut = Boolean(execErr?.killed || execErr?.code === 'ETIMEDOUT');
         let parsed: Record<string, unknown> | undefined;
         try {
           const val: unknown = JSON.parse(stdout);
@@ -46,7 +187,7 @@ function runLarkCli(
         }
         // Per lark-shared contract: judge success by exit code 0, structured JSON object, and `ok !== false`!
         const ok = !err && parsed !== undefined && parsed.ok !== false;
-        resolve({ ok, stdout, stderr, parsed });
+        resolve({ ok, notInstalled, timedOut, stdout, stderr, parsed });
       },
     );
   });
@@ -54,36 +195,81 @@ function runLarkCli(
 
 /**
  * Checks local `lark-cli` availability and bot/user readiness without exposing secrets or raw stderr.
+ * Supports optional isolated `profile` (`--profile <name>` or `TEKON_LARK_PROFILE`).
  */
-export async function probeLarkCliStatus(bin = 'lark-cli'): Promise<LarkCliStatusSnapshot> {
-  const res = await runLarkCli(['auth', 'status'], { bin, timeoutMs: 10_000 });
-  if (!res.ok || !res.parsed) {
+export async function probeLarkCliStatus(
+  binOrOptions: string | { bin?: string; profile?: string } = 'lark-cli',
+): Promise<LarkCliStatusSnapshot> {
+  const bin = typeof binOrOptions === 'string' ? binOrOptions : (binOrOptions.bin ?? 'lark-cli');
+  const explicitProfile = typeof binOrOptions === 'string' ? undefined : binOrOptions.profile;
+  let profile: string | undefined;
+  try {
+    profile = resolveLarkProfile(explicitProfile);
+  } catch (err) {
     return {
-      installed: !/ENOENT/u.test(res.stderr),
+      installed: false,
       botReady: false,
       userReady: false,
-      error: /ENOENT/u.test(res.stderr) ? 'lark-cli 未安装' : 'lark-cli 认证状态不可用',
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+  let res = await runLarkCli(['auth', 'status', '--json', '--verify'], {
+    bin,
+    profile,
+    timeoutMs: 10_000,
+  });
+  // SF-05: Only fall back to local `auth status --json` on offline/network errors or unsupported `--verify` flag
+  // (never mask explicit credential/auth failures or malformed responses).
+  if (shouldFallbackVerifyToLocalStatus(res)) {
+    const localRes = await runLarkCli(['auth', 'status', '--json'], {
+      bin,
+      profile,
+      timeoutMs: 10_000,
+    });
+    if (localRes.ok && localRes.parsed) {
+      res = localRes;
+    }
+  }
+  if (!res.ok || !res.parsed) {
+    return {
+      installed: !res.notInstalled,
+      botReady: false,
+      userReady: false,
+      ...(profile ? { profile } : {}),
+      error: res.notInstalled ? 'lark-cli 未安装' : 'lark-cli 认证状态不可用',
     };
   }
   const identities = res.parsed.identities as
     | {
-        bot?: { available?: boolean; status?: string; open_id?: string; id?: string };
+        bot?: {
+          available?: boolean;
+          status?: string;
+          openId?: string;
+          open_id?: string;
+          id?: string;
+          appName?: string;
+        };
         user?: { available?: boolean };
       }
     | undefined;
   const botOpenId =
-    typeof identities?.bot?.open_id === 'string' && identities.bot.open_id.trim()
-      ? identities.bot.open_id.trim()
-      : typeof identities?.bot?.id === 'string' && identities.bot.id.trim()
-        ? identities.bot.id.trim()
-        : typeof res.parsed.bot_open_id === 'string' && res.parsed.bot_open_id.trim()
-          ? res.parsed.bot_open_id.trim()
-          : undefined;
+    typeof identities?.bot?.openId === 'string' && identities.bot.openId.trim()
+      ? identities.bot.openId.trim()
+      : typeof identities?.bot?.open_id === 'string' && identities.bot.open_id.trim()
+        ? identities.bot.open_id.trim()
+        : typeof identities?.bot?.id === 'string' && identities.bot.id.trim()
+          ? identities.bot.id.trim()
+          : typeof res.parsed.bot_open_id === 'string' && res.parsed.bot_open_id.trim()
+            ? res.parsed.bot_open_id.trim()
+            : undefined;
   return {
     installed: true,
     botReady: Boolean(identities?.bot?.available || identities?.bot?.status === 'ready'),
     userReady: Boolean(identities?.user?.available),
     brand: typeof res.parsed.brand === 'string' ? res.parsed.brand : undefined,
+    ...(profile ? { profile } : {}),
+    appId: typeof res.parsed.appId === 'string' ? res.parsed.appId : undefined,
+    appName: typeof identities?.bot?.appName === 'string' ? identities.bot.appName : undefined,
     botOpenId,
   };
 }
@@ -281,6 +467,7 @@ export class LarkCliImAdapter implements ImChannelAdapter {
   readonly isOutboundOnly = true as const;
 
   private readonly bin: string;
+  private readonly profile: string | undefined;
   private readonly readyTimeoutMs: number;
   private configuredBotOpenId: string | undefined;
   private running = false;
@@ -290,12 +477,16 @@ export class LarkCliImAdapter implements ImChannelAdapter {
   private lastError: string | null = null;
   private msgProc: ChildProcess | null = null;
   private cardProc: ChildProcess | null = null;
-  private startingPromise: Promise<void> | null = null;
+  private startingTask: { generation: number; promise: Promise<void> } | null = null;
   private startGeneration = 0;
-  private readonly inFlightHandlers = new Set<Promise<void>>();
+  private readonly inFlightHandlersByGen = new Map<number, Set<Promise<void>>>();
+  private readonly pendingTeardowns = new Set<Promise<void>>();
 
-  constructor(options: { bin?: string; readyTimeoutMs?: number; botOpenId?: string } = {}) {
+  constructor(
+    options: { bin?: string; profile?: string; readyTimeoutMs?: number; botOpenId?: string } = {},
+  ) {
     this.bin = options.bin ?? 'lark-cli';
+    this.profile = resolveLarkProfile(options.profile);
     this.readyTimeoutMs = options.readyTimeoutMs ?? 5_000;
     this.configuredBotOpenId =
       options.botOpenId?.trim() || process.env.TEKON_LARK_BOT_OPEN_ID?.trim() || undefined;
@@ -309,223 +500,30 @@ export class LarkCliImAdapter implements ImChannelAdapter {
     };
   }
 
-  async start(handlers: {
-    onMessage: (msg: ImIncomingMessage) => Promise<ImCommandResponse | void>;
-    onCardAction: (evt: ImCardActionEvent) => Promise<ImCommandResponse | void>;
-  }): Promise<void> {
-    // MF-B13 (#9): Check in-flight startingPromise BEFORE running to prevent concurrent start race!
-    if (this.startingPromise) {
-      await this.startingPromise;
-      return;
+  private trackForGeneration(gen: number, work: Promise<void>): void {
+    let set = this.inFlightHandlersByGen.get(gen);
+    if (!set) {
+      set = new Set();
+      this.inFlightHandlersByGen.set(gen, set);
     }
-    if (this.running && this.connected) return;
-    // R3-05: Always clean up any orphaned child processes before starting a fresh consumer pair!
-    if (this.msgProc || this.cardProc) {
-      await this.stop();
-    }
-
-    const myGen = ++this.startGeneration;
-    this.startingPromise = (async () => {
-      const probe = await probeLarkCliStatus(this.bin);
-      if (myGen !== this.startGeneration) {
-        return; // stop() was called mid-probe!
+    set.add(work);
+    work.finally(() => {
+      set?.delete(work);
+      if (set && set.size === 0) {
+        this.inFlightHandlersByGen.delete(gen);
       }
-      if (!probe.installed || !probe.botReady) {
-        this.lastError = probe.error ?? 'lark-cli bot 身份未就绪';
-        throw new Error(`LARK_CLI_NOT_READY: ${this.lastError}`);
-      }
-      if (probe.botOpenId && !this.configuredBotOpenId) {
-        this.configuredBotOpenId = probe.botOpenId;
-      }
+    });
+  }
 
-      this.running = true;
-      this.connected = false;
-      this.msgReady = false;
-      this.cardReady = false;
-      this.lastError = null;
-
-      const updateConnected = () => {
-        this.connected =
-          myGen === this.startGeneration && this.running && this.msgReady && this.cardReady;
-      };
-
-      const spawnConsumer = (
-        eventName: string,
-        onLine: (line: string) => void,
-        onReady: () => void,
-        onDown: (reason: string) => void,
-      ): { proc: ChildProcess; readyPromise: Promise<boolean> } => {
-        // MF-B13: Keep stdin open ('pipe') so lark-cli does NOT exit on stdin EOF!
-        const proc = spawn(
-          this.bin,
-          ['event', 'consume', eventName, '--as', 'bot'],
-          { stdio: ['pipe', 'pipe', 'pipe'] },
-        );
-
-        let settled = false;
-        let resolveReadyFn: (ok: boolean) => void = () => {};
-        const readyPromise = new Promise<boolean>((resolve) => {
-          resolveReadyFn = (ok: boolean) => {
-            if (settled) return;
-            settled = true;
-            if (ok && myGen === this.startGeneration) {
-              onReady();
-            }
-            resolve(ok && myGen === this.startGeneration);
-          };
-          // MF-B13 (#9): NEVER treat silent timeout as ready — fail closed!
-          const timer = setTimeout(() => {
-            if (!settled) {
-              onDown(`${eventName} 启动就绪超时`);
-              resolveReadyFn(false);
-            }
-          }, this.readyTimeoutMs);
-          if (typeof timer.unref === 'function') timer.unref();
-          proc.once('close', () => {
-            clearTimeout(timer);
-            resolveReadyFn(false);
-          });
-        });
-
-        const stdoutRl = createInterface({ input: proc.stdout! });
-        stdoutRl.on('line', (line) => {
-          // R3-05: Drop any late stdout lines after stop() or generation change!
-          if (myGen !== this.startGeneration || !this.running) return;
-          if (line.trim().startsWith('{')) {
-            resolveReadyFn(true);
-          }
-          onLine(line);
-        });
-
-        // MF-B13: Always drain stderr & require genuine ready/connected marker!
-        const stderrRl = createInterface({ input: proc.stderr! });
-        stderrRl.on('line', (line) => {
-          if (myGen !== this.startGeneration || !this.running) return;
-          if (/ready|connected|listening|subscribed|started/iu.test(line)) {
-            resolveReadyFn(true);
-          }
-        });
-
-        proc.on('error', (err) => {
-          onDown(`${eventName} 启动失败: ${err.message}`);
-          resolveReadyFn(false);
-        });
-        proc.on('close', (code, signal) => {
-          if (this.running && myGen === this.startGeneration) {
-            onDown(`${eventName} 进程退出 (code=${code ?? 'null'}, signal=${signal ?? 'none'})`);
-            // R3-05: Tear down the ENTIRE consumer pair when either consumer dies unexpectedly!
-            const savedErr = this.lastError;
-            void this.stop().then(() => {
-              this.lastError = savedErr;
-            });
-          }
-        });
-
-        return { proc, readyPromise };
-      };
-
-      const track = (work: Promise<void>) => {
-        this.inFlightHandlers.add(work);
-        work.finally(() => this.inFlightHandlers.delete(work));
-      };
-
-      const msgSpawn = spawnConsumer(
-        'im.message.receive_v1',
-        (line) => {
-          const parsed = parseLarkMessageEventLine(line, { botOpenId: this.configuredBotOpenId });
-          if (!parsed) return;
-          track(
-            (async () => {
-              try {
-                const reply = await handlers.onMessage(parsed);
-                if (!reply || (!reply.text && !reply.card)) return;
-                if (reply.card) {
-                  await this.sendStatusCard(parsed.chatId, reply.card, parsed.messageId);
-                } else {
-                  await this.sendText(parsed.chatId, reply.text, parsed.messageId);
-                }
-              } catch (err) {
-                this.lastError = err instanceof Error ? err.message : String(err);
-              }
-            })(),
-          );
-        },
-        () => {
-          this.msgReady = true;
-          updateConnected();
-        },
-        (reason) => {
-          this.msgReady = false;
-          this.connected = false;
-          this.lastError = reason;
-        },
-      );
-      this.msgProc = msgSpawn.proc;
-
-      const cardSpawn = spawnConsumer(
-        'card.action.trigger',
-        (line) => {
-          const parsed = parseLarkCardActionEventLine(line);
-          if (!parsed) return;
-          track(
-            (async () => {
-              try {
-                const reply = await handlers.onCardAction(parsed);
-                if (!reply) return;
-                if (reply.card && parsed.updateToken) {
-                  await this.updateStatusCard(parsed.updateToken, reply.card);
-                } else if (reply.card) {
-                  await this.sendStatusCard(parsed.chatId, reply.card, parsed.messageId);
-                } else if (reply.text) {
-                  await this.sendText(parsed.chatId, reply.text, parsed.messageId);
-                }
-              } catch (err) {
-                this.lastError = err instanceof Error ? err.message : String(err);
-              }
-            })(),
-          );
-        },
-        () => {
-          this.cardReady = true;
-          updateConnected();
-        },
-        (reason) => {
-          this.cardReady = false;
-          this.connected = false;
-          this.lastError = reason;
-        },
-      );
-      this.cardProc = cardSpawn.proc;
-
-      const [msgOk, cardOk] = await Promise.all([msgSpawn.readyPromise, cardSpawn.readyPromise]);
-      if (myGen !== this.startGeneration) {
-        await this.stop();
-        return;
-      }
-      if (!msgOk || !cardOk || !this.connected) {
-        const errMsg = this.lastError ?? '事件消费进程未能就绪';
-        await this.stop();
-        throw new Error(`LARK_CONSUMER_START_FAILED: ${errMsg}`);
-      }
-    })();
-
-    try {
-      await this.startingPromise;
-    } finally {
-      this.startingPromise = null;
+  private async drainHandlersForGeneration(gen: number): Promise<void> {
+    const set = this.inFlightHandlersByGen.get(gen);
+    this.inFlightHandlersByGen.delete(gen);
+    if (set && set.size > 0) {
+      await Promise.allSettled([...set]);
     }
   }
 
-  async stop(): Promise<void> {
-    this.startGeneration += 1;
-    this.running = false;
-    this.connected = false;
-    this.msgReady = false;
-    this.cardReady = false;
-    const procs = [this.msgProc, this.cardProc].filter((p): p is ChildProcess => Boolean(p));
-    this.msgProc = null;
-    this.cardProc = null;
-
+  private async terminateProcesses(procs: ChildProcess[]): Promise<void> {
     for (const proc of procs) {
       try {
         proc.stdin?.end();
@@ -541,7 +539,424 @@ export class LarkCliImAdapter implements ImChannelAdapter {
       }
     }
     await Promise.all(procs.map((p) => waitChildExit(p, 2000)));
-    await Promise.allSettled([...this.inFlightHandlers]);
+  }
+
+  /**
+   * MF-03-R2: Generation-scoped crash teardown that records `lastError` synchronously while
+   * still owning the active generation and NEVER overwrites state after any async boundary!
+   */
+  private handleUnexpectedRuntimeExit(expectedGen: number, reason: string): Promise<void> {
+    if (this.startGeneration !== expectedGen || !this.running) return Promise.resolve();
+    this.startGeneration += 1;
+    this.startingTask = null;
+    this.running = false;
+    this.connected = false;
+    this.msgReady = false;
+    this.cardReady = false;
+    this.lastError = reason;
+    const procs = [this.msgProc, this.cardProc].filter((p): p is ChildProcess => Boolean(p));
+    this.msgProc = null;
+    this.cardProc = null;
+    // MF-02-R3: Track teardown promise so any subsequent `stop()` awaits this generation's
+    // in-flight handlers and child exits before callers (e.g. Hub shutdown) close databases!
+    const teardown = (async () => {
+      await this.terminateProcesses(procs);
+      await this.drainHandlersForGeneration(expectedGen);
+    })();
+    this.pendingTeardowns.add(teardown);
+    void teardown.finally(() => {
+      this.pendingTeardowns.delete(teardown);
+    });
+    return teardown;
+  }
+
+  async start(handlers: {
+    onMessage: (msg: ImIncomingMessage) => Promise<ImCommandResponse | void>;
+    onCardAction: (evt: ImCardActionEvent) => Promise<ImCommandResponse | void>;
+  }): Promise<void> {
+    // MF-03: Only join an in-flight start() that belongs to the CURRENT active generation!
+    if (this.startingTask && this.startingTask.generation === this.startGeneration) {
+      await this.startingTask.promise;
+      return;
+    }
+    if (this.running && this.connected) return;
+    // R3-05: Always clean up any orphaned child processes before starting a fresh consumer pair!
+    if (this.msgProc || this.cardProc) {
+      await this.stop();
+    }
+
+    const myGen = ++this.startGeneration;
+    const taskPromise = (async () => {
+      // SF-02: Pass frozen profile (`this.profile ?? ''`) so probe NEVER re-reads mutated process.env!
+      const probe = await probeLarkCliStatus({ bin: this.bin, profile: this.profile ?? '' });
+      if (myGen !== this.startGeneration) {
+        return; // stop() or a newer start() superseded this generation mid-probe!
+      }
+      if (!probe.installed || !probe.botReady) {
+        const errMsg = probe.error ?? 'lark-cli bot 身份未就绪';
+        this.lastError = errMsg;
+        throw new Error(`LARK_CLI_NOT_READY: ${errMsg}`);
+      }
+      if (probe.botOpenId && !this.configuredBotOpenId) {
+        this.configuredBotOpenId = probe.botOpenId;
+      }
+
+      this.running = true;
+      this.connected = false;
+      this.msgReady = false;
+      this.cardReady = false;
+      this.lastError = null;
+
+      const myProcs: ChildProcess[] = [];
+      // MF-04-R2 + SF-04-R3: Buffer business events received during startup (bounded capacity) until BOTH
+      // consumers are ready; discard buffered events if startup fails so ZERO delayed side effects occur!
+      const MAX_PENDING_STARTUP_EVENTS = 128;
+      const pendingStartupEvents: Array<() => void> = [];
+      let startupPhase = true;
+      let startupFailureReason: string | null = null;
+      let abortPendingWait: (() => void) | null = null;
+
+      const enqueueStartupEvent = (fn: () => void): boolean => {
+        if (pendingStartupEvents.length >= MAX_PENDING_STARTUP_EVENTS) {
+          startupFailureReason ??= '启动阶段事件缓冲超出上限';
+          if (abortPendingWait) abortPendingWait();
+          return false;
+        }
+        pendingStartupEvents.push(fn);
+        return true;
+      };
+
+      const updateConnected = () => {
+        if (myGen !== this.startGeneration) return;
+        this.connected = this.running && this.msgReady && this.cardReady;
+      };
+
+      const failStartupAndCleanup = async (fallbackReason: string): Promise<never> => {
+        startupPhase = false;
+        pendingStartupEvents.length = 0;
+        const errMsg =
+          startupFailureReason ??
+          (myGen === this.startGeneration ? this.lastError : null) ??
+          fallbackReason;
+        if (myGen === this.startGeneration) {
+          this.running = false;
+          this.connected = false;
+          this.msgReady = false;
+          this.cardReady = false;
+          this.lastError = errMsg;
+          if (this.msgProc && myProcs.includes(this.msgProc)) this.msgProc = null;
+          if (this.cardProc && myProcs.includes(this.cardProc)) this.cardProc = null;
+        }
+        await this.terminateProcesses(myProcs);
+        await this.drainHandlersForGeneration(myGen);
+        throw new Error(`LARK_CONSUMER_START_FAILED: ${errMsg}`);
+      };
+
+      const spawnConsumer = (
+        eventName: string,
+        onLine: (line: string) => boolean,
+        onReady: () => void,
+        onDown: (reason: string) => void,
+      ): { proc: ChildProcess; readyPromise: Promise<boolean>; abort: () => void } => {
+        // MF-B13: Keep stdin open ('pipe') so lark-cli does NOT exit on stdin EOF!
+        const proc = spawn(
+          this.bin,
+          withLarkProfileArgs(['event', 'consume', eventName, '--as', 'bot'], this.profile),
+          {
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: {
+              ...process.env,
+              LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+              LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
+            },
+          },
+        );
+        myProcs.push(proc);
+
+        let settled = false;
+        let terminated = false;
+        let resolveReadyFn: (ok: boolean) => void = () => {};
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const readyPromise = new Promise<boolean>((resolve) => {
+          resolveReadyFn = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            if (timer) {
+              clearTimeout(timer);
+              timer = null;
+            }
+            if (ok && !terminated && myGen === this.startGeneration) {
+              onReady();
+            }
+            resolve(ok && !terminated && myGen === this.startGeneration);
+          };
+          // MF-B13 (#9): NEVER treat silent timeout as ready — fail closed!
+          timer = setTimeout(() => {
+            if (!settled) {
+              const reason = `${eventName} 启动就绪超时`;
+              if (myGen === this.startGeneration) {
+                startupFailureReason ??= reason;
+                onDown(reason);
+              }
+              resolveReadyFn(false);
+            }
+          }, this.readyTimeoutMs);
+          if (typeof timer.unref === 'function') timer.unref();
+        });
+
+        const handleTermination = (code: number | null, signal: NodeJS.Signals | null) => {
+          if (terminated) return;
+          terminated = true;
+          if (myGen !== this.startGeneration) {
+            resolveReadyFn(false);
+            return;
+          }
+          const reason = `${eventName} 进程退出 (code=${code ?? 'null'}, signal=${signal ?? 'none'})`;
+          if (startupPhase) {
+            // MF-01 / MF-01-R2: Handle exit immediately even if grandchildren keep stdio open!
+            startupFailureReason ??= reason;
+            onDown(reason);
+            resolveReadyFn(false);
+            if (abortPendingWait) {
+              abortPendingWait();
+            }
+            return;
+          }
+          if (this.running) {
+            // MF-03-R2: Generation-scoped teardown (never overwrites a future generation's lastError!)
+            void this.handleUnexpectedRuntimeExit(myGen, reason);
+          }
+        };
+
+        const stdoutRl = createInterface({ input: proc.stdout! });
+        stdoutRl.on('line', (line) => {
+          // R3-05: Drop any late stdout lines after stop() or generation change!
+          if (terminated || myGen !== this.startGeneration || !this.running) return;
+          // MF-02-R2: Only treat stdout as ready proof when a genuine event of this type parsed!
+          const parsedValidEvent = onLine(line);
+          if (parsedValidEvent) {
+            resolveReadyFn(true);
+          }
+        });
+
+        // MF-02-R2: Positive-match real ready markers and reject negated/boolean-false/waiting stderr lines!
+        const stderrRl = createInterface({ input: proc.stderr! });
+        stderrRl.on('line', (line) => {
+          if (terminated || myGen !== this.startGeneration || !this.running) return;
+          if (isLarkConsumerReadyStderrLine(line)) {
+            resolveReadyFn(true);
+          }
+        });
+
+        proc.on('error', (err) => {
+          if (terminated) return;
+          terminated = true;
+          if (myGen !== this.startGeneration) {
+            resolveReadyFn(false);
+            return;
+          }
+          const reason = `${eventName} 启动失败: ${err.message}`;
+          if (startupPhase) {
+            startupFailureReason ??= reason;
+            onDown(reason);
+            resolveReadyFn(false);
+            if (abortPendingWait) {
+              abortPendingWait();
+            }
+          } else if (this.running) {
+            void this.handleUnexpectedRuntimeExit(myGen, reason);
+          }
+        });
+        // MF-01-R2: Listen to BOTH `exit` (immediate process death even if stdio inherited) and `close`!
+        proc.once('exit', (code, signal) => handleTermination(code, signal));
+        proc.once('close', (code, signal) => handleTermination(code, signal));
+
+        return { proc, readyPromise, abort: () => resolveReadyFn(false) };
+      };
+
+      const dispatchMessageEvent = (parsed: ImIncomingMessage) => {
+        if (myGen !== this.startGeneration || !this.running) return;
+        this.trackForGeneration(
+          myGen,
+          (async () => {
+            try {
+              const reply = await handlers.onMessage(parsed);
+              // MF-04-R2: Re-verify generation & running state BEFORE sending any outbound reply!
+              if (myGen !== this.startGeneration || !this.running) return;
+              if (!reply || (!reply.text && !reply.card)) return;
+              if (reply.card) {
+                await this.sendStatusCard(parsed.chatId, reply.card, parsed.messageId);
+              } else {
+                await this.sendText(parsed.chatId, reply.text, parsed.messageId);
+              }
+            } catch (err) {
+              if (myGen === this.startGeneration) {
+                this.lastError = err instanceof Error ? err.message : String(err);
+              }
+            }
+          })(),
+        );
+      };
+
+      const dispatchCardEvent = (parsed: ImCardActionEvent) => {
+        if (myGen !== this.startGeneration || !this.running) return;
+        this.trackForGeneration(
+          myGen,
+          (async () => {
+            try {
+              const reply = await handlers.onCardAction(parsed);
+              // MF-04-R2: Re-verify generation & running state BEFORE sending any outbound reply!
+              if (myGen !== this.startGeneration || !this.running) return;
+              if (!reply) return;
+              if (reply.card && parsed.updateToken) {
+                await this.updateStatusCard(parsed.updateToken, reply.card);
+              } else if (reply.card) {
+                await this.sendStatusCard(parsed.chatId, reply.card, parsed.messageId);
+              } else if (reply.text) {
+                await this.sendText(parsed.chatId, reply.text, parsed.messageId);
+              }
+            } catch (err) {
+              if (myGen === this.startGeneration) {
+                this.lastError = err instanceof Error ? err.message : String(err);
+              }
+            }
+          })(),
+        );
+      };
+
+      const msgSpawn = spawnConsumer(
+        'im.message.receive_v1',
+        (line) => {
+          const parsed = parseLarkMessageEventLine(line, { botOpenId: this.configuredBotOpenId });
+          if (!parsed) return false;
+          if (startupPhase) {
+            return enqueueStartupEvent(() => dispatchMessageEvent(parsed));
+          }
+          dispatchMessageEvent(parsed);
+          return true;
+        },
+        () => {
+          if (myGen !== this.startGeneration) return;
+          this.msgReady = true;
+          updateConnected();
+        },
+        (reason) => {
+          if (myGen !== this.startGeneration) return;
+          this.msgReady = false;
+          this.connected = false;
+          this.lastError = reason;
+        },
+      );
+      this.msgProc = msgSpawn.proc;
+      // Start `im.message.receive_v1` FIRST and await its ready signal so the lark-cli local Event Bus
+      // boots cleanly without two concurrent consumers racing on cold bus daemon startup!
+      const msgOk = await msgSpawn.readyPromise;
+      if (myGen !== this.startGeneration) {
+        startupPhase = false;
+        pendingStartupEvents.length = 0;
+        await this.terminateProcesses(myProcs);
+        return;
+      }
+      if (
+        !msgOk ||
+        !this.msgReady ||
+        startupFailureReason ||
+        msgSpawn.proc.exitCode !== null ||
+        msgSpawn.proc.signalCode !== null
+      ) {
+        await failStartupAndCleanup('im.message.receive_v1 启动未能就绪');
+      }
+
+      const cardSpawn = spawnConsumer(
+        'card.action.trigger',
+        (line) => {
+          const parsed = parseLarkCardActionEventLine(line);
+          if (!parsed) return false;
+          if (startupPhase) {
+            return enqueueStartupEvent(() => dispatchCardEvent(parsed));
+          }
+          dispatchCardEvent(parsed);
+          return true;
+        },
+        () => {
+          if (myGen !== this.startGeneration) return;
+          this.cardReady = true;
+          updateConnected();
+        },
+        (reason) => {
+          if (myGen !== this.startGeneration) return;
+          this.cardReady = false;
+          this.connected = false;
+          this.lastError = reason;
+        },
+      );
+      this.cardProc = cardSpawn.proc;
+      abortPendingWait = cardSpawn.abort;
+
+      const cardOk = await cardSpawn.readyPromise;
+      abortPendingWait = null;
+      if (myGen !== this.startGeneration) {
+        startupPhase = false;
+        pendingStartupEvents.length = 0;
+        await this.terminateProcesses(myProcs);
+        return;
+      }
+      // MF-01-R2: Verify BOTH consumer processes are still alive right before completing startup!
+      if (
+        !cardOk ||
+        !this.msgReady ||
+        !this.connected ||
+        startupFailureReason ||
+        msgSpawn.proc.exitCode !== null ||
+        msgSpawn.proc.signalCode !== null ||
+        cardSpawn.proc.exitCode !== null ||
+        cardSpawn.proc.signalCode !== null
+      ) {
+        await failStartupAndCleanup('card.action.trigger 启动未能就绪');
+      }
+      startupPhase = false;
+      // MF-04-R2: Drain events that arrived during startup only after BOTH consumers are verified live!
+      for (const dispatch of pendingStartupEvents.splice(0)) {
+        dispatch();
+      }
+    })();
+
+    this.startingTask = { generation: myGen, promise: taskPromise };
+    try {
+      await taskPromise;
+    } finally {
+      if (this.startingTask?.generation === myGen) {
+        this.startingTask = null;
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    const prevGen = this.startGeneration;
+    this.startGeneration += 1;
+    this.startingTask = null;
+    this.running = false;
+    this.connected = false;
+    this.msgReady = false;
+    this.cardReady = false;
+    const procs = [this.msgProc, this.cardProc].filter((p): p is ChildProcess => Boolean(p));
+    this.msgProc = null;
+    this.cardProc = null;
+
+    // MF-02-R3 / MF-02-R4: Register this stop()'s own teardown in `pendingTeardowns` synchronously so
+    // any concurrent `stop()` (e.g. im.stopLark + Hub shutdown) ALSO awaits all <= prevGen handlers!
+    const existingTeardowns = [...this.pendingTeardowns];
+    const priorHandlerGens = [...this.inFlightHandlersByGen.keys()].filter((g) => g <= prevGen);
+    const myTeardown = Promise.allSettled([
+      this.terminateProcesses(procs),
+      ...existingTeardowns,
+      ...priorHandlerGens.map((g) => this.drainHandlersForGeneration(g)),
+    ]).then(() => {});
+    this.pendingTeardowns.add(myTeardown);
+    void myTeardown.finally(() => {
+      this.pendingTeardowns.delete(myTeardown);
+    });
+    await myTeardown;
   }
 
   async sendText(
@@ -549,11 +964,12 @@ export class LarkCliImAdapter implements ImChannelAdapter {
     text: string,
     replyToMessageId?: string,
   ): Promise<{ messageId?: string }> {
+    const { isReply, targetArgs } = resolveLarkSendTargetArgs(chatId, replyToMessageId);
     const safeText = redactSecrets(text).content;
-    const args = replyToMessageId
-      ? ['im', '+messages-reply', '--as', 'bot', '--message-id', replyToMessageId, '--markdown', safeText]
-      : ['im', '+messages-send', '--as', 'bot', '--chat-id', chatId, '--markdown', safeText];
-    const res = await runLarkCli(args, { bin: this.bin });
+    const args = isReply
+      ? ['im', '+messages-reply', '--as', 'bot', ...targetArgs, '--markdown', safeText]
+      : ['im', '+messages-send', '--as', 'bot', ...targetArgs, '--markdown', safeText];
+    const res = await runLarkCli(args, { bin: this.bin, profile: this.profile });
     if (!res.ok) {
       throw new Error('LARK_SEND_FAILED: 飞书文本消息发送失败。');
     }
@@ -571,15 +987,15 @@ export class LarkCliImAdapter implements ImChannelAdapter {
     card: ImStatusCardPayload,
     replyToMessageId?: string,
   ): Promise<{ messageId?: string }> {
+    const { isReply, targetArgs } = resolveLarkSendTargetArgs(chatId, replyToMessageId);
     const cardJson = JSON.stringify(buildLarkTaskCard(card));
-    const args = replyToMessageId
+    const args = isReply
       ? [
           'im',
           '+messages-reply',
           '--as',
           'bot',
-          '--message-id',
-          replyToMessageId,
+          ...targetArgs,
           '--msg-type',
           'interactive',
           '--content',
@@ -590,14 +1006,13 @@ export class LarkCliImAdapter implements ImChannelAdapter {
           '+messages-send',
           '--as',
           'bot',
-          '--chat-id',
-          chatId,
+          ...targetArgs,
           '--msg-type',
           'interactive',
           '--content',
           cardJson,
         ];
-    const res = await runLarkCli(args, { bin: this.bin });
+    const res = await runLarkCli(args, { bin: this.bin, profile: this.profile });
     if (!res.ok) {
       throw new Error('LARK_CARD_SEND_FAILED: 飞书交互卡片发送失败。');
     }
@@ -617,7 +1032,7 @@ export class LarkCliImAdapter implements ImChannelAdapter {
     });
     const res = await runLarkCli(
       ['api', 'POST', '/open-apis/interactive/v1/card/update', '--as', 'bot', '--data', payload],
-      { bin: this.bin },
+      { bin: this.bin, profile: this.profile },
     );
     if (!res.ok) {
       throw new Error('LARK_CARD_UPDATE_FAILED: 飞书卡片更新失败。');
@@ -635,10 +1050,21 @@ export function parseLarkMessageEventLine(
     const raw: unknown = JSON.parse(trimmed);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const obj = raw as Record<string, unknown>;
+    // MF-02-R2: Reject explicit error envelopes and mismatched event types!
+    if (obj.ok === false || obj.error !== undefined) return null;
+    if (obj.type !== undefined && obj.type !== 'im.message.receive_v1') return null;
     const eventId = typeof obj.event_id === 'string' ? obj.event_id.trim() : '';
     const messageId = typeof obj.message_id === 'string' ? obj.message_id.trim() : '';
     const chatId = typeof obj.chat_id === 'string' ? obj.chat_id.trim() : '';
-    const senderUserId = String(obj.sender_id ?? obj.open_id ?? obj.sender_open_id ?? '').trim();
+    const rawSender =
+      typeof obj.sender_id === 'string'
+        ? obj.sender_id
+        : typeof obj.open_id === 'string'
+          ? obj.open_id
+          : typeof obj.sender_open_id === 'string'
+            ? obj.sender_open_id
+            : '';
+    const senderUserId = rawSender.trim();
     if (!chatId || !senderUserId || !messageId) return null;
 
     // MF-B10 (#6): Bind group mention verification strictly to known botOpenId (match `mentions[].id` / `id.open_id`);
@@ -705,10 +1131,12 @@ export function parseLarkCardActionEventLine(line: string): ImCardActionEvent | 
     const raw: unknown = JSON.parse(trimmed);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const obj = raw as Record<string, unknown>;
-    if (obj.type && obj.type !== 'card.action.trigger') return null;
-    const operatorUserId = String(obj.operator_id ?? '').trim();
-    const chatId = String(obj.chat_id ?? '').trim();
-    const messageId = String(obj.message_id ?? '').trim();
+    // MF-02-R2: Reject explicit error envelopes and non-string identity fields!
+    if (obj.ok === false || obj.error !== undefined) return null;
+    if (obj.type !== undefined && obj.type !== 'card.action.trigger') return null;
+    const operatorUserId = typeof obj.operator_id === 'string' ? obj.operator_id.trim() : '';
+    const chatId = typeof obj.chat_id === 'string' ? obj.chat_id.trim() : '';
+    const messageId = typeof obj.message_id === 'string' ? obj.message_id.trim() : '';
     // MF-B11: Require deterministic event_id or token (NEVER Date.now()!)
     const eventId =
       (typeof obj.event_id === 'string' && obj.event_id.trim()) ||

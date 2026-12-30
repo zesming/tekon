@@ -26,20 +26,27 @@ export async function commandIm(argv: string[], io: CliIO): Promise<number> {
         options: {
           json: { type: 'boolean', default: false },
           all: { type: 'boolean', default: false },
+          profile: { type: 'string' },
         },
         allowPositionals: true,
       });
-      const larkCli = await probeLarkCliStatus();
+      const larkCli = await probeLarkCliStatus({ profile: args.values.profile });
       const bindings = listImBindings(db, { includeRevoked: args.values.all });
       if (args.values.json) {
         io.stdout.write(`${JSON.stringify({ larkCli, bindings }, null, 2)}\n`);
         return 0;
       }
+      const sanitizeLine = (v: string) =>
+        v.replace(/[\r\n\x00-\x1f\x7f\u0085\u2028\u2029]+/gu, ' ').trim();
       io.stdout.write(
         [
           `larkCli.installed=${larkCli.installed}`,
           `larkCli.botReady=${larkCli.botReady}`,
-          ...(larkCli.brand ? [`larkCli.brand=${larkCli.brand}`] : []),
+          ...(larkCli.profile ? [`larkCli.profile=${sanitizeLine(larkCli.profile)}`] : []),
+          ...(larkCli.appName ? [`larkCli.appName=${sanitizeLine(larkCli.appName)}`] : []),
+          ...(larkCli.botOpenId ? [`larkCli.botOpenId=${sanitizeLine(larkCli.botOpenId)}`] : []),
+          ...(larkCli.brand ? [`larkCli.brand=${sanitizeLine(larkCli.brand)}`] : []),
+          ...(larkCli.error ? [`larkCli.error=${sanitizeLine(larkCli.error)}`] : []),
           `bindings=${bindings.length}`,
           ...bindings.map(
             (b) =>
@@ -113,16 +120,17 @@ export async function commandIm(argv: string[], io: CliIO): Promise<number> {
         args: rest,
         options: {
           chat: { type: 'string' },
+          profile: { type: 'string' },
           message: { type: 'string', default: 'Tekon M1b 飞书出站连通性测试成功。' },
           json: { type: 'boolean', default: false },
         },
         allowPositionals: true,
       });
-      const chatId = args.values.chat?.trim() || args.positionals[0]?.trim();
-      if (!chatId) {
-        throw new Error('用法: tekon im send-test --chat <chat_id> [--message <内容>]');
+      const chatId = args.values.chat ?? args.positionals[0] ?? '';
+      if (!chatId.trim()) {
+        throw new Error('用法: tekon im send-test --chat <chat_id> [--profile <name>] [--message <内容>]');
       }
-      const adapter = new LarkCliImAdapter();
+      const adapter = new LarkCliImAdapter({ profile: args.values.profile });
       const sent = await adapter.sendStatusCard(chatId, {
         projectId: 'proj_test',
         projectName: 'Tekon Hub',

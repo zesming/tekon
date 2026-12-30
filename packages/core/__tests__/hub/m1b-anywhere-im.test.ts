@@ -1,6 +1,6 @@
 import { createECDH, createHash, createPublicKey, createSign, generateKeyPairSync, randomBytes } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer as createHttpsServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -8,6 +8,8 @@ import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  assertSafeLarkProfile,
+  assertSafeLarkTarget,
   assertSafePushEndpointUrl,
   bindImAccount,
   buildLarkTaskCard,
@@ -36,6 +38,7 @@ import {
   findDeviceByPrincipalId,
   generateE2ERelayKeyPair,
   httpsPostPinnedPublicIp,
+  isLarkConsumerReadyStderrLine,
   isPrivateOrRestrictedIp,
   issueScopedToken,
   LarkCliImAdapter,
@@ -51,6 +54,7 @@ import {
   parseImCommandText,
   parseLarkCardActionEventLine,
   parseLarkMessageEventLine,
+  probeLarkCliStatus,
   redeemPairingCode,
   registerPushSubscription,
   resolveBoundImPrincipal,
@@ -723,7 +727,7 @@ describe('M1b Core Hardened (Round 3): Pairing, COSE WebAuthn, RFC 8291 Push, E2
         silentStub,
         `#!/usr/bin/env node
 const args = process.argv.slice(2);
-if (args[0] === 'auth') {
+if (args.includes('auth')) {
   process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
   process.exit(0);
 }
@@ -732,7 +736,7 @@ setInterval(() => {}, 10000);
 `,
         { mode: 0o755 },
       );
-      const silentAdapter = new LarkCliImAdapter({ bin: silentStub, readyTimeoutMs: 250 });
+      const silentAdapter = new LarkCliImAdapter({ bin: silentStub, profile: '', readyTimeoutMs: 250 });
       await expect(
         silentAdapter.start({
           onMessage: async () => undefined,
@@ -741,31 +745,107 @@ setInterval(() => {}, 10000);
       ).rejects.toThrow(/LARK_CONSUMER_START_FAILED/u);
       expect(silentAdapter.status().connected).toBe(false);
 
-      // Genuine ready lark-cli child succeeds and stops cleanly
+      // Genuine ready lark-cli child: verifies `--profile tekon` forwarding, sequential consumer boot
+      // (ignores premature `started`/`listening`/`not ready` lines), `--user-id` vs `--chat-id` auto-selection,
+      // and `updateStatusCard` profile forwarding!
+      const invokeLogPath = join(fakeHome, 'lark-invocations.jsonl');
       const readyStub = join(fakeHome, 'ready-lark-cli.mjs');
       writeFileSync(
         readyStub,
         `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
 const args = process.argv.slice(2);
-if (args[0] === 'auth') {
-  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready', open_id: 'ou_real_bot_99' } } }));
+appendFileSync(${JSON.stringify(invokeLogPath)}, JSON.stringify({ t: Date.now(), args }) + '\\n');
+const authIdx = args.indexOf('auth');
+if (authIdx >= 0) {
+  const profIdx = args.indexOf('--profile');
+  const prof = profIdx >= 0 ? args[profIdx + 1] : undefined;
+  process.stdout.write(JSON.stringify({ ok: true, brand: 'feishu', appId: 'cli_test', profile: prof, identities: { bot: { available: true, status: 'ready', openId: 'ou_real_bot_99', appName: 'TestBot' } } }));
+  process.exit(0);
+}
+if (args.includes('+messages-send') || args.includes('+messages-reply') || args.includes('/open-apis/interactive/v1/card/update')) {
+  process.stdout.write(JSON.stringify({ ok: true, data: { message_id: 'om_stub_1' } }));
   process.exit(0);
 }
 process.stdin.resume();
 process.stdin.on('end', () => process.exit(0));
-process.stderr.write('connected ready\\n');
+process.stderr.write('[event] started bus daemon\\n');
+process.stderr.write('[event] listening\\n');
+process.stderr.write('[event] bus not ready yet\\n');
+const delayMs = args.includes('im.message.receive_v1') ? 80 : 10;
+setTimeout(() => {
+  appendFileSync(${JSON.stringify(invokeLogPath)}, JSON.stringify({ t: Date.now(), ready: args }) + '\\n');
+  process.stderr.write('[event] ready event_key=test\\n');
+}, delayMs);
 setInterval(() => {}, 10000);
 `,
         { mode: 0o755 },
       );
-      const readyAdapter = new LarkCliImAdapter({ bin: readyStub, readyTimeoutMs: 2000 });
+      const probed = await probeLarkCliStatus({ bin: readyStub, profile: 'tekon' });
+      expect(probed).toMatchObject({
+        installed: true,
+        botReady: true,
+        brand: 'feishu',
+        profile: 'tekon',
+        appId: 'cli_test',
+        appName: 'TestBot',
+        botOpenId: 'ou_real_bot_99',
+      });
+      const readyAdapter = new LarkCliImAdapter({ bin: readyStub, profile: 'tekon', readyTimeoutMs: 2000 });
       await readyAdapter.start({
         onMessage: async () => undefined,
         onCardAction: async () => undefined,
       });
       expect(readyAdapter.status().connected).toBe(true);
+      await readyAdapter.sendText('ou_target_user', 'hello user');
+      await readyAdapter.sendStatusCard('oc_target_chat', sampleCard('run_new_1'));
+      await readyAdapter.updateStatusCard('upd_tok_1', sampleCard('run_new_1'));
+      await expect(readyAdapter.sendText('-bad-target', 'nope')).rejects.toThrow(/LARK_INVALID_TARGET/u);
+      await expect(readyAdapter.sendStatusCard('-bad-target', sampleCard('run_new_1'))).rejects.toThrow(
+        /LARK_INVALID_TARGET/u,
+      );
       await readyAdapter.stop();
       expect(readyAdapter.status().running).toBe(false);
+      expect(() => new LarkCliImAdapter({ bin: readyStub, profile: '--evil' })).toThrow(/LARK_INVALID_PROFILE/u);
+
+      const logEntries = readFileSync(invokeLogPath, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => JSON.parse(line) as { t: number; args?: string[]; ready?: string[] });
+      const authCall = logEntries.find((e) => e.args?.includes('auth'));
+      expect(authCall?.args).toEqual(['--profile', 'tekon', 'auth', 'status', '--json', '--verify']);
+      const msgSpawnCall = logEntries.find((e) => e.args?.includes('im.message.receive_v1'));
+      expect(msgSpawnCall?.args).toEqual([
+        '--profile',
+        'tekon',
+        'event',
+        'consume',
+        'im.message.receive_v1',
+        '--as',
+        'bot',
+      ]);
+      const cardSpawnCall = logEntries.find((e) => e.args?.includes('card.action.trigger'));
+      expect(cardSpawnCall?.args).toEqual([
+        '--profile',
+        'tekon',
+        'event',
+        'consume',
+        'card.action.trigger',
+        '--as',
+        'bot',
+      ]);
+      const msgReadyIdx = logEntries.findIndex((e) => e.ready?.includes('im.message.receive_v1'));
+      const cardSpawnIdx = logEntries.findIndex((e) => e.args?.includes('card.action.trigger'));
+      expect(msgReadyIdx).toBeGreaterThan(-1);
+      expect(cardSpawnIdx).toBeGreaterThan(msgReadyIdx);
+      const sendUserCall = logEntries.find((e) => e.args?.includes('ou_target_user'));
+      expect(sendUserCall?.args?.slice(0, 2)).toEqual(['--profile', 'tekon']);
+      expect(sendUserCall?.args).toContain('--user-id');
+      const sendChatCall = logEntries.find((e) => e.args?.includes('oc_target_chat'));
+      expect(sendChatCall?.args?.slice(0, 2)).toEqual(['--profile', 'tekon']);
+      expect(sendChatCall?.args).toContain('--chat-id');
+      const updateCardCall = logEntries.find((e) => e.args?.includes('/open-apis/interactive/v1/card/update'));
+      expect(updateCardCall?.args?.slice(0, 2)).toEqual(['--profile', 'tekon']);
 
       // R3-07 + R4-03 + R5-04 + R6-03: Canonical IPv4 & 128-bit CIDR IPv6 SSRF filter (incl. full IANA 2001::/23, 3fff::/20, 5f00::/16)
       expect(() => assertSafePushEndpointUrl('https://127.0.0.1/push')).toThrow(/PUSH_ENDPOINT_SSRF_BLOCKED/u);
@@ -1087,6 +1167,889 @@ setInterval(() => {}, 10000);
       expect(verifyHubAuditChain(db).valid).toBe(true);
     } finally {
       db.close();
+    }
+  });
+
+  it('B5: enforces LarkCliImAdapter lifecycle safety (MF-01 early exit, MF-02 strict ready, MF-03 stop/restart race, SF-02..06)', async () => {
+    const fakeHome = makeTmp('tekon-m1b-lark-hardening-');
+    const prevEnvProfile = process.env.TEKON_LARK_PROFILE;
+    delete process.env.TEKON_LARK_PROFILE;
+
+    const cardPayload: ImStatusCardPayload = {
+      projectId: 'proj_a',
+      projectName: 'RepoA',
+      runId: 'run_b5',
+      title: 'Status',
+      status: 'running',
+      summaryMarkdown: 'ok',
+      webDeepLink: 'https://tekon.local/?task=run_b5',
+    };
+
+    try {
+      // MF-02: Positive-match ready stderr classifier rejects negated / misleading lines
+      expect(isLarkConsumerReadyStderrLine('[event] ready event_key=im.message.receive_v1')).toBe(true);
+      expect(isLarkConsumerReadyStderrLine('[event] connected')).toBe(true);
+      expect(isLarkConsumerReadyStderrLine('[event] subscribed')).toBe(true);
+      expect(isLarkConsumerReadyStderrLine('[event] started bus daemon')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] listening')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] bus not ready yet')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] not connected')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] not subscribed')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] disconnected')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] failed ready check')).toBe(false);
+
+      // SF-04: Control chars / whitespace / leading dash rejected & sanitized
+      expect(() => assertSafeLarkProfile('bad\n\x00prof')).toThrow(/LARK_INVALID_PROFILE/u);
+      try {
+        assertSafeLarkProfile('bad\n\x07prof');
+      } catch (err) {
+        expect((err as Error).message).not.toContain('\n');
+        expect((err as Error).message).not.toContain('\x07');
+      }
+      expect(() => assertSafeLarkTarget('oc_123 bad')).toThrow(/LARK_INVALID_TARGET/u);
+      expect(() => assertSafeLarkTarget('oc_123\x00')).toThrow(/LARK_INVALID_TARGET/u);
+
+      // MF-01 (a): Message consumer exits early with code 2 -> start() MUST reject (never resolve!)
+      const msgCrashStub = join(fakeHome, 'msg-crash.mjs');
+      writeFileSync(
+        msgCrashStub,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+} else if (args.includes('im.message.receive_v1')) {
+  setTimeout(() => process.exit(2), 20);
+  process.stdin.resume();
+} else {
+  process.stderr.write('[event] ready\\n');
+  process.stdin.resume();
+  setInterval(() => {}, 10000);
+}
+`,
+        { mode: 0o755 },
+      );
+      const msgCrashAdapter = new LarkCliImAdapter({ bin: msgCrashStub, profile: '', readyTimeoutMs: 1500 });
+      await expect(
+        msgCrashAdapter.start({ onMessage: async () => undefined, onCardAction: async () => undefined }),
+      ).rejects.toThrow(/LARK_CONSUMER_START_FAILED.*code=2/u);
+      expect(msgCrashAdapter.status().running).toBe(false);
+      expect(msgCrashAdapter.status().connected).toBe(false);
+
+      // MF-01 (b): Card consumer exits early with code 2 -> start() MUST reject & clean up message consumer!
+      const cardCrashStub = join(fakeHome, 'card-crash.mjs');
+      writeFileSync(
+        cardCrashStub,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+} else if (args.includes('card.action.trigger')) {
+  setTimeout(() => process.exit(2), 20);
+  process.stdin.resume();
+} else {
+  process.stderr.write('[event] ready\\n');
+  process.stdin.resume();
+  process.stdin.on('end', () => process.exit(0));
+  setInterval(() => {}, 10000);
+}
+`,
+        { mode: 0o755 },
+      );
+      const cardCrashAdapter = new LarkCliImAdapter({ bin: cardCrashStub, profile: '', readyTimeoutMs: 1500 });
+      await expect(
+        cardCrashAdapter.start({ onMessage: async () => undefined, onCardAction: async () => undefined }),
+      ).rejects.toThrow(/LARK_CONSUMER_START_FAILED.*code=2/u);
+      expect(cardCrashAdapter.status().running).toBe(false);
+      expect(cardCrashAdapter.status().connected).toBe(false);
+
+      // MF-01 (c): Message consumer dies WHILE card consumer is still waiting for ready -> start() rejects immediately!
+      const msgDiesDuringCardStub = join(fakeHome, 'msg-dies-during-card.mjs');
+      writeFileSync(
+        msgDiesDuringCardStub,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+} else if (args.includes('im.message.receive_v1')) {
+  process.stderr.write('[event] ready\\n');
+  setTimeout(() => process.exit(3), 60);
+  process.stdin.resume();
+} else {
+  process.stdin.resume();
+  process.stdin.on('end', () => process.exit(0));
+  setInterval(() => {}, 10000);
+}
+`,
+        { mode: 0o755 },
+      );
+      const t0 = Date.now();
+      const midCrashAdapter = new LarkCliImAdapter({
+        bin: msgDiesDuringCardStub,
+        profile: '',
+        readyTimeoutMs: 4000,
+      });
+      await expect(
+        midCrashAdapter.start({ onMessage: async () => undefined, onCardAction: async () => undefined }),
+      ).rejects.toThrow(/LARK_CONSUMER_START_FAILED.*code=3/u);
+      expect(Date.now() - t0).toBeLessThan(2000);
+      expect(midCrashAdapter.status().running).toBe(false);
+
+      // MF-02: Negated stderr + malformed/error JSON stdout MUST NOT mark ready!
+      const negatedStub = join(fakeHome, 'negated-ready.mjs');
+      writeFileSync(
+        negatedStub,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+}
+process.stderr.write('[event] not connected\\n');
+process.stderr.write('[event] not subscribed\\n');
+process.stderr.write('[event] bus not ready yet\\n');
+process.stdout.write('{"error":"not ready"}\\n');
+process.stdout.write('{invalid-json\\n');
+process.stdin.resume();
+process.stdin.on('end', () => process.exit(0));
+setInterval(() => {}, 10000);
+`,
+        { mode: 0o755 },
+      );
+      const negatedAdapter = new LarkCliImAdapter({ bin: negatedStub, profile: '', readyTimeoutMs: 250 });
+      await expect(
+        negatedAdapter.start({ onMessage: async () => undefined, onCardAction: async () => undefined }),
+      ).rejects.toThrow(/LARK_CONSUMER_START_FAILED/u);
+      expect(negatedAdapter.status().connected).toBe(false);
+
+      // MF-03: stop() mid-probe immediately followed by start() MUST NOT swallow the second start()!
+      const raceLog = join(fakeHome, 'race-log.jsonl');
+      const slowProbeStub = join(fakeHome, 'slow-probe.mjs');
+      writeFileSync(
+        slowProbeStub,
+        `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(raceLog)}, JSON.stringify(args) + '\\n');
+if (args.includes('auth')) {
+  setTimeout(() => {
+    process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+    process.exit(0);
+  }, 100);
+} else {
+  process.stdin.resume();
+  process.stdin.on('end', () => process.exit(0));
+  setTimeout(() => process.stderr.write('[event] ready\\n'), 30);
+  setInterval(() => {}, 10000);
+}
+`,
+        { mode: 0o755 },
+      );
+      const raceAdapter = new LarkCliImAdapter({ bin: slowProbeStub, profile: '', readyTimeoutMs: 2000 });
+      const firstStart = raceAdapter.start({ onMessage: async () => undefined, onCardAction: async () => undefined });
+      await new Promise((r) => setTimeout(r, 20));
+      await raceAdapter.stop();
+      await raceAdapter.start({ onMessage: async () => undefined, onCardAction: async () => undefined });
+      await firstStart;
+      expect(raceAdapter.status().running).toBe(true);
+      expect(raceAdapter.status().connected).toBe(true);
+      await raceAdapter.stop();
+      const raceCalls = readFileSync(raceLog, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as string[]);
+      expect(raceCalls.filter((a) => a.includes('auth')).length).toBe(2);
+      expect(raceCalls.some((a) => a.includes('im.message.receive_v1'))).toBe(true);
+      expect(raceCalls.some((a) => a.includes('card.action.trigger'))).toBe(true);
+
+      // SF-02 + SF-03 + SF-05 + SF-06: Offline --verify fallback, ENOENT detection, invalid profile 0 spawns,
+      // frozen profile across env mutation, plus ou_ card / oc_ text / replyToMessageId forwarding!
+      const fallbackLog = join(fakeHome, 'fallback-log.jsonl');
+      const fallbackStub = join(fakeHome, 'fallback-lark.mjs');
+      writeFileSync(
+        fallbackStub,
+        `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(fallbackLog)}, JSON.stringify(args) + '\\n');
+if (args.includes('--verify')) {
+  process.stderr.write('network unreachable\\n');
+  process.exit(1);
+}
+if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, brand: 'feishu', appId: 'cli_offline', identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+}
+if (args.includes('+messages-send') || args.includes('+messages-reply')) {
+  process.stdout.write(JSON.stringify({ ok: true, data: { message_id: 'om_fb_1' } }));
+  process.exit(0);
+}
+process.stdin.resume();
+process.stdin.on('end', () => process.exit(0));
+process.stderr.write('[event] ready\\n');
+setInterval(() => {}, 10000);
+`,
+        { mode: 0o755 },
+      );
+
+      // Invalid profile MUST NOT invoke subprocess at all (verify exact 0-delta spawn count!)
+      const beforeInvalidCount = existsSync(fallbackLog)
+        ? readFileSync(fallbackLog, 'utf8').trim().split('\n').filter(Boolean).length
+        : 0;
+      const badProbe = await probeLarkCliStatus({ bin: fallbackStub, profile: '--evil' });
+      expect(badProbe.installed).toBe(false);
+      expect(badProbe.error).toContain('LARK_INVALID_PROFILE');
+      const afterInvalidCount = existsSync(fallbackLog)
+        ? readFileSync(fallbackLog, 'utf8').trim().split('\n').filter(Boolean).length
+        : 0;
+      expect(afterInvalidCount).toBe(beforeInvalidCount);
+
+      // Missing binary reports installed=false via err.code === ENOENT
+      const missingProbe = await probeLarkCliStatus({ bin: join(fakeHome, 'nonexistent-lark-cli'), profile: '' });
+      expect(missingProbe.installed).toBe(false);
+      expect(missingProbe.error).toContain('未安装');
+
+      // Offline --verify falls back cleanly to `auth status --json`
+      const offlineProbe = await probeLarkCliStatus({ bin: fallbackStub, profile: 'tekon' });
+      expect(offlineProbe).toMatchObject({
+        installed: true,
+        botReady: true,
+        profile: 'tekon',
+        appId: 'cli_offline',
+      });
+
+      // Adapter constructed with no profile freezes default profile even if TEKON_LARK_PROFILE is later set
+      const frozenAdapter = new LarkCliImAdapter({ bin: fallbackStub, readyTimeoutMs: 2000 });
+      process.env.TEKON_LARK_PROFILE = 'mutated_later';
+      await frozenAdapter.start({ onMessage: async () => undefined, onCardAction: async () => undefined });
+      await frozenAdapter.stop();
+
+      // Send paths: oc_ text, ou_ card, text reply, card reply with profile, invalid target 0-delta spawn
+      const profAdapter = new LarkCliImAdapter({ bin: fallbackStub, profile: 'tekon' });
+      await profAdapter.sendText('oc_text_chat', 'hi chat');
+      await profAdapter.sendStatusCard('ou_card_user', cardPayload);
+      await profAdapter.sendText('oc_text_chat', 'hi reply', 'om_parent_1');
+      await profAdapter.sendStatusCard('oc_text_chat', cardPayload, 'om_card_parent_1');
+      const beforeBadTarget = readFileSync(fallbackLog, 'utf8').trim().split('\n').length;
+      await expect(profAdapter.sendText('oc_text_chat', 'bad reply', '-evil')).rejects.toThrow(
+        /LARK_INVALID_TARGET/u,
+      );
+      expect(readFileSync(fallbackLog, 'utf8').trim().split('\n').length).toBe(beforeBadTarget);
+
+      const fbCalls = readFileSync(fallbackLog, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as string[]);
+      expect(fbCalls.some((a) => a.includes('--evil'))).toBe(false);
+      expect(fbCalls.some((a) => a.includes('mutated_later'))).toBe(false);
+      expect(fbCalls).toContainEqual(['--profile', 'tekon', 'auth', 'status', '--json', '--verify']);
+      expect(fbCalls).toContainEqual(['--profile', 'tekon', 'auth', 'status', '--json']);
+      const ocTextCall = fbCalls.find((a) => a.includes('oc_text_chat') && a.includes('+messages-send'));
+      expect(ocTextCall?.slice(0, 2)).toEqual(['--profile', 'tekon']);
+      expect(ocTextCall).toContain('--chat-id');
+      const ouCardCall = fbCalls.find((a) => a.includes('ou_card_user') && a.includes('+messages-send'));
+      expect(ouCardCall?.slice(0, 2)).toEqual(['--profile', 'tekon']);
+      expect(ouCardCall).toContain('--user-id');
+      const replyCall = fbCalls.find((a) => a.includes('om_parent_1') && a.includes('+messages-reply'));
+      expect(replyCall?.slice(0, 2)).toEqual(['--profile', 'tekon']);
+      expect(replyCall).toContain('--message-id');
+      const cardReplyCall = fbCalls.find((a) => a.includes('om_card_parent_1') && a.includes('+messages-reply'));
+      expect(cardReplyCall?.slice(0, 2)).toEqual(['--profile', 'tekon']);
+      expect(cardReplyCall).toContain('--message-id');
+      expect(cardReplyCall).toContain('interactive');
+    } finally {
+      if (prevEnvProfile === undefined) delete process.env.TEKON_LARK_PROFILE;
+      else process.env.TEKON_LARK_PROFILE = prevEnvProfile;
+    }
+  });
+
+  it('B6: closes MF-01-R2 (exit vs delayed close), MF-02-R2 (boolean-false/error JSON), MF-03-R2 (Gen-1 cleanup isolation), MF-04-R2 (zero startup-failure side effects) & SF-03/05', async () => {
+    const fakeHome = makeTmp('tekon-m1b-lark-r2-');
+    const prevEnvProfile = process.env.TEKON_LARK_PROFILE;
+    delete process.env.TEKON_LARK_PROFILE;
+    const adaptersToClean: LarkCliImAdapter[] = [];
+
+    try {
+      // MF-02-R2: Reject boolean false / waiting state / error envelopes / object sender_id!
+      expect(isLarkConsumerReadyStderrLine('[event] ready=false')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] connected: false')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('waiting for state=ready')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] status=ready')).toBe(true);
+      expect(
+        parseLarkMessageEventLine(
+          JSON.stringify({
+            ok: false,
+            error: 'bad',
+            message_id: 'om_a',
+            chat_id: 'oc_a',
+            sender_id: {},
+            text: 'bad',
+          }),
+        ),
+      ).toBeNull();
+      expect(
+        parseLarkMessageEventLine(
+          JSON.stringify({
+            message_id: 'om_b',
+            chat_id: 'oc_b',
+            sender_id: { open_id: 'ou_nested' },
+            text: 'bad',
+          }),
+        ),
+      ).toBeNull();
+      expect(
+        parseLarkCardActionEventLine(
+          JSON.stringify({
+            ok: false,
+            event_id: 'ev_1',
+            chat_id: 'oc_a',
+            operator_id: 'ou_a',
+            action_value: { action: 'task.pause' },
+          }),
+        ),
+      ).toBeNull();
+      // SF-04: Reject leading/trailing control chars before trim
+      expect(() => assertSafeLarkProfile('tekon\n')).toThrow(/LARK_INVALID_PROFILE/u);
+      expect(() => assertSafeLarkTarget('\toc_123')).toThrow(/LARK_INVALID_TARGET/u);
+
+      // MF-02-R2 subprocess: `[event] ready=false` MUST NOT connect!
+      const boolFalseStub = join(fakeHome, 'bool-false.mjs');
+      writeFileSync(
+        boolFalseStub,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+} else {
+  process.stderr.write('[event] ready=false\\n');
+  process.stderr.write('[event] connected: false\\n');
+  process.stderr.write('waiting for state=ready\\n');
+  process.stdout.write(JSON.stringify({ ok: false, error: 'bad', message_id: 'om_a', chat_id: 'oc_a', sender_id: {}, text: 'bad' }) + '\\n');
+  process.stdin.resume();
+  process.stdin.on('end', () => process.exit(0));
+  setInterval(() => {}, 10000);
+}
+`,
+        { mode: 0o755 },
+      );
+      let falseHandlerCalled = false;
+      const boolFalseAdapter = new LarkCliImAdapter({ bin: boolFalseStub, profile: '', readyTimeoutMs: 250 });
+      adaptersToClean.push(boolFalseAdapter);
+      await expect(
+        boolFalseAdapter.start({
+          onMessage: async () => {
+            falseHandlerCalled = true;
+          },
+          onCardAction: async () => {
+            falseHandlerCalled = true;
+          },
+        }),
+      ).rejects.toThrow(/LARK_CONSUMER_START_FAILED/u);
+      expect(falseHandlerCalled).toBe(false);
+      expect(boolFalseAdapter.status().connected).toBe(false);
+
+      // MF-01-R2: Message consumer exits with code 3 while a grandchild holds inherited stdio open (close delayed!)
+      // -> `exit` listener MUST catch it immediately and fail start()!
+      const exitBeforeCloseStub = join(fakeHome, 'exit-before-close.mjs');
+      writeFileSync(
+        exitBeforeCloseStub,
+        `#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+} else if (args.includes('im.message.receive_v1')) {
+  process.stderr.write('[event] ready\\n');
+  // Grandchild inherits stdio for 600ms so 'close' is delayed well past parent 'exit'!
+  const hold = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 600)'], { stdio: 'inherit' });
+  hold.unref();
+  setTimeout(() => process.exit(3), 25);
+} else {
+  setTimeout(() => process.stderr.write('[event] ready\\n'), 150);
+  process.stdin.resume();
+  process.stdin.on('end', () => process.exit(0));
+  setInterval(() => {}, 10000);
+}
+`,
+        { mode: 0o755 },
+      );
+      const exitBeforeCloseAdapter = new LarkCliImAdapter({
+        bin: exitBeforeCloseStub,
+        profile: '',
+        readyTimeoutMs: 2000,
+      });
+      adaptersToClean.push(exitBeforeCloseAdapter);
+      await expect(
+        exitBeforeCloseAdapter.start({
+          onMessage: async () => undefined,
+          onCardAction: async () => undefined,
+        }),
+      ).rejects.toThrow(/LARK_CONSUMER_START_FAILED.*code=3/u);
+      expect(exitBeforeCloseAdapter.status().running).toBe(false);
+      expect(exitBeforeCloseAdapter.status().connected).toBe(false);
+
+      // MF-04-R2: Message arrives during startup while card consumer crashes -> ZERO handler invocation & ZERO outbound reply!
+      const startupSideEffectLog = join(fakeHome, 'side-effect.jsonl');
+      const startupFailMsgStub = join(fakeHome, 'startup-fail-msg.mjs');
+      writeFileSync(
+        startupFailMsgStub,
+        `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+} else if (args.includes('+messages-send') || args.includes('+messages-reply')) {
+  appendFileSync(${JSON.stringify(startupSideEffectLog)}, JSON.stringify(args) + '\\n');
+  process.stdout.write(JSON.stringify({ ok: true, data: { message_id: 'om_leaked' } }));
+  process.exit(0);
+} else if (args.includes('im.message.receive_v1')) {
+  process.stdout.write(JSON.stringify({ event_id: 'ev_early_1', message_id: 'om_early_1', chat_id: 'oc_early', chat_type: 'p2p', sender_id: 'ou_u1', text: '/run leaked' }) + '\\n');
+  process.stdin.resume();
+  process.stdin.on('end', () => process.exit(0));
+  setInterval(() => {}, 10000);
+} else {
+  setTimeout(() => process.exit(2), 40);
+  process.stdin.resume();
+}
+`,
+        { mode: 0o755 },
+      );
+      let leakedHandlerInvoked = false;
+      const startupFailAdapter = new LarkCliImAdapter({
+        bin: startupFailMsgStub,
+        profile: '',
+        readyTimeoutMs: 2000,
+      });
+      adaptersToClean.push(startupFailAdapter);
+      await expect(
+        startupFailAdapter.start({
+          onMessage: async () => {
+            leakedHandlerInvoked = true;
+            await new Promise((r) => setTimeout(r, 120));
+            return { ok: true, text: 'should never be sent' };
+          },
+          onCardAction: async () => undefined,
+        }),
+      ).rejects.toThrow(/LARK_CONSUMER_START_FAILED.*code=2/u);
+      await new Promise((r) => setTimeout(r, 200));
+      expect(leakedHandlerInvoked).toBe(false);
+      expect(existsSync(startupSideEffectLog)).toBe(false);
+
+      // MF-03-R2: Deterministic handshake — Gen-1 message consumer crashes unexpectedly while Gen-1 card consumer
+      // stays mid-teardown; Gen-2 starts cleanly in the meantime -> Gen-1 async cleanup MUST NOT overwrite Gen-2 lastError!
+      const genStateFile = join(fakeHome, 'gen-counter.txt');
+      const gen1CrashFlag = join(fakeHome, 'gen1-crash.flag');
+      const gen1CardReleaseFlag = join(fakeHome, 'gen1-card-release.flag');
+      const gen1CardExitedFlag = join(fakeHome, 'gen1-card-exited.flag');
+      writeFileSync(genStateFile, '0', 'utf8');
+      const genIsolationStub = join(fakeHome, 'gen-isolation.mjs');
+      writeFileSync(
+        genIsolationStub,
+        `#!/usr/bin/env node
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  const n = Number(readFileSync(${JSON.stringify(genStateFile)}, 'utf8').trim()) + 1;
+  writeFileSync(${JSON.stringify(genStateFile)}, String(n), 'utf8');
+  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+} else {
+  const gen = Number(readFileSync(${JSON.stringify(genStateFile)}, 'utf8').trim());
+  process.stderr.write('[event] ready\\n');
+  if (gen === 1 && args.includes('im.message.receive_v1')) {
+    const poll = setInterval(() => {
+      if (existsSync(${JSON.stringify(gen1CrashFlag)})) {
+        clearInterval(poll);
+        process.exit(4);
+      }
+    }, 15);
+    process.stdin.resume();
+  } else if (gen === 1 && args.includes('card.action.trigger')) {
+    // Hold exit on SIGTERM until test signals release (after Gen-2 is connected)
+    process.on('SIGTERM', () => {
+      const waitRel = setInterval(() => {
+        if (existsSync(${JSON.stringify(gen1CardReleaseFlag)})) {
+          clearInterval(waitRel);
+          writeFileSync(${JSON.stringify(gen1CardExitedFlag)}, 'done', 'utf8');
+          process.exit(0);
+        }
+      }, 15);
+    });
+    process.stdin.resume();
+    setInterval(() => {}, 10000);
+  } else {
+    process.stdin.resume();
+    process.stdin.on('end', () => process.exit(0));
+    setInterval(() => {}, 10000);
+  }
+}
+`,
+        { mode: 0o755 },
+      );
+      const genAdapter = new LarkCliImAdapter({ bin: genIsolationStub, profile: '', readyTimeoutMs: 4000 });
+      adaptersToClean.push(genAdapter);
+      await genAdapter.start({ onMessage: async () => undefined, onCardAction: async () => undefined });
+      expect(genAdapter.status().connected).toBe(true);
+      // Deterministically trigger Gen-1 message consumer crash AFTER Gen-1 is fully connected
+      writeFileSync(gen1CrashFlag, 'crash', 'utf8');
+      for (let i = 0; i < 100 && genAdapter.status().running; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(genAdapter.status().running).toBe(false);
+      expect(genAdapter.status().lastError).toContain('code=4');
+      // Start Gen-2 BEFORE releasing Gen-1 card consumer teardown
+      await genAdapter.start({ onMessage: async () => undefined, onCardAction: async () => undefined });
+      expect(genAdapter.status()).toEqual({ running: true, connected: true, lastError: null });
+      // Release Gen-1 card consumer and wait for its teardown to complete -> Gen-2 lastError MUST STAY null!
+      writeFileSync(gen1CardReleaseFlag, 'release', 'utf8');
+      for (let i = 0; i < 100 && !existsSync(gen1CardExitedFlag); i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(existsSync(gen1CardExitedFlag)).toBe(true);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(genAdapter.status()).toEqual({ running: true, connected: true, lastError: null });
+      await genAdapter.stop();
+
+      // SF-03 & SF-05: Explicit auth failure under `--verify` MUST NOT fall back to local status,
+      // and stderr mentioning `ENOENT` on an installed binary MUST NOT claim `installed: false`!
+      const strictAuthLog = join(fakeHome, 'strict-auth.jsonl');
+      const strictAuthStub = join(fakeHome, 'strict-auth.mjs');
+      writeFileSync(
+        strictAuthStub,
+        `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+appendFileSync(${JSON.stringify(strictAuthLog)}, JSON.stringify(args) + '\\n');
+if (args.includes('enoent_stderr_prof')) {
+  process.stderr.write('open /tmp/missing.json: ENOENT\\n');
+  process.exit(1);
+} else {
+  process.stdout.write(JSON.stringify({ ok: false, error: 'invalid_app_secret' }));
+  process.exit(1);
+}
+`,
+        { mode: 0o755 },
+      );
+      const explicitAuthFail = await probeLarkCliStatus({ bin: strictAuthStub, profile: 'revoked_prof' });
+      expect(explicitAuthFail.installed).toBe(true);
+      expect(explicitAuthFail.botReady).toBe(false);
+      const strictCalls = readFileSync(strictAuthLog, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as string[]);
+      // Must NOT have retried without `--verify` when explicit structured `{ ok: false }` was returned!
+      expect(strictCalls).toEqual([['--profile', 'revoked_prof', 'auth', 'status', '--json', '--verify']]);
+
+      const stderrEnoentProbe = await probeLarkCliStatus({
+        bin: strictAuthStub,
+        profile: 'enoent_stderr_prof',
+      });
+      expect(stderrEnoentProbe.installed).toBe(true);
+      expect(stderrEnoentProbe.error).not.toContain('未安装');
+    } finally {
+      for (const a of adaptersToClean) {
+        await a.stop().catch(() => {});
+      }
+      if (prevEnvProfile === undefined) delete process.env.TEKON_LARK_PROFILE;
+      else process.env.TEKON_LARK_PROFILE = prevEnvProfile;
+    }
+  });
+
+  it('B7: closes MF-01-R3/R4 (strict ready metadata allowlist), MF-02-R3/R4 (concurrent/crashed stop waits for handlers), and MF-03-R3/R4 (strict --verify fallback)', async () => {
+    const fakeHome = makeTmp('tekon-m1b-lark-r3-');
+    const prevEnvProfile = process.env.TEKON_LARK_PROFILE;
+    delete process.env.TEKON_LARK_PROFILE;
+    const adaptersToClean: LarkCliImAdapter[] = [];
+    const deferredReleases: Array<() => void> = [];
+
+    try {
+      // MF-01-R3 / MF-01-R4 / MF-02-R5: Strict ASCII allowlist rejects misleading prefixes, unbalanced quotes, non-ASCII, and unknown keys!
+      expect(isLarkConsumerReadyStderrLine('[event] ready = 0')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] ready check started')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] ready ok=false')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] ready ok="false"')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] ready status=waiting')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] ready error=invalid_app_secret')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[status=waiting] ready')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] status="ready')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] ready profile=\u212A')).toBe(false);
+      expect(isLarkConsumerReadyStderrLine('[event] ready event_key=im.message.receive_v1')).toBe(true);
+      expect(isLarkConsumerReadyStderrLine('[event] status=ready event_key=card.action.trigger')).toBe(true);
+      expect(isLarkConsumerReadyStderrLine('[event] status="ready"')).toBe(true);
+
+      const misleadingReadyStub = join(fakeHome, 'misleading-ready.mjs');
+      writeFileSync(
+        misleadingReadyStub,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+} else {
+  process.stderr.write('[event] ready check started\\n');
+  process.stderr.write('[event] ready = 0\\n');
+  process.stderr.write('[event] ready ok="false"\\n');
+  process.stderr.write('[event] ready status=waiting\\n');
+  process.stderr.write('[event] ready error=invalid_app_secret\\n');
+  process.stdin.resume();
+  process.stdin.on('end', () => process.exit(0));
+  setInterval(() => {}, 10000);
+}
+`,
+        { mode: 0o755 },
+      );
+      const misleadingAdapter = new LarkCliImAdapter({
+        bin: misleadingReadyStub,
+        profile: '',
+        readyTimeoutMs: 250,
+      });
+      adaptersToClean.push(misleadingAdapter);
+      await expect(
+        misleadingAdapter.start({ onMessage: async () => undefined, onCardAction: async () => undefined }),
+      ).rejects.toThrow(/LARK_CONSUMER_START_FAILED/u);
+      expect(misleadingAdapter.status().connected).toBe(false);
+
+      // MF-02-R3 / MF-02-R4: Deterministic test — consumer crashes while Gen-1 handler is blocked;
+      // BOTH concurrent stop-A and stop-B MUST wait until Gen-1 handler completes before resolving!
+      const crashSignalFile = join(fakeHome, 'trigger-crash.flag');
+      const crashDuringHandlerStub = join(fakeHome, 'crash-during-handler.mjs');
+      writeFileSync(
+        crashDuringHandlerStub,
+        `#!/usr/bin/env node
+import { existsSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('auth')) {
+  process.stdout.write(JSON.stringify({ ok: true, identities: { bot: { available: true, status: 'ready' } } }));
+  process.exit(0);
+} else if (args.includes('im.message.receive_v1')) {
+  process.stderr.write('[event] ready\\n');
+  setTimeout(() => {
+    process.stdout.write(JSON.stringify({ event_id: 'ev_blk_1', message_id: 'om_blk_1', chat_id: 'oc_blk', chat_type: 'p2p', sender_id: 'ou_u1', text: '/status' }) + '\\n');
+  }, 40);
+  const poll = setInterval(() => {
+    if (existsSync(${JSON.stringify(crashSignalFile)})) {
+      clearInterval(poll);
+      process.exit(4);
+    }
+  }, 15);
+  process.stdin.resume();
+} else {
+  process.stderr.write('[event] ready\\n');
+  process.stdin.resume();
+  process.stdin.on('end', () => process.exit(0));
+  setInterval(() => {}, 10000);
+}
+`,
+        { mode: 0o755 },
+      );
+
+      let handlerStartedResolve: () => void = () => {};
+      const handlerStarted = new Promise<void>((r) => {
+        handlerStartedResolve = r;
+      });
+      let releaseHandler: () => void = () => {};
+      const handlerGate = new Promise<void>((r) => {
+        releaseHandler = r;
+      });
+      deferredReleases.push(releaseHandler);
+      let handlerDone = false;
+
+      const crashHandlerAdapter = new LarkCliImAdapter({
+        bin: crashDuringHandlerStub,
+        profile: '',
+        readyTimeoutMs: 2000,
+      });
+      adaptersToClean.push(crashHandlerAdapter);
+      await crashHandlerAdapter.start({
+        onMessage: async () => {
+          handlerStartedResolve();
+          await handlerGate;
+          handlerDone = true;
+        },
+        onCardAction: async () => undefined,
+      });
+      await handlerStarted;
+      // Trigger Gen-1 message consumer crash while onMessage is blocked
+      writeFileSync(crashSignalFile, 'crash', 'utf8');
+      for (let i = 0; i < 40 && crashHandlerAdapter.status().running; i++) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      expect(crashHandlerAdapter.status().running).toBe(false);
+      expect(crashHandlerAdapter.status().lastError).toContain('code=4');
+
+      // Concurrent stop-A + stop-B — NEITHER may resolve while Gen-1 handler is still blocked!
+      let stopAResolved = false;
+      let stopBResolved = false;
+      const stopA = crashHandlerAdapter.stop().then(() => {
+        stopAResolved = true;
+      });
+      const stopB = crashHandlerAdapter.stop().then(() => {
+        stopBResolved = true;
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(stopAResolved).toBe(false);
+      expect(stopBResolved).toBe(false);
+      expect(handlerDone).toBe(false);
+
+      // Unblock Gen-1 handler -> both concurrent stops now complete cleanly!
+      releaseHandler();
+      await Promise.all([stopA, stopB]);
+      expect(stopAResolved).toBe(true);
+      expect(stopBResolved).toBe(true);
+      expect(handlerDone).toBe(true);
+
+      // MF-02-R4 (normal running concurrent stop-A + stop-B without prior crash!)
+      rmSync(crashSignalFile, { force: true });
+      let h2StartedResolve: () => void = () => {};
+      const h2Started = new Promise<void>((r) => {
+        h2StartedResolve = r;
+      });
+      let releaseH2: () => void = () => {};
+      const h2Gate = new Promise<void>((r) => {
+        releaseH2 = r;
+      });
+      deferredReleases.push(releaseH2);
+      let h2Done = false;
+      await crashHandlerAdapter.start({
+        onMessage: async () => {
+          h2StartedResolve();
+          await h2Gate;
+          h2Done = true;
+        },
+        onCardAction: async () => undefined,
+      });
+      await h2Started;
+      let normStopAResolved = false;
+      let normStopBResolved = false;
+      const normStopA = crashHandlerAdapter.stop().then(() => {
+        normStopAResolved = true;
+      });
+      const normStopB = crashHandlerAdapter.stop().then(() => {
+        normStopBResolved = true;
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      expect(normStopAResolved).toBe(false);
+      expect(normStopBResolved).toBe(false);
+      expect(h2Done).toBe(false);
+      releaseH2();
+      await Promise.all([normStopA, normStopB]);
+      expect(normStopAResolved).toBe(true);
+      expect(normStopBResolved).toBe(true);
+      expect(h2Done).toBe(true);
+
+      // MF-03-R3 / MF-03-R4: Strict `--verify` fallback — auth/credential/wrong-flag errors MUST NOT fall back!
+      const verifyMatrixLog = join(fakeHome, 'verify-matrix.jsonl');
+      const verifyMatrixStub = join(fakeHome, 'verify-matrix.mjs');
+      writeFileSync(
+        verifyMatrixStub,
+        `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const profIdx = args.indexOf('--profile');
+const prof = profIdx >= 0 ? args[profIdx + 1] : '';
+appendFileSync(${JSON.stringify(verifyMatrixLog)}, JSON.stringify({ prof, args }) + '\\n');
+if (args.includes('--verify')) {
+  if (prof === 'unrec_cred') {
+    process.stderr.write('unrecognized credentials\\n');
+    process.exit(1);
+  } else if (prof === 'bad_prof_flag') {
+    process.stderr.write('unknown flag: --profile\\n');
+    process.exit(1);
+  } else if (prof === 'bad_prof_hint') {
+    process.stderr.write('unknown flag: --profile (try --verify)\\n');
+    process.exit(1);
+  } else if (prof === 'bare_verify_word') {
+    process.stderr.write('flag provided but not defined: verify\\n');
+    process.exit(1);
+  } else if (prof === 'revoked_econnreset') {
+    process.stderr.write('credentials revoked (ECONNRESET)\\n');
+    process.exit(1);
+  } else if (prof === 'auth_net_word') {
+    process.stderr.write('authentication failed: invalid_app_secret (network available)\\n');
+    process.exit(1);
+  } else if (prof === 'json_auth_econnreset') {
+    process.stdout.write(JSON.stringify({ error: 'credentials revoked', status: 401 }));
+    process.stderr.write('ECONNRESET\\n');
+    process.exit(1);
+  } else if (prof === 'invalid_token_econnreset') {
+    process.stderr.write('invalid_token (ECONNRESET)\\n');
+    process.exit(1);
+  } else if (prof === 'bad_prof_econnreset') {
+    process.stderr.write('unknown flag: --profile (ECONNRESET)\\n');
+    process.exit(1);
+  } else if (prof === 'verify_dot_debug') {
+    process.stderr.write('unknown flag: --verify.debug\\n');
+    process.exit(1);
+  } else if (prof === 'invalid_opt_econnreset') {
+    process.stderr.write('invalid option: --profile (ECONNRESET)\\n');
+    process.exit(1);
+  } else if (prof === 'flag_needs_arg_econnreset') {
+    process.stderr.write('flag needs an argument: --profile (ECONNRESET)\\n');
+    process.exit(1);
+  } else if (prof === 'multi_flag_mixed_verify') {
+    process.stderr.write('unknown flag: --profile\\nunknown option: --verify\\n');
+    process.exit(1);
+  } else if (prof === 'uppercase_verify') {
+    process.stderr.write('unknown flag: --VERIFY\\n');
+    process.exit(1);
+  } else if (prof === 'old_cli_no_verify') {
+    process.stderr.write('unknown flag: --verify\\n');
+    process.exit(1);
+  }
+}
+process.stdout.write(JSON.stringify({ ok: true, brand: 'feishu', identities: { bot: { available: true, status: 'ready' } } }));
+process.exit(0);
+`,
+        { mode: 0o755 },
+      );
+
+      const noFallbackProfiles = [
+        'unrec_cred',
+        'bad_prof_flag',
+        'bad_prof_hint',
+        'bare_verify_word',
+        'revoked_econnreset',
+        'auth_net_word',
+        'json_auth_econnreset',
+        'invalid_token_econnreset',
+        'bad_prof_econnreset',
+        'verify_dot_debug',
+        'invalid_opt_econnreset',
+        'flag_needs_arg_econnreset',
+        'multi_flag_mixed_verify',
+        'uppercase_verify',
+      ];
+      for (const badProf of noFallbackProfiles) {
+        const res = await probeLarkCliStatus({ bin: verifyMatrixStub, profile: badProf });
+        expect(res.installed).toBe(true);
+        expect(res.botReady).toBe(false);
+      }
+      const oldCliRes = await probeLarkCliStatus({ bin: verifyMatrixStub, profile: 'old_cli_no_verify' });
+      expect(oldCliRes.installed).toBe(true);
+      expect(oldCliRes.botReady).toBe(true);
+
+      const matrixEntries = readFileSync(verifyMatrixLog, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as { prof: string; args: string[] });
+      for (const badProf of noFallbackProfiles) {
+        expect(matrixEntries.filter((e) => e.prof === badProf)).toHaveLength(1);
+      }
+      expect(matrixEntries.filter((e) => e.prof === 'old_cli_no_verify')).toHaveLength(2);
+    } finally {
+      for (const release of deferredReleases) {
+        release();
+      }
+      for (const a of adaptersToClean) {
+        await a.stop().catch(() => {});
+      }
+      if (prevEnvProfile === undefined) delete process.env.TEKON_LARK_PROFILE;
+      else process.env.TEKON_LARK_PROFILE = prevEnvProfile;
     }
   });
 });

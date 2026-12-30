@@ -77,6 +77,7 @@ import {
   removeProjectMemory,
   removeTrustedMcpServer,
   renameHubProject,
+  resolveLarkProfile,
   resumeHubWorker,
   resumeOrReconcileWorkerJob,
   revokeHubDevice,
@@ -255,7 +256,17 @@ export async function createHubManager(
   const pendingMounts = new Map<string, Promise<ApiCaller>>();
   const projectRootsById = new Map<string, string>();
   const activeSseByPrincipal = new Map<string, Set<ServerResponse>>();
-  const larkAdapter = new LarkCliImAdapter();
+  const rawLarkProfile = options.env?.TEKON_LARK_PROFILE ?? process.env.TEKON_LARK_PROFILE;
+  let larkProfile: string | undefined;
+  let larkProfileError: Error | null = null;
+  try {
+    larkProfile = resolveLarkProfile(rawLarkProfile, {});
+  } catch (err) {
+    larkProfileError = err instanceof Error ? err : new Error(String(err));
+  }
+  const larkAdapter = larkProfileError
+    ? null
+    : new LarkCliImAdapter({ profile: larkProfile ?? '' });
   const busUnsubs: Array<() => void> = [];
   const lastNotifiedState = new Map<string, string>();
   async function reconcileWorkerJobHandoffInternal(
@@ -640,8 +651,8 @@ export async function createHubManager(
         fetchFn: options.pushFetchFn,
       });
 
-      // 2) MF-B14: Push blueprint-ready / checkpoint / completion cards back to persisted IM task routes
-      if (larkAdapter.status().running) {
+      // 2) MF-B14 + SF-05-R3: Push status cards only when the IM gateway is genuinely connected!
+      if (larkAdapter?.status().connected) {
         const routes = listImTaskRoutes(hubDb, projectId, runId);
         if (routes.length > 0) {
           const card = buildSafeImCard(projectId, projectName, detail, runtimeServerOrigin || undefined);
@@ -1285,11 +1296,15 @@ export async function createHubManager(
               return { items, partialErrors };
             }
             case 'im.status': {
-              const larkCli = await probeLarkCliStatus();
+              const larkCli = await probeLarkCliStatus({
+                profile: larkProfileError ? rawLarkProfile : (larkProfile ?? ''),
+              });
               const bindings = listImBindings(hubDb);
               return {
                 larkCli: larkCli as unknown as Record<string, unknown>,
-                larkGateway: larkAdapter.status(),
+                larkGateway: larkAdapter
+                  ? larkAdapter.status()
+                  : { running: false, connected: false, lastError: larkProfileError?.message ?? null },
                 bindingCount: bindings.length,
               };
             }
@@ -1319,6 +1334,9 @@ export async function createHubManager(
               return { unbound: true };
             }
             case 'im.startLark': {
+              if (larkProfileError || !larkAdapter) {
+                throw larkProfileError ?? new Error('LARK_INVALID_PROFILE: 非法的飞书 profile 配置。');
+              }
               const findProjectForRun = async (
                 imPrincipal: HubPrincipal,
                 runId?: string,
@@ -1480,7 +1498,9 @@ export async function createHubManager(
               return larkAdapter.status();
             }
             case 'im.stopLark': {
-              await larkAdapter.stop();
+              if (larkAdapter) {
+                await larkAdapter.stop();
+              }
               appendHubAuditEvent(hubDb, {
                 type: 'hub.im.gateway_stopped',
                 principalId: principal.id,
@@ -1490,6 +1510,9 @@ export async function createHubManager(
               return { stopped: true };
             }
             case 'im.sendTest': {
+              if (larkProfileError || !larkAdapter) {
+                throw larkProfileError ?? new Error('LARK_INVALID_PROFILE: 非法的飞书 profile 配置。');
+              }
               const chatId = String(inp.chatId ?? '');
               const msg =
                 typeof inp.message === 'string' && inp.message.trim()
@@ -1998,7 +2021,7 @@ export async function createHubManager(
           // ignore
         }
       }
-      await larkAdapter.stop().catch(() => {});
+      await larkAdapter?.stop().catch(() => {});
       for (const principalId of [...activeSseByPrincipal.keys()]) {
         closePrincipalStreams(principalId);
       }

@@ -3,6 +3,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
+import { assertSafeLarkProfile, resolveLarkProfile } from '@tekon/core';
+
 import type { CliIO } from '../lib/context.js';
 import { ensureInitialized } from '../lib/context.js';
 import { resolveProjectRepoPath } from '../lib/path-utils.js';
@@ -24,6 +26,7 @@ export async function commandUi(
       'public-url': { type: 'string' },
       'allowed-hosts': { type: 'string' },
       'im-lark': { type: 'boolean', default: false },
+      'im-lark-profile': { type: 'string' },
     },
     allowPositionals: true,
   });
@@ -33,6 +36,12 @@ export async function commandUi(
       `无效的端口号: ${port}。必须是 1 到 65535 之间的数字。`,
     );
   }
+  const imLarkProfile =
+    args.values['im-lark-profile'] !== undefined
+      ? assertSafeLarkProfile(args.values['im-lark-profile'])
+      : args.values['im-lark']
+        ? resolveLarkProfile(undefined)
+        : undefined;
   const tlsCert = args.values['tls-cert']?.trim();
   const tlsKey = args.values['tls-key']?.trim();
   if ((tlsCert && !tlsKey) || (!tlsCert && tlsKey)) {
@@ -126,6 +135,11 @@ export async function commandUi(
       ...(args.values['public-url'] ? { TEKON_PUBLIC_URL: args.values['public-url'].trim() } : {}),
       ...(args.values['allowed-hosts'] ? { TEKON_ALLOWED_HOSTS: args.values['allowed-hosts'].trim() } : {}),
       ...(args.values['im-lark'] ? { TEKON_IM_LARK: '1' } : {}),
+      ...(args.values['im-lark-profile'] !== undefined
+        ? { TEKON_LARK_PROFILE: imLarkProfile ?? '' }
+        : imLarkProfile
+          ? { TEKON_LARK_PROFILE: imLarkProfile }
+          : {}),
     },
     stdio: 'inherit',
     shell: false,
