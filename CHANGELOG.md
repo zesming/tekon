@@ -1,5 +1,22 @@
 # 变更日志
 
+## 0.49.0 — 2026-12-31
+
+- **M4-G0 里程碑 — 补齐 M2 Worker 增量回写执行闭环与 Run 级硬熔断**：
+  - **Worker→Hub 增量 Git Bundle 回写与防污染落盘（`@tekon/core` / `@tekon/web`）**：
+    - Worker 执行目录迁移至 `~/.tekon/worker/work/` 并严格隔离 `GIT_DIR` 与 `GIT_WORK_TREE`，执行前后校验 `config`/`hooks`/`info`/`commondir` 完整性防篡改；云开发机兼容 root 属主且父目录不可非 root 写入的系统挂载符号链接祖先（如 `/home/<user> -> /data00/home/<user>`），强容器沙箱精确仅放行单任务隔离代码叶子目录 `tekon-wexec-.../workspace`；Hub→Worker 初始仓库快照上限独立为 128 MiB（`MAX_REPO_SNAPSHOT_BUNDLE_BYTES`），Worker→Hub 增量回写/WIP/证据上传保持 20 MiB 硬上限（`MAX_WORKER_ARTIFACT_BYTES`）。
+    - 可写任务完成后回传 `sourceCommit..head` 增量 Git Bundle（协议能力 `writeback_v1`），Hub 在单仓互斥写锁与流式 pack 边界校验下验证基线一致、纯快进、提交数/对象数/展开体积/单 blob/diff 上限、节点写域合规、UTF-8 编码与全量凭据扫描，仅验证全通过后原子更新目标分支（`tekon/<runId>/<nodeId>` 或独立手动分支）并在跨库三态事务内完成落盘与审计，遇任何异常零对象污染。
+  - **Run 级硬熔断与跨设备预算 Outbox 核算（Project Schema v12 / Hub Schema v5）**：
+    - SQLite 幂等升级至 Project Schema v12（`run_budgets`、`run_budget_events`、`run_budget_reservations`）与 Hub Schema v5（`hub_worker_job_progress`、`hub_worker_budget_outbox` 及取消/队列超时/无进展/回写/WIP 扩展列）。
+    - 统一按 token、估算费用（`USD`）、attempt 次数、改派次数与并行扇出数实施 Run 级硬上限预占与实结；覆盖本地工作流、模型容灾链、返工循环与远端 Worker 任务；触顶自动将 Run 转入 `paused`（`pause_reason = 'budget_exceeded'`）并通知人工，永不自动放宽，仅人工显式提高预算或授权后恢复。
+  - **单任务取消、Run 取消下传、实时脱敏进度流与失败现场 WIP 接管**：
+    - 新增 `POST /api/worker/job/progress`（`progress_v1`）、`POST /api/worker/job/wip`（`wip_v1`）与单任务取消（`worker.cancelJob` / `tekon worker cancel`）；Run 取消自动下传所有在途 Worker 任务，Worker 在续租或进度上报时立即收到中止信号；流式日志经跨块跨行状态机脱敏（完整覆盖多行 PEM 私钥块、大小写折叠与单行长度上限）。
+    - 心跳按执行器上报登录态（`authenticated`/`unauthenticated`/`unknown`）并持久化运行时认证失败锁防误派；显式 `targetWorkerId` 未命中按阻断或 `queueTtlMs` 超时转人工（绝不静默替换）；新增无进展超时（`noProgressTimeoutMs`）与 `needs_worker_attention` 状态；失败现场保留于 Worker 本机 `~/.tekon/worker/failed/`（`0o700`，默认 24 小时清理），可经 Hub `tekon worker pull-wip` / `worker.pullWip` 拉回半成品为隔离工作分支供人工接管。
+  - **ArtifactTransport 描述符与 CLI/Web 交互**：
+    - 统一产物描述符（类型、SHA-256、大小、载体位置）并在提交与恢复全链路校验；CLI 新增 `tekon worker cancel`、`tekon worker progress`、`tekon worker pull-wip`、`tekon run budget` 及 `tekon run --max-tokens/--max-cost/--max-attempts/--max-reassignments/--max-fanout`；Web 节点管理与任务详情同步展示预算进度、跨边界审批、取消与进度日志。
+  - **独立对抗审阅与跨设备真机验收**：
+    - 经 Neon × Opus 架构设计协作及 Codex `gpt-6.3-astra` 多轮独立对抗代码审阅清零（最终 **`APPROVE / Must Fix: 0`**）；全仓构建、类型检查与全量回归通过；完成 macOS arm64 本地 Hub + 内置浏览器审批 + 远端 Linux x86_64 `dbc`（`dbc-traex` / `traex` ACP v1 + `DeepSeek-V4.1-Flash-1214`）真机跨设备快照拉取、ACP 写文件、增量 Git Bundle 回写落盘（`wjob_c6ead817-a28` / `12ea764f16b14ab836e11803dc695f945dd8943e`）全链路验收，完整证据归档于 [v0.49.0 M4-G0 验收归档](docs/reviews/2026-12-30-v0.49.0-m4-g0-acceptance.md)。
+
 ## 0.48.2 — 2026-12-30
 
 - **文档勘误与 M4 双层主控协同规划（仅文档，运行行为与 0.48.1 一致）**：

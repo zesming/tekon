@@ -1,12 +1,21 @@
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
 import { parseArgs } from 'node:util';
 
 import {
+  cancelWorkerJobsForRun,
   createAuditLogger,
   createHumanGate,
   createHumanApprovalSummary,
+  createOwnerLocalPrincipal,
   createRepositories,
   evaluateHumanApprovalSummary,
+  getHubProjectByPath,
   migrateDatabase,
+  openHubDatabase,
+  resolveTekonHome,
+  settleInterruptedWorkerJobsBudget,
   findLatestRunFailure,
   ProviderPreflightError,
   readRunRecovery,
@@ -575,12 +584,40 @@ export async function commandCancel(
   await withSessionCommandCtx(
     argv,
     io,
-    async ({ repositories, runId, sessionService }) => {
+    async ({ repositories, runId, sessionService, repoPath }) => {
       const workflow = await repositories.getWorkflowInstance(runId);
       if (!workflow) {
         throw new Error(`未找到运行: ${runId}`);
       }
-      await sessionService.requestCancel({ runId });
+      const cancelRes = await sessionService.requestCancel({ runId });
+      // Cascade Run cancellation to Hub remote Worker jobs ONLY when cancel succeeded (not terminalConflict)!
+      if (!cancelRes.terminalConflict) {
+        try {
+          const userHome = process.env.TEKON_HOME_OVERRIDE;
+          const hubDbFile = join(resolveTekonHome(userHome), 'hub', 'hub.sqlite');
+          if (existsSync(hubDbFile)) {
+            const hubDb = openHubDatabase({ userHome });
+            try {
+              const proj = getHubProjectByPath(hubDb, repoPath);
+              if (proj) {
+                const res = cancelWorkerJobsForRun(hubDb, {
+                  projectId: proj.id,
+                  runId,
+                  actor: createOwnerLocalPrincipal(),
+                  reason: 'RUN_CANCELLED: CLI 取消运行。',
+                });
+                if (res.cancelledJobIds.length > 0) {
+                  settleInterruptedWorkerJobsBudget(hubDb, res.cancelledJobIds);
+                }
+              }
+            } finally {
+              hubDb.close();
+            }
+          }
+        } catch {
+          // Non-fatal cascade; Hub sweeper reconciles cancelled runs periodically
+        }
+      }
       const latest = await repositories.getWorkflowInstance(runId);
       io.stdout.write(
         `runId=${runId} status=${latest?.status ?? 'cancelled'}\n`,

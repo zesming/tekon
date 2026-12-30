@@ -1,10 +1,12 @@
 # Tekon 验收与发布证据索引
 
-维护日期：2026-12-30 · 当前版本以根 `package.json` 为准
+维护日期：2026-12-31 · 当前版本以根 `package.json` 为准
 
 这是 `docs/reviews/` 的固定入口。当前产品、交互和运行时口径见[文档总索引](../README.md)；本页只登记正式验收、发布证据和仍需人工判断的边界。历史过程报告不再作为第二套规范。
 
 ## 当前结论
+
+v0.49.0（**M4-G0 补齐 M2 Worker 增量代码回写闭环与 Run 级硬熔断**：Worker→Hub `sourceCommit..head` 增量 Git Bundle 回写与防污染原子落盘、128 MiB 初始快照与 20 MiB 上传限额分离、跨块跨行流式脱敏进度上报 `progress_v1`、单任务取消与 Run 取消下传、心跳执行器登录态探测与运行时锁定、显式 `pin` 阻断与排队时限、失败现场 `0o700` 保留与 `pull-wip` 分支拉回、ArtifactTransport 内容寻址描述符、Project Schema v12 / Hub Schema v5 五维 Run 级硬熔断与跨库 Outbox 核算、以及云开发机 root 挂载符号链接祖先与强容器单任务叶子目录兼容）已完成 **Codex `gpt-6.3-astra` 多轮独立对抗复审最终清零（`APPROVE / Must Fix: 0`）**、全仓自动化回归（304/304 文件，3,090+ passed / 1 skipped）以及 **macOS 本地 Hub + 内置浏览器审批 + 远端 Linux `dbc`（`dbc-traex` / `traex` ACP v1 + `DeepSeek-V4.1-Flash-1214`）真实跨设备增量 Git Bundle 回写落盘验收**（任务 `wjob_c6ead817-a28`，落地提交 `12ea764f16b14ab836e11803dc695f945dd8943e`，浏览器 0 控制台报错与 0 HTTP >= 400 错误，结论 `PASS`），完整证据见[v0.49.0 M4-G0 验收归档](2026-12-30-v0.49.0-m4-g0-acceptance.md)。
 
 v0.47.2（**真实飞书机器人隔离联调与 IM 网关生命周期加固**：新增 `lark-cli --profile` / `--im-lark-profile` / `TEKON_LARK_PROFILE` 多机器人隔离、目标 `ou_`/`oc_` 自动分流、冷启动顺序拉起防 Event Bus 竞态、纯 ASCII 整行 ready 白名单、`exit`/`close` 双监听、启动期事件有界缓冲、并发 `stop()` 全量在途处理器等待、以及严格 `--verify` 失败不掩盖认证错误的降级边界）已完成 **Codex `gpt-6.3-astra` 7 轮独立对抗复审清零（`APPROVE / Must Fix: 0`）**、全仓自动化回归（301/301 文件 3,064 passed / 1 skipped）及**真实飞书机器人「糖糕」（`cli_aa43610b9cb81cc1`）纯出站双向控制 + Card 2.0 按钮回调实测**（`run_06d24e17-ac9`、`hevt_d3c14cf4-78b9-4004-abb6-59f8daa71d7a`，零干扰默认飞书助手，结论 `PASS`），完整证据见[v0.47.2 真实飞书机器人隔离联调验收归档](2026-12-30-v0.47.2-lark-live-acceptance.md)。
 
@@ -36,7 +38,8 @@ v0.26.0 的 PR #35 已合并。遗留问题的发布影响及 v0.26.1 产物诊�
 
 | 记录 | 保留原因与证明范围 |
 | --- | --- |
-| [2026-12-30 v0.47.2 真实飞书机器人隔离联调验收（MD）](2026-12-30-v0.47.2-lark-live-acceptance.md) · [HTML](2026-12-30-v0.47.2-lark-live-acceptance.html) | 当前 v0.47.2 正式验收归档：补齐真实飞书机器人「糖糕」（`cli_aa43610b9cb81cc1`）独立 `lark-cli --profile tekon` 隔离双向控制与 Card 2.0 按钮回调实测（`run_06d24e17-ac9`、`hevt_d3c14cf4-78b9-4004-abb6-59f8daa71d7a`）、冷启动顺序拉起与并发停机加固、Codex `gpt-6.3-astra` 7 轮复审清零（`APPROVE / Must Fix: 0`）及全仓回归通过。 |
+| [2026-12-30 v0.49.0 M4-G0 Worker 增量回写与 Run 级硬熔断验收（MD）](2026-12-30-v0.49.0-m4-g0-acceptance.md) · [HTML](2026-12-30-v0.49.0-m4-g0-acceptance.html) | 当前 v0.49.0 正式验收归档：记录 M4-G0 全量交付、Codex `gpt-6.3-astra` 多轮独立对抗复审清零（`APPROVE / Must Fix: 0`）、全仓 304/304 回归测试，以及 macOS Hub + 内置浏览器审批 + 远端 Linux `dbc`（`dbc-traex` / `traex` ACP v1 + `DeepSeek-V4.1-Flash-1214`）真实跨设备增量 Git Bundle 回写落盘实测（`wjob_c6ead817-a28` / `12ea764f16b14ab836e11803dc695f945dd8943e`）与剩余边界说明。 |
+| [2026-12-30 v0.47.2 真实飞书机器人隔离联调验收（MD）](2026-12-30-v0.47.2-lark-live-acceptance.md) · [HTML](2026-12-30-v0.47.2-lark-live-acceptance.html) | v0.47.2 正式验收归档：补齐真实飞书机器人「糖糕」（`cli_aa43610b9cb81cc1`）独立 `lark-cli --profile tekon` 隔离双向控制与 Card 2.0 按钮回调实测（`run_06d24e17-ac9`、`hevt_d3c14cf4-78b9-4004-abb6-59f8daa71d7a`）、冷启动顺序拉起与并发停机加固、Codex `gpt-6.3-astra` 7 轮复审清零（`APPROVE / Must Fix: 0`）及全仓回归通过。 |
 | [2026-12-30 v0.47.1 真实跨 OS 与双容器/双 ACP 实机验收（MD）](2026-12-30-v0.47.1-real-host-cross-os-acceptance.md) · [HTML](2026-12-30-v0.47.1-real-host-cross-os-acceptance.html) | v0.47.1 正式验收归档：补齐真实 macOS Apple `container` 1.8.0 + Linux `dbc` Docker 29.7.2 双容器强沙箱、本机 `agy acp` 1.6.5 + `dbc` `traex acp` 0.225.0 多轮 `session/resume`、macOS ↔ Linux HTTPS TLS + Git Bundle 跨物理机 Worker 联调（`wjob_f3e0f631-3dc`、`wjob_f287d223-2bc`）、Codex `gpt-6.3-astra` 复审清零（`APPROVE / Must Fix: 0`）及全仓 301/301（3,060 passed）。 |
 | [2026-12-30 v0.47.0 M3 开放生态、强沙箱与团队治理验收（MD）](2026-12-30-v0.47.0-m3-acceptance.md) · [HTML](2026-12-30-v0.47.0-m3-acceptance.html) | v0.47.0 M3 正式验收归档：记录 M3 全量交付、Issue #50 生产依赖 0 漏洞修补、Codex `gpt-6.3-astra` 6 轮对抗复审清零（9 → `0` `APPROVE`）、全仓 301/301（3,058 passed）+ Playwright 10/10、内置浏览器 + 本机真实 `agy acp --stdio` 握手实测及测试边界说明。 |
 | [2026-12-29 v0.46.0 M2 跨设备执行网与 L2 工具同步验收（MD）](2026-12-29-v0.46.0-m2-acceptance.md) · [HTML](2026-12-29-v0.46.0-m2-acceptance.html) | v0.46.0 正式验收归档：记录 M2 交付、Codex `gpt-6.3-astra` 7 轮对抗复审清零（27 → `0` `APPROVE`）、全仓 298/298（3,045 passed）+ Playwright 10/10、内置浏览器与真实出站 macOS/arm64 `tekon worker` 全流程生命周期实测及安全边界说明。 |

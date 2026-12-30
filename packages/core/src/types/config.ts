@@ -129,6 +129,12 @@ export const agentAdapterConfigSchema = z.object({
    * process environment at execution time; gate commands never see them.
    */
   passthroughEnv: passthroughEnvSchema.optional(),
+  /**
+   * Optional private artifact storage roots (outside the Git workspace, e.g. Worker `<workDir>/storage`)
+   * permitted exclusively for Tekon run artifact output directories (`<root>/.tekon/runs/<runId>/<nodeId>`),
+   * without widening the provider's workspace `filesystemScope`.
+   */
+  artifactOutputRoots: z.array(z.string().min(1)).optional(),
   timeoutMs: z
     .number()
     .int()

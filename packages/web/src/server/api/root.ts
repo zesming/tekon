@@ -168,12 +168,20 @@ export async function createApiCaller(
     circuitBreaker?: ModelCircuitBreaker;
     getHubSettings?: () => HubSettings;
     userHome?: string;
+    /** When true, opens `.tekon/tekon.sqlite` with `fileMustExist: true` (no O_CREAT) to forbid empty DB creation. */
+    fileMustExist?: boolean;
+    /** Optional hook invoked right before `openTekonDatabase` for deterministic TOCTOU regression testing. */
+    onBeforeOpenProjectDb?: (dbPath: string) => void;
   },
 ): Promise<ApiCaller> {
   const projectContext = createProjectContext(input);
   assertProjectDatabaseExists(projectContext);
+  input.onBeforeOpenProjectDb?.(projectContext.dbPath);
 
-  const db = openTekonDatabase({ filename: projectContext.dbPath });
+  const db = openTekonDatabase({
+    filename: projectContext.dbPath,
+    fileMustExist: input.fileMustExist,
+  });
   migrateDatabase(db);
 
   // S6/S7a: one shared write queue serializes legacy tables, session_events,
@@ -456,6 +464,8 @@ export async function createApiCaller(
     session: createSessionRouter(context),
     sessions,
     bus,
+    db,
+    projectRoot: projectContext.projectRoot,
     async close() {
       // Stop admitting automation work, detach listeners, clear timers, and
       // wait for callbacks that had already crossed the listener boundary.

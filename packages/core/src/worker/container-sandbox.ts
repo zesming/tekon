@@ -1,7 +1,9 @@
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, resolve, sep } from 'node:path';
+import { resolve, sep } from 'node:path';
+
+import { assertNoUntrustedSymlinkAncestors } from './git-bundle-sync.js';
 
 export type ContainerRuntimeKind = 'docker' | 'podman' | 'container';
 
@@ -116,58 +118,83 @@ const FORBIDDEN_ENV_PREFIXES = [
   'DOCKER_',
 ];
 
-const OS_MOUNT_SYMLINKS = new Set(['/var', '/tmp', '/etc']);
-
 function assertNoSymlinkPath(targetPath: string): string {
-  let cur = resolve(targetPath);
-  const visited = new Set<string>();
-  while (!visited.has(cur)) {
-    visited.add(cur);
-    if (!OS_MOUNT_SYMLINKS.has(cur) && existsSync(cur)) {
-      if (lstatSync(cur).isSymbolicLink()) {
-        throw new Error(`CONTAINER_SYMLINK_PATH: 拒绝挂载包含符号链接的宿主机路径 '${cur}'。`);
-      }
-    }
-    const parent = dirname(cur);
-    if (parent === cur) break;
-    cur = parent;
-  }
+  assertNoUntrustedSymlinkAncestors(targetPath, {
+    formatError: (cur) => `CONTAINER_SYMLINK_PATH: 拒绝挂载包含符号链接的宿主机路径 '${cur}'。`,
+  });
   if (!existsSync(targetPath)) {
     throw new Error(`CONTAINER_WORKSPACE_MISSING: 宿主机工作区目录不存在 '${targetPath}'。`);
   }
   return realpathSync(targetPath);
 }
 
+const MANAGED_WORKER_WORK_DIR_RE = /^tekon-wexec-[a-zA-Z0-9_-]+-a[1-9]\d*-[0-9a-f]{8}$/u;
+
+function isManagedWorkerJobWorkspace(realWs: string, realTekonRoot: string): boolean {
+  const workPrefix = `${realTekonRoot}${sep}worker${sep}work${sep}`;
+  if (!realWs.startsWith(workPrefix)) return false;
+  const rel = realWs.slice(workPrefix.length);
+  const parts = rel.split(sep);
+  return (
+    parts.length === 2 &&
+    MANAGED_WORKER_WORK_DIR_RE.test(parts[0]!) &&
+    parts[1] === 'workspace'
+  );
+}
+
 /**
  * M3 Strong Sandbox: Rejects mounting filesystem root, user HOME root, or sensitive credential dirs!
+ * Permits ONLY the exact per-job isolated code checkout leaf (`~/.tekon/worker/work/tekon-wexec-.../workspace`),
+ * keeping `~/.tekon`, `hub/`, `worker/`, `work/`, `<workDir>/`, `git-dir/`, `storage/`, and `failed/` blocked.
  */
-export function assertSafeContainerWorkspace(hostWorkspaceDir: string): string {
+export function assertSafeContainerWorkspace(
+  hostWorkspaceDir: string,
+  options: { homeDir?: string } = {},
+): string {
   const realWs = assertNoSymlinkPath(hostWorkspaceDir);
-  const home = resolve(homedir());
-  let realHome = home;
+  const osHome = resolve(homedir());
+  let realOsHome = osHome;
   try {
-    realHome = realpathSync(home);
+    realOsHome = realpathSync(osHome);
   } catch {
     // ignore
   }
-  const forbiddenExact = new Set(['/', '/etc', '/var', '/usr', '/bin', '/sbin', '/System', home, realHome]);
+  const extraHome = options.homeDir ? resolve(options.homeDir) : null;
+  let realExtraHome = extraHome;
+  if (extraHome) {
+    try {
+      realExtraHome = realpathSync(extraHome);
+    } catch {
+      // ignore
+    }
+  }
+  const forbiddenExact = new Set(
+    ['/', '/etc', '/var', '/usr', '/bin', '/sbin', '/System', osHome, realOsHome].concat(
+      extraHome && realExtraHome ? [extraHome, realExtraHome] : [],
+    ),
+  );
   if (forbiddenExact.has(realWs)) {
     throw new Error(
       `CONTAINER_UNSAFE_MOUNT: 拒绝挂载高危根目录或用户主目录 '${realWs}' 至容器。`,
     );
   }
+  const tekonRoots = new Set<string>([`${realOsHome}${sep}.tekon`]);
+  if (realExtraHome) tekonRoots.add(`${realExtraHome}${sep}.tekon`);
   const sensitiveSubpaths = [
-    `${realHome}${sep}.ssh`,
-    `${realHome}${sep}.tekon`,
-    `${realHome}${sep}.aws`,
-    `${realHome}${sep}.gnupg`,
-    `${realHome}${sep}.kube`,
-    `${realHome}${sep}.config`,
+    `${realOsHome}${sep}.ssh`,
+    `${realOsHome}${sep}.aws`,
+    `${realOsHome}${sep}.gnupg`,
+    `${realOsHome}${sep}.kube`,
+    `${realOsHome}${sep}.config`,
+    ...tekonRoots,
     '/var/run',
     '/etc',
   ];
   for (const s of sensitiveSubpaths) {
     if (realWs === s || realWs.startsWith(`${s}${sep}`)) {
+      if (tekonRoots.has(s) && isManagedWorkerJobWorkspace(realWs, s)) {
+        continue;
+      }
       throw new Error(
         `CONTAINER_SENSITIVE_MOUNT: 拒绝挂载敏感凭据或系统目录 '${realWs}' 至容器。`,
       );
@@ -421,6 +448,9 @@ export async function executeInHardenedContainer(
     stdinText?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
+    onOutputLine?: (stream: 'stdout' | 'stderr', line: string) => void;
+    onOutputChunk?: (stream: 'stdout' | 'stderr', chunk: string) => void;
+    onOutputActivity?: () => void;
   } = {},
 ): Promise<ContainerExecutionResult> {
   const built = buildHardenedContainerArgs(spec);
@@ -487,14 +517,71 @@ export async function executeInHardenedContainer(
       timer.unref();
     }
 
+    const MAX_LINE_BUF_CHARS = 16 * 1024;
+    let stdoutLineBuf = '';
+    let stderrLineBuf = '';
+    let suppressStdoutOversized = false;
+    let suppressStderrOversized = false;
+    const emitLines = (stream: 'stdout' | 'stderr', chunkText: string) => {
+      if (options.onOutputChunk) {
+        options.onOutputChunk(stream, chunkText);
+        return;
+      }
+      if (!options.onOutputLine) return;
+      const isStdout = stream === 'stdout';
+      let suppressed = isStdout ? suppressStdoutOversized : suppressStderrOversized;
+      let buf = isStdout ? stdoutLineBuf : stderrLineBuf;
+      let combined = buf + chunkText;
+      const parts = combined.split(/\r?\n/u);
+      let tail = parts.pop() ?? '';
+      for (const line of parts) {
+        if (suppressed) {
+          // Discard remainder of the already-suppressed runaway line; reset on real newline!
+          suppressed = false;
+          continue;
+        }
+        if (line.trim()) options.onOutputLine(stream, line.slice(0, MAX_LINE_BUF_CHARS));
+      }
+      if (suppressed) {
+        tail = '';
+      } else if (tail.length > MAX_LINE_BUF_CHARS) {
+        // NEVER slice an unterminated long line into fake separate lines! Emit ONE safe placeholder
+        // and suppress the rest of this single runaway line until a real `\n` arrives.
+        options.onOutputLine(stream, '[REDACTED:OVERSIZED_UNTERMINATED_LINE]');
+        tail = '';
+        suppressed = true;
+      }
+      if (isStdout) {
+        stdoutLineBuf = tail;
+        suppressStdoutOversized = suppressed;
+      } else {
+        stderrLineBuf = tail;
+        suppressStderrOversized = suppressed;
+      }
+    };
+
     child.stdout.on('data', (chunk: Buffer) => {
+      try {
+        options.onOutputActivity?.();
+      } catch {
+        // ignore
+      }
+      const text = chunk.toString('utf8');
+      emitLines('stdout', text);
       if (stdout.length < MAX_CONTAINER_CAPTURE_BYTES) {
-        stdout += chunk.toString('utf8').slice(0, MAX_CONTAINER_CAPTURE_BYTES - stdout.length);
+        stdout += text.slice(0, MAX_CONTAINER_CAPTURE_BYTES - stdout.length);
       }
     });
     child.stderr.on('data', (chunk: Buffer) => {
+      try {
+        options.onOutputActivity?.();
+      } catch {
+        // ignore
+      }
+      const text = chunk.toString('utf8');
+      emitLines('stderr', text);
       if (stderr.length < MAX_CONTAINER_CAPTURE_BYTES) {
-        stderr += chunk.toString('utf8').slice(0, MAX_CONTAINER_CAPTURE_BYTES - stderr.length);
+        stderr += text.slice(0, MAX_CONTAINER_CAPTURE_BYTES - stderr.length);
       }
     });
 
@@ -505,6 +592,10 @@ export async function executeInHardenedContainer(
     });
 
     child.on('close', (code) => {
+      if (!options.onOutputChunk && options.onOutputLine) {
+        if (!suppressStdoutOversized && stdoutLineBuf.trim()) options.onOutputLine('stdout', stdoutLineBuf);
+        if (!suppressStderrOversized && stderrLineBuf.trim()) options.onOutputLine('stderr', stderrLineBuf);
+      }
       if (timer) clearTimeout(timer);
       options.signal?.removeEventListener('abort', onAbort);
       resolveExec({

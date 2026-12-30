@@ -1,8 +1,13 @@
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import { existsSync, mkdirSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 
 import {
+  abortWorkerReassignIntent,
+  acquireRemoteWritebackLock,
+  acquireWorkerJobWipPullLock,
   addHubProject,
   addLockedCliTool,
   addProjectMemory,
@@ -11,11 +16,17 @@ import {
   appendHubAuditEvent,
   applyRetentionPolicy,
   approveCrossBoundaryWorkerJob,
+  assertHandoffOfferEligibleInTx,
+  assertRegisteredProjectRepoIdentity,
   assertSafeLarkProfile,
   bindImAccount,
   buildSanitizedPushPayload,
   canAccessProject,
+  cancelWorkerJob,
+  cancelWorkerJobsForRun,
+  commitRemoteNodeWritebackAndHandoff,
   completePasskeyRegistration,
+  completeWorkerJob,
   computeLocalHostToolsSyncPlanAsync,
   createHubUser,
   createImCommandRouter,
@@ -24,26 +35,38 @@ import {
   createPasskeyRegistrationChallenge,
   createStepUpChallenge,
   createWorkerEnrollment,
+  createWorkerReassignIntent,
+  deliverPendingBudgetNotifications,
   detectContainerRuntimesAsync,
   disableHubUser,
   dispatchWebPushNotifications,
   doctorMcpServers,
   drainHubWorker,
+  enqueueWorkerBudgetSettlementInTx,
   enqueueWorkerJob,
+  ensureBudgetTripSessionEvent,
   ensureVapidKeyPair,
   evaluateRetentionPlan,
   exportReadOnlyRunBundle,
+  extractAuthoritativeFact1UsageSource,
+  extractWorkerJobUsageForOutbox,
   findDeviceByPrincipalId,
+  flushPendingWorkerBudgetOutbox,
   getHubProject,
   getHubProjectByPath,
   getHubSettings,
+  getLatestWorkerWipArtifact,
+  getRunBudgetSnapshot,
   getWorkerJob,
   grantProjectRole,
   isGitRepoDir,
   isHubGlobalAdmin,
   isPrincipalActive,
+  isWorkerJobCommitInProgress,
+  isWorkerJobWipPullLockAlive,
   issueScopedToken,
   issueUserPrincipalToken,
+  landVerifiedIncrementalBundle,
   LarkCliImAdapter,
   listGlobalSkills,
   listHubDevices,
@@ -58,28 +81,48 @@ import {
   listPasskeyCredentials,
   listProjectMemories,
   listTrustedMcpServers,
+  listWorkerJobProgress,
   listWorkerJobs,
   loadTrustedAcpAgentSpecs,
+  markWorkerJobHandoffCommitPending,
+  markWorkerJobWritebackConflict,
+  markWorkerJobWritebackPending,
+  markWorkerJobWritebackPostCommitConflict,
+  markWorkerJobWritebackProjectRecorded,
+  markWorkerJobWritebackRolledBack,
   migrateDatabase,
   ModelCircuitBreaker,
   openHubDatabase,
   openTekonDatabase,
+  parseWriteScopeJsonStrict,
+  prevalidateHandoffSubmission,
   probeAcpAgent,
   probeLarkCliStatus,
+  readGitRefOid,
   readToolsLock,
   rebindHubProjectPath,
   recommendModelsGroupedByRole,
+  consumeWorkerJobWipPullLockWithAudit,
+  reconcileImmediateWipPullOutcome,
+  reconcileStaleWipPullLock,
+  releaseProjectNodeWipPullLockVerified,
   reconcileWorkerJobHandoffFromProjectDb,
   redactSecrets,
   refreshHubProjectStatus,
   registerPushSubscription,
+  releaseRemoteWritebackLock,
+  releaseRunBudgetReservation,
+  releaseWorkerBudgetReservationChecked,
+  releaseWorkerJobWipPullLock,
   removeGlobalSkill,
   removeHubProject,
   removeLockedCliTool,
   removeProjectMemory,
   removeTrustedMcpServer,
   renameHubProject,
+  reserveRunBudgetSlot,
   resolveLarkProfile,
+  resolveTerminalWorkerJobOutboxUsage,
   resumeHubWorker,
   resumeOrReconcileWorkerJob,
   revokeHubDevice,
@@ -87,16 +130,32 @@ import {
   revokeHubWorker,
   revokeProjectRole,
   routeToWorker,
+  sanitizeWorkerCompletionResult,
+  settleRunBudgetEvent,
   sweepExpiredWorkerLeases,
+  sweepOrphanedProjectWritebackLocks,
   togglePinProjectMemory,
   toPublicWorkerJobView,
   unbindImAccount,
   unregisterPushSubscription,
+  checkCompletionUsagePricingMismatch,
+  getWorkerReassignIntentStatus,
+  hasInvalidPricingIdentity,
+  markWorkerJobWipPullPendingReconcile,
+  registerAbandonedLocalWipPullLock,
+  resolveEffectivePricingIdentity,
   updateHubSettings,
+  updateWorkerJobWipPullOids,
+  verifyAndLandIncrementalBundle,
   verifyExportedRunBundle,
+  verifyIncrementalBundleInIsolation,
+  verifyLandedCommitPackIntegrity,
   verifyStepUpAssertion,
   verifyWorkerJobArtifactRefs,
+  verifyWritebackBundleArtifact,
+  withRepoWritebackLock,
   type AgentDiscoveryRegistry,
+  type ArtifactDescriptor,
   type CliToolPackageManager,
   type HubPrincipal,
   type HubProjectRecord,
@@ -124,6 +183,14 @@ export interface CreateHubManagerOptions {
   publicBaseUrl?: string;
   /** Optional custom fetch injected for deterministic Web Push dispatch tests. */
   pushFetchFn?: typeof fetch;
+  /** Optional hook invoked inside `deliverSingleBudgetNotification` for deterministic delivery & failure-retry testing. */
+  onBudgetNotificationDelivered?: (info: {
+    projectId: string;
+    runId: string;
+    sessionEventSeq: number | null;
+  }) => Promise<void> | void;
+  /** Optional hook invoked right before opening a project SQLite DB (deterministic TOCTOU testing). */
+  onBeforeOpenProjectDb?: (dbPath: string) => void;
   workbenchDiscovery?: AgentDiscoveryRegistry;
   workbenchResolver?: ProviderAdapterResolver;
 }
@@ -149,6 +216,25 @@ export interface HubManager {
     actor?: HubPrincipal,
   ): Promise<ReconcileHandoffOutcome>;
   reconcilePendingHandoffsStep(batchSize?: number): Promise<{ scanned: number; reconciled: number }>;
+  reconcileWritebackCrashStep(batchSize?: number): Promise<{ scanned: number; reconciled: number }>;
+  flushPendingBudgetOutboxStep(limit?: number): Promise<{ processed: number; settled: number; failed: number }>;
+  flushPendingBudgetNotificationsStep(): Promise<void>;
+  sweepOrphanedWritebackLocksStep(): Promise<{ releasedNodeLocks: number; releasedHandoffLocks: number }>;
+  sweepCancelledRunWorkerJobsStep(): Promise<void>;
+  onRunCancelled(projectId: string, runId: string, actor?: HubPrincipal): void;
+  landWorkerWritebackAndComplete(input: {
+    job: WorkerJobRecord;
+    workerId: string;
+    principalId: string;
+    leaseId: string;
+    result: Record<string, unknown>;
+  }): Promise<{ job: WorkerJobRecord; reconciled?: boolean }>;
+  assertClaimAllowedByProjectAndBudget(job: WorkerJobRecord): Promise<void>;
+  settleRemoteBudgetOnComplete(
+    job: WorkerJobRecord,
+    result: Record<string, unknown> | undefined,
+    status: 'completed' | 'failed',
+  ): Promise<void>;
   dispatchHubProcedure(input: {
     path: string;
     rawInput: unknown;
@@ -197,6 +283,7 @@ function mapHubError(err: unknown): never {
     msg.startsWith('STEP_UP_CREDENTIAL_NOT_FOUND') ||
     msg.startsWith('WORKER_NOT_FOUND') ||
     msg.startsWith('WORKER_JOB_NOT_FOUND') ||
+    msg.startsWith('WORKER_WIP_NOT_FOUND') ||
     msg.startsWith('USER_NOT_FOUND') ||
     msg.startsWith('MEMORY_NOT_FOUND') ||
     msg.startsWith('RUN_NOT_FOUND') ||
@@ -219,14 +306,27 @@ function mapHubError(err: unknown): never {
     throw new ApiError('FORBIDDEN', msg);
   }
   if (
+    msg.startsWith('WRITEBACK_') ||
+    msg.startsWith('ARTIFACT_INTEGRITY_FAILED') ||
+    msg.startsWith('ARTIFACT_DESCRIPTOR_MISMATCH')
+  ) {
+    throw new ApiError('UNPROCESSABLE_ENTITY', msg);
+  }
+  if (
     msg.startsWith('PROJECT_EXISTS') ||
     msg.startsWith('USER_EXISTS') ||
     msg.startsWith('REPO_MISMATCH') ||
+    msg.startsWith('PROJECT_REPO_MISMATCH') ||
+    msg.startsWith('PROJECT_FINGERPRINT_MISSING') ||
     msg.startsWith('PUSH_ENDPOINT_CONFLICT') ||
     msg.startsWith('WORKER_LEASE_LOST') ||
     msg.startsWith('WORKER_ENROLL_USED') ||
     msg.startsWith('WORKER_JOB_NOT_INTERRUPTED') ||
     msg.startsWith('WORKER_JOB_STATE_INVALID') ||
+    msg.startsWith('WORKER_PIN_BLOCKED') ||
+    msg.startsWith('WORKER_JOB_COMMIT_PENDING') ||
+    msg.startsWith('WORKER_JOB_CANCELLED') ||
+    msg.startsWith('RUN_BUDGET_EXCEEDED') ||
     msg.startsWith('HANDOFF_RECONCILE_UNKNOWN')
   ) {
     throw new ApiError('CONFLICT', msg);
@@ -385,8 +485,10 @@ export async function createHubManager(
           summary?: string | null;
         }
       | null = null;
+    let projectApi: ApiCaller | null = null;
     try {
-      const api = await resolveProjectApi(job.projectId);
+      const api = await resolveInitializedProjectApi(job.projectId);
+      projectApi = api;
       const hoRes = (await api.handoff.get({ runId: job.runId })) as {
         tasks?: Array<{
           requestId?: string;
@@ -403,11 +505,97 @@ export async function createHubManager(
         reason: `无法连接项目库校验交接状态 (${msg})`,
       };
     }
+
+    // Active recovery for BOTH:
+    // (a) normal handoffs paused in `submitted` with matching idempotencyKey (lease expired), AND
+    // (b) already-`completed` external_tasks whose workbench artifact/node progression was interrupted
+    //     while the workflow is STILL paused on `awaiting_external` for THIS node!
+    const expectedKey = job.handoffCommitKey || `wjob:${job.id}:attempt:${job.attempt}`;
+    const leaseExpired = !job.leaseExpiresAt || job.leaseExpiresAt <= new Date().toISOString();
+    const needsWorkbenchReplayForCompleted = (() => {
+      if (extTask?.status !== 'completed' || extTask.idempotencyKey !== expectedKey || !projectApi) {
+        return false;
+      }
+      const wfNow = projectApi.db
+        .prepare('select status, pause_reason, current_node_id from workflow_instances where id = ?')
+        .get(job.runId) as { status: string; pause_reason: string | null; current_node_id: string | null } | undefined;
+      return wfNow?.pause_reason === 'awaiting_external' && wfNow.current_node_id === job.nodeId;
+    })();
+    if (
+      ((extTask?.status === 'submitted' && extTask.idempotencyKey === expectedKey && leaseExpired) ||
+        needsWorkbenchReplayForCompleted) &&
+      projectApi &&
+      job.internalHandoffToken &&
+      job.handoffCommitResultJson
+    ) {
+      try {
+        const frozenResult = JSON.parse(job.handoffCommitResultJson) as Record<string, unknown>;
+        const summary = typeof frozenResult.summary === 'string' ? frozenResult.summary.trim() : '';
+        if (summary) {
+          const verifiedArtifacts = verifyWorkerJobArtifactRefs(hubDb, job, frozenResult.artifactIds);
+          const evidenceFiles = verifiedArtifacts
+            .filter(({ record }) => record.kind !== 'git_bundle')
+            .map(({ record, bytes }) => ({
+              title: record.filename,
+              filename: record.filename,
+              mimeType: record.mimeType,
+              base64: bytes.toString('base64'),
+            }));
+          await projectApi.handoff.submit({
+            runId: job.runId,
+            requestId: job.requestId,
+            handoffToken: job.internalHandoffToken,
+            idempotencyKey: expectedKey,
+            summary,
+            documentContent:
+              typeof frozenResult.documentContent === 'string'
+                ? frozenResult.documentContent
+                : undefined,
+            executorIdentity:
+              typeof frozenResult.executorIdentity === 'string' && frozenResult.executorIdentity.trim()
+                ? frozenResult.executorIdentity.trim()
+                : `worker:${job.assignedWorkerId ?? 'remote'}`,
+            evidenceFiles,
+          });
+          const refreshed = (await projectApi.handoff.get({ runId: job.runId })) as {
+            tasks?: Array<{
+              requestId?: string;
+              status?: string;
+              idempotencyKey?: string | null;
+              summary?: string | null;
+            }>;
+          };
+          extTask = refreshed.tasks?.find((t) => t.requestId === job.requestId) ?? extTask;
+        }
+      } catch (replayErr) {
+        return {
+          outcome: 'unknown',
+          reason: `重放交接恢复失败 (${replayErr instanceof Error ? replayErr.message : String(replayErr)})`,
+        };
+      }
+    }
+
     // Delegate exact three-state decision + CAS write to shared Core function!
-    return reconcileWorkerJobHandoffFromProjectDb(hubDb, job, {
+    const finalAwaitingExternal = (() => {
+      if (!projectApi) return false;
+      const wfNow = projectApi.db
+        .prepare('select status, pause_reason, current_node_id from workflow_instances where id = ?')
+        .get(job.runId) as { status: string; pause_reason: string | null; current_node_id: string | null } | undefined;
+      return (
+        wfNow?.status === 'paused' &&
+        wfNow.pause_reason === 'awaiting_external' &&
+        wfNow.current_node_id === job.nodeId
+      );
+    })();
+    const rec = reconcileWorkerJobHandoffFromProjectDb(hubDb, job, {
       actor,
-      readExternalTask: () => extTask,
+      readExternalTask: () =>
+        extTask ? { ...extTask, workbenchStillAwaitingExternal: finalAwaitingExternal } : null,
     });
+    if (rec.outcome === 'committed' && job.payload.standaloneManual !== true) {
+      await flushPendingBudgetOutboxInternal(10);
+    }
+    return rec;
   }
 
   // P1-10: Rotating cursor so stuck/unreconcilable records at the front NEVER starve later pending records!
@@ -416,40 +604,107 @@ export async function createHubManager(
     batchSize = 10,
   ): Promise<{ scanned: number; reconciled: number }> {
     const limit = Math.max(1, Math.min(50, batchSize));
+    const nowIso = new Date().toISOString();
+    // Cover ALL non-writeback handoff_commit_state='pending' jobs including expired `running` leases,
+    // strictly isolating conflict/post_commit_conflict writeback states!
+    const whereClause = `
+      job_kind = 'handoff_claim'
+      and handoff_commit_state = 'pending'
+      and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded', 'conflict', 'post_commit_conflict'))
+      and status in ('running', 'interrupted', 'failed', 'cancelled', 'needs_worker_attention')
+      and (status != 'running' or lease_expires_at is null or lease_expires_at <= ?)
+    `;
     let rows = hubDb
       .prepare(
         `select id from hub_worker_jobs
-         where job_kind = 'handoff_claim'
-           and handoff_commit_state = 'pending'
-           and status in ('interrupted', 'failed')
+         where ${whereClause}
            and id > ?
          order by id asc
          limit ?`,
       )
-      .all(lastReconcileCursorId, limit) as Array<{ id: string }>;
+      .all(nowIso, lastReconcileCursorId, limit) as Array<{ id: string }>;
 
     if (rows.length === 0 && lastReconcileCursorId !== '') {
-      // Wrap cursor back to beginning
       lastReconcileCursorId = '';
       rows = hubDb
         .prepare(
           `select id from hub_worker_jobs
-           where job_kind = 'handoff_claim'
-             and handoff_commit_state = 'pending'
-             and status in ('interrupted', 'failed')
+           where ${whereClause}
            order by id asc
            limit ?`,
         )
-        .all(limit) as Array<{ id: string }>;
+        .all(nowIso, limit) as Array<{ id: string }>;
     }
 
     let reconciled = 0;
+    let enqueuedOutbox = false;
     for (const row of rows) {
       lastReconcileCursorId = row.id;
       const j = getWorkerJob(hubDb, row.id);
       if (!j) continue;
       const res = await reconcileWorkerJobHandoffInternal(j);
-      if (res.outcome === 'committed') reconciled += 1;
+      if (res.outcome === 'committed') {
+        reconciled += 1;
+      } else if (res.outcome === 'not_committed' && j.status === 'running') {
+        // Expired `running` job whose P1-A handoff was never committed -> cleanly clear pending,
+        // mark interrupted, AND atomically enqueue durable budget settlement outbox inside same tx!
+        const ts = new Date().toISOString();
+        const tx = hubDb.transaction(() => {
+          const r = hubDb
+            .prepare(
+              `update hub_worker_jobs
+               set status = 'interrupted', handoff_commit_state = null,
+                   error_message = 'HANDOFF_COMMIT_INTERRUPTED: 租约过期且项目库未见交接提交，已回滚至 interrupted。',
+                   updated_at = ?
+               where id = ? and attempt = ? and status = 'running' and handoff_commit_state = 'pending'`,
+            )
+            .run(ts, j.id, j.attempt);
+          if (r.changes === 1) {
+            if (j.assignedWorkerId) {
+              hubDb
+                .prepare(`update hub_workers set active_jobs = max(0, active_jobs - 1), updated_at = ? where id = ?`)
+                .run(ts, j.assignedWorkerId);
+            }
+            if (j.payload.standaloneManual !== true) {
+              let parsedResObj: Record<string, unknown> | null = null;
+              if (j.handoffCommitResultJson) {
+                try {
+                  const parsed = JSON.parse(j.handoffCommitResultJson);
+                  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    parsedResObj = parsed as Record<string, unknown>;
+                  }
+                } catch {
+                  parsedResObj = null;
+                }
+              }
+              const resolvedOutbox = resolveTerminalWorkerJobOutboxUsage(j, parsedResObj, {
+                defaultInterruptUnknown: true,
+              });
+              enqueueWorkerBudgetSettlementInTx(hubDb, {
+                idempotencyKey: `worker_job:${j.id}:${j.attempt}:inv1`,
+                projectId: j.projectId,
+                runId: j.runId,
+                jobId: j.id,
+                attempt: j.attempt,
+                invocationId: 'inv1',
+                reservationId: `wres:${j.id}:a${j.attempt}:inv1`,
+                source: 'worker_job',
+                attemptUnits: 1,
+                usage: resolvedOutbox.usage,
+                unknownReason: resolvedOutbox.unknownReason,
+                nowIso: ts,
+              });
+              enqueuedOutbox = true;
+            }
+          }
+          return r.changes;
+        });
+        const changed = tx.immediate();
+        if (changed === 1) reconciled += 1;
+      }
+    }
+    if (enqueuedOutbox) {
+      await flushPendingBudgetOutboxInternal(10);
     }
     if (rows.length < limit) {
       lastReconcileCursorId = '';
@@ -457,15 +712,1134 @@ export async function createHubManager(
     return { scanned: rows.length, reconciled };
   }
 
-  const workerLeaseSweeper = setInterval(() => {
+  /**
+   * Shared canonical Fact 4 completion result builder used by BOTH normal writeback landing
+   * AND crash recovery so both paths produce 100% equivalent sanitized results and never
+   * fabricate zero-byte descriptors!
+   */
+  function buildCanonicalWritebackCompletionResult(input: {
+    baseResult: Record<string, unknown>;
+    artifactId?: string;
+    artifactSha256: string;
+    artifactSizeBytes: number;
+    baseCommit: string;
+    headCommit: string;
+    branch: string;
+    ref: string;
+    commitCount?: number;
+    changedPaths?: string[];
+  }): Record<string, unknown> {
+    if (!Number.isInteger(input.artifactSizeBytes) || input.artifactSizeBytes <= 0) {
+      throw new Error(
+        `WRITEBACK_RECOVERY_INCOMPLETE: 缺少可证明的回写 Bundle 体积 (${String(input.artifactSizeBytes)})，拒绝合成零字节描述符。`,
+      );
+    }
+    const candidate: Record<string, unknown> = {
+      ...input.baseResult,
+      writeback: {
+        mode: 'bundle',
+        ...(input.artifactId ? { artifactId: input.artifactId } : {}),
+        baseCommit: input.baseCommit,
+        headCommit: input.headCommit,
+        branch: input.branch,
+        ref: input.ref,
+        ...(typeof input.commitCount === 'number' ? { commitCount: input.commitCount } : {}),
+        ...(Array.isArray(input.changedPaths) ? { changedPaths: input.changedPaths } : {}),
+        descriptor: {
+          kind: 'git_bundle',
+          sha256: input.artifactSha256,
+          sizeBytes: input.artifactSizeBytes,
+          location: { type: 'git_ref', ref: input.ref, commit: input.headCommit },
+        },
+      },
+    };
+    const sanitized = sanitizeWorkerCompletionResult(candidate);
+    if (!sanitized) {
+      throw new Error('WRITEBACK_RECOVERY_INCOMPLETE: 无法构造合法的规范回写结果。');
+    }
+    return sanitized;
+  }
+
+  function resolveGitOidSync(repoPath: string, ref = 'HEAD'): string | null {
     try {
-      sweepExpiredWorkerLeases(hubDb);
-      void reconcilePendingHandoffsStepInternal(10);
+      const out = execFileSync('git', ['rev-parse', '--verify', `${ref}^{commit}`], {
+        cwd: repoPath,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      return /^[0-9a-f]{40}$/iu.test(out) ? out.toLowerCase() : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function resolveWritebackBranchName(job: WorkerJobRecord): string {
+    const isStandalone = job.payload.standaloneManual === true;
+    return isStandalone
+      ? `tekon/manual/${job.runId}/${job.nodeId}`
+      : `tekon/${job.runId}/${job.nodeId}`;
+  }
+
+  async function reconcileSingleWritebackJobInternal(
+    job: WorkerJobRecord,
+  ): Promise<{ outcome: 'landed' | 'rolled_back' | 'conflict' | 'active' | 'skipped'; job?: WorkerJobRecord }> {
+    if (
+      job.writebackCommitState !== 'pending' &&
+      job.writebackCommitState !== 'project_recorded'
+    ) {
+      return { outcome: 'skipped' };
+    }
+    const nowIso = new Date().toISOString();
+    // Only reconcile jobs whose active executor lease has expired (strict exclusion with active Fact 2!)
+    if (job.leaseExpiresAt && job.leaseExpiresAt > nowIso) {
+      return { outcome: 'active' };
+    }
+    const isStandalone = job.payload.standaloneManual === true;
+    let verifiedRepoPath: string;
+    try {
+      verifiedRepoPath = assertRegisteredProjectRepoIdentity(hubDb, job.projectId, {
+        requireInitializedDb: !isStandalone,
+      }).repoPath;
+    } catch {
+      return { outcome: 'skipped' };
+    }
+
+    return withRepoWritebackLock(verifiedRepoPath, async () => {
+      // Re-read fresh job & intent fields strictly INSIDE OS lock!
+      const fresh = getWorkerJob(hubDb, job.id);
+      if (
+        !fresh ||
+        fresh.attempt !== job.attempt ||
+        (fresh.writebackCommitState !== 'pending' &&
+          fresh.writebackCommitState !== 'project_recorded')
+      ) {
+        return { outcome: 'skipped' as const };
+      }
+      if (fresh.leaseExpiresAt && fresh.leaseExpiresAt > new Date().toISOString()) {
+        return { outcome: 'active' as const };
+      }
+      const targetRef =
+        fresh.writebackTargetRef || `refs/heads/${resolveWritebackBranchName(fresh)}`;
+      const branchName = targetRef.replace(/^refs\/heads\//u, '');
+      const expectedOld = fresh.writebackOldOid ?? '0000000000000000000000000000000000000000';
+      const expectedNew = fresh.writebackNewOid;
+
+      const actualOid = (await readGitRefOid(verifiedRepoPath, targetRef)) ??
+        '0000000000000000000000000000000000000000';
+
+      if (expectedNew && actualOid === expectedNew) {
+        // R4-08: NEVER trust ref OID equality alone — re-prove commit reachability & pack integrity on disk!
+        await verifyLandedCommitPackIntegrity(verifiedRepoPath, expectedNew, {
+          baseOid: expectedOld !== '0000000000000000000000000000000000000000' ? expectedOld : null,
+        });
+        // Git ref landed & pack integrity verified! Replay Fact 3 if not yet project_recorded, then converge Fact 4!
+        if (!isStandalone && fresh.writebackCommitState !== 'project_recorded') {
+          const api = await resolveInitializedProjectApi(fresh.projectId);
+          type Fact1HandoffPayload = {
+            summary?: string;
+            documentContent?: string;
+            executorIdentity?: string;
+            handoffCommitKey?: string;
+            evidenceArtifactIds?: string[];
+            canonicalResult?: { executorIdentity?: string };
+          };
+          let hoPayload: Fact1HandoffPayload | null = null;
+          if (fresh.writebackHandoffPayloadJson) {
+            try {
+              hoPayload = JSON.parse(fresh.writebackHandoffPayloadJson) as Fact1HandoffPayload;
+            } catch {
+              hoPayload = null;
+            }
+          }
+          const frozenExecIdentity =
+            typeof hoPayload?.executorIdentity === 'string' && hoPayload.executorIdentity.trim()
+              ? hoPayload.executorIdentity.trim()
+              : typeof hoPayload?.canonicalResult?.executorIdentity === 'string' &&
+                  hoPayload.canonicalResult.executorIdentity.trim()
+                ? hoPayload.canonicalResult.executorIdentity.trim()
+                : `worker:${fresh.assignedWorkerId ?? 'remote'}`;
+          try {
+            if (
+              fresh.jobKind === 'handoff_claim' &&
+              fresh.requestId &&
+              fresh.internalHandoffToken
+            ) {
+              const evArtifacts = verifyWorkerJobArtifactRefs(
+                hubDb,
+                fresh,
+                hoPayload?.evidenceArtifactIds ?? [],
+              )
+                .filter(({ record }) => record.kind !== 'git_bundle')
+                .map(({ record, bytes }) => ({
+                  title: record.filename,
+                  filename: record.filename,
+                  mimeType: record.mimeType,
+                  base64: bytes.toString('base64'),
+                }));
+              await api.handoff.submit({
+                runId: fresh.runId,
+                requestId: fresh.requestId,
+                handoffToken: fresh.internalHandoffToken,
+                idempotencyKey:
+                  hoPayload?.handoffCommitKey || `wjob:${fresh.id}:attempt:${fresh.attempt}`,
+                summary:
+                  hoPayload?.summary?.trim() ||
+                  '远端代码回写已在故障恢复期间收敛落地。',
+                documentContent: hoPayload?.documentContent,
+                executorIdentity: frozenExecIdentity,
+                evidenceFiles: evArtifacts,
+                writebackCommit: {
+                  jobId: fresh.id,
+                  branchName,
+                  baseCommitSha: fresh.writebackSourceCommit ?? expectedOld,
+                  headCommitSha: expectedNew,
+                  attemptGeneration: fresh.writebackAttemptGeneration ?? 1,
+                },
+              });
+            } else if (fresh.jobKind === 'handoff_claim') {
+              throw new Error(
+                `WRITEBACK_RECOVERY_INCOMPLETE: handoff_claim 任务 '${fresh.id}' 缺少 requestId 或 internalHandoffToken，无法自动收敛交接状态。`,
+              );
+            } else {
+              commitRemoteNodeWritebackAndHandoff(api.db, {
+                runId: fresh.runId,
+                nodeId: fresh.nodeId,
+                branchName,
+                baseCommitSha: fresh.writebackSourceCommit ?? expectedOld,
+                headCommitSha: expectedNew,
+                attemptGeneration: fresh.writebackAttemptGeneration ?? 1,
+                jobId: fresh.id,
+                handoff: null,
+              });
+            }
+          } catch (fact3Err) {
+            const errMsg = fact3Err instanceof Error ? fact3Err.message : String(fact3Err);
+            let isDeterministicConflict =
+              errMsg.startsWith('WRITEBACK_STALE_GENERATION') ||
+              errMsg.startsWith('HANDOFF_IDEMPOTENCY_CONFLICT') ||
+              errMsg.startsWith('HANDOFF_INVALID_STATE') ||
+              errMsg.startsWith('HANDOFF_EXPIRED') ||
+              errMsg.startsWith('NODE_NOT_FOUND') ||
+              errMsg.startsWith('RUN_NOT_FOUND') ||
+              errMsg.startsWith('WRITEBACK_RECOVERY_INCOMPLETE');
+            // Also recognize unrecoverable missing project lock when Git ref ALREADY landed on newOid:
+            // (a) node lock missing with ANY mismatched commit fact (branch_name, commit_sha, remote_base_sha, attempt_generation)
+            // (b) handoff_claim with missing external_tasks row or missing handoff lock (even when node lock is still held by this job!)
+            if (!isDeterministicConflict && errMsg.startsWith('WRITEBACK_LOCK_CONFLICT')) {
+              try {
+                const expectedBaseSha = fresh.writebackSourceCommit ?? expectedOld;
+                const expectedGen = fresh.writebackAttemptGeneration ?? 1;
+                const nCheck = api.db
+                  .prepare(
+                    `select pending_writeback_job_id, branch_name, commit_sha, remote_base_sha, attempt_generation
+                     from nodes where id = ? and run_id = ?`,
+                  )
+                  .get(fresh.nodeId, fresh.runId) as
+                  | {
+                      pending_writeback_job_id: string | null;
+                      branch_name: string | null;
+                      commit_sha: string | null;
+                      remote_base_sha: string | null;
+                      attempt_generation: number | null;
+                    }
+                  | undefined;
+                const nodeFactsMatch = Boolean(
+                  nCheck &&
+                    nCheck.branch_name === branchName &&
+                    nCheck.commit_sha === expectedNew &&
+                    nCheck.remote_base_sha === expectedBaseSha &&
+                    Number(nCheck.attempt_generation ?? 1) === expectedGen,
+                );
+                if (!nCheck || (nCheck.pending_writeback_job_id === null && !nodeFactsMatch)) {
+                  isDeterministicConflict = true;
+                }
+                if (!isDeterministicConflict && fresh.jobKind === 'handoff_claim') {
+                  const extCheck = fresh.requestId
+                    ? (api.db
+                        .prepare(
+                          `select status, pending_writeback_job_id
+                           from external_tasks where run_id = ? and request_id = ?`,
+                        )
+                        .get(fresh.runId, fresh.requestId) as
+                        | {
+                            status: string;
+                            pending_writeback_job_id: string | null;
+                          }
+                        | undefined)
+                    : undefined;
+                  if (
+                    !extCheck ||
+                    (extCheck.pending_writeback_job_id === null && extCheck.status !== 'completed') ||
+                    (extCheck.pending_writeback_job_id === null &&
+                      extCheck.status === 'completed' &&
+                      !nodeFactsMatch)
+                  ) {
+                    isDeterministicConflict = true;
+                  }
+                }
+              } catch {
+                // treat DB read error as transient
+              }
+            }
+            // DB-confirmed missing external_tasks row (`HANDOFF_NOT_FOUND`) on handoff_claim is also deterministic!
+            if (
+              !isDeterministicConflict &&
+              errMsg.startsWith('HANDOFF_NOT_FOUND') &&
+              fresh.jobKind === 'handoff_claim'
+            ) {
+              try {
+                const extExists = fresh.requestId
+                  ? api.db
+                      .prepare(
+                        'select 1 from external_tasks where run_id = ? and request_id = ? limit 1',
+                      )
+                      .get(fresh.runId, fresh.requestId)
+                  : undefined;
+                if (!extExists) {
+                  isDeterministicConflict = true;
+                }
+              } catch {
+                // DB read error stays transient
+              }
+            }
+            if (!isDeterministicConflict) {
+              throw fact3Err;
+            }
+            // Release ONLY this job's own project locks (preserving new-generation facts & other jobs' locks)
+            try {
+              const unlockTx = api.db.transaction(() => {
+                api.db
+                  .prepare(
+                    `update nodes set pending_writeback_job_id = null, updated_at = ?
+                     where id = ? and run_id = ? and pending_writeback_job_id = ?`,
+                  )
+                  .run(new Date().toISOString(), fresh.nodeId, fresh.runId, fresh.id);
+                api.db
+                  .prepare(
+                    `update external_tasks set pending_writeback_job_id = null, updated_at = ?
+                     where run_id = ? and pending_writeback_job_id = ?`,
+                  )
+                  .run(new Date().toISOString(), fresh.runId, fresh.id);
+              });
+              unlockTx.immediate();
+            } catch {
+              // ignore lock cleanup failure
+            }
+            // Reuse canonical `markWorkerJobWritebackPostCommitConflict` so `handoff_commit_state` is
+            // cleared to null, frozen Fact 1 usage is preserved in budget outbox, and active_jobs is decremented!
+            const safeReason = redactSecrets(errMsg).content.slice(0, 400);
+            const conflictedJob = markWorkerJobWritebackPostCommitConflict(hubDb, {
+              jobId: fresh.id,
+              expectedAttempt: fresh.attempt,
+              errorMessage: safeReason,
+              allowFromPendingAfterProjectCommit: true,
+            });
+            if (conflictedJob) {
+              await flushPendingBudgetOutboxInternal(10).catch(() => {});
+              return { outcome: 'conflict' as const, job: conflictedJob };
+            }
+            return { outcome: 'skipped' as const };
+          }
+          const recorded = markWorkerJobWritebackProjectRecorded(hubDb, fresh.id, fresh.attempt);
+          if (!recorded) {
+            throw new Error(
+              `WRITEBACK_PROJECT_RECORD_CAS_FAILED: 无法将任务 '${fresh.id}' 推进为 project_recorded，拒绝进入 Fact 4。`,
+            );
+          }
+        }
+        const convergeIso = new Date().toISOString();
+        const tx = hubDb.transaction(() => {
+          const cur = getWorkerJob(hubDb, fresh.id);
+          if (!cur) return null;
+          let recoveredResultObj: Record<string, unknown> | null = cur.result;
+          if (!recoveredResultObj) {
+            type ParsedWbPayload = {
+              summary?: string;
+              documentContent?: string;
+              usage?: Record<string, unknown>;
+              artifactId?: string;
+              artifactSizeBytes?: number;
+              commitCount?: number;
+              changedPaths?: string[];
+              canonicalResult?: Record<string, unknown>;
+            };
+            let parsedHo: ParsedWbPayload | null = null;
+            if (cur.writebackHandoffPayloadJson) {
+              try {
+                parsedHo = JSON.parse(cur.writebackHandoffPayloadJson) as ParsedWbPayload;
+              } catch {
+                parsedHo = null;
+              }
+            }
+            const baseObj: Record<string, unknown> = parsedHo?.canonicalResult
+              ? { ...parsedHo.canonicalResult }
+              : {
+                  summary: parsedHo?.summary || '远端代码回写已在故障恢复期间收敛落地。',
+                  ...(parsedHo?.documentContent ? { documentContent: parsedHo.documentContent } : {}),
+                  ...(parsedHo?.usage ? { usage: parsedHo.usage } : {}),
+                };
+            const recoveredArt = cur.writebackArtifactSha256
+              ? (hubDb
+                  .prepare(
+                    `select id, size_bytes from hub_worker_artifacts
+                     where job_id = ? and attempt = ? and sha256 = ? and wip = 0
+                     order by created_at desc limit 1`,
+                  )
+                  .get(cur.id, cur.attempt, cur.writebackArtifactSha256) as
+                  | { id: string; size_bytes: number }
+                  | undefined)
+              : undefined;
+            const resolvedSize = parsedHo?.artifactSizeBytes ?? recoveredArt?.size_bytes;
+            const resolvedArtifactId = parsedHo?.artifactId ?? recoveredArt?.id;
+            if (!cur.writebackArtifactSha256 || typeof resolvedSize !== 'number' || resolvedSize <= 0) {
+              throw new Error(
+                `WRITEBACK_RECOVERY_INCOMPLETE: 任务 '${cur.id}' 缺少可证明的回写 Bundle 哈希或体积事实，保持待处理以供人工核查。`,
+              );
+            }
+            recoveredResultObj = buildCanonicalWritebackCompletionResult({
+              baseResult: baseObj,
+              artifactId: resolvedArtifactId,
+              artifactSha256: cur.writebackArtifactSha256,
+              artifactSizeBytes: resolvedSize,
+              baseCommit: cur.writebackSourceCommit ?? expectedOld,
+              headCommit: expectedNew,
+              branch: branchName,
+              ref: targetRef,
+              commitCount: parsedHo?.commitCount,
+              changedPaths: parsedHo?.changedPaths,
+            });
+          }
+          const recoveredResultJson = recoveredResultObj ? JSON.stringify(recoveredResultObj) : null;
+          // Project-bound jobs MUST have confirmed `project_recorded` before Fact 4; only standalone may land from `pending`!
+          const allowedStateSql = isStandalone
+            ? `writeback_commit_state in ('pending', 'project_recorded')`
+            : `writeback_commit_state = 'project_recorded'`;
+          const r = hubDb
+            .prepare(
+              `update hub_worker_jobs
+               set status = 'completed',
+                   result_json = coalesce(result_json, ?),
+                   writeback_commit_state = 'landed',
+                   handoff_commit_state = case when job_kind = 'handoff_claim' then 'submitted' else handoff_commit_state end,
+                   completed_at = coalesce(completed_at, ?),
+                   updated_at = ?
+               where id = ? and attempt = ?
+                 and status in ('running', 'interrupted', 'failed', 'cancelled', 'needs_worker_attention', 'completed')
+                 and ${allowedStateSql}`,
+            )
+            .run(recoveredResultJson, convergeIso, convergeIso, fresh.id, fresh.attempt);
+          if (r.changes !== 1) return null;
+          if (cur.assignedWorkerId && (cur.status === 'running' || cur.status === 'leased')) {
+            hubDb
+              .prepare(`update hub_workers set active_jobs = max(0, active_jobs - 1), updated_at = ? where id = ?`)
+              .run(convergeIso, cur.assignedWorkerId);
+          }
+          // Enqueue REAL preserved usage via unified Fact 1 dual-usage validator + terminal resolver inside Fact 4 tx!
+          if (!isStandalone) {
+            let parsedFact1Obj: Record<string, unknown> | null = null;
+            if (cur.writebackHandoffPayloadJson) {
+              try {
+                const parsed = JSON.parse(cur.writebackHandoffPayloadJson);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                  parsedFact1Obj = parsed as Record<string, unknown>;
+                }
+              } catch {
+                parsedFact1Obj = null;
+              }
+            }
+            const authFact1 = extractAuthoritativeFact1UsageSource(parsedFact1Obj, cur);
+            const resolvedOutbox = resolveTerminalWorkerJobOutboxUsage(
+              cur,
+              authFact1.conflict ? null : (authFact1.usageSource ?? recoveredResultObj),
+              { precheckFailed: authFact1.conflict },
+            );
+            enqueueWorkerBudgetSettlementInTx(hubDb, {
+              idempotencyKey: `worker_job:${cur.id}:${cur.attempt}:inv1`,
+              projectId: cur.projectId,
+              runId: cur.runId,
+              jobId: cur.id,
+              attempt: cur.attempt,
+              invocationId: 'inv1',
+              reservationId: `wres:${cur.id}:a${cur.attempt}:inv1`,
+              source: 'worker_job',
+              attemptUnits: 1,
+              usage: resolvedOutbox.usage,
+              unknownReason: resolvedOutbox.unknownReason,
+              nowIso: convergeIso,
+            });
+          }
+          return getWorkerJob(hubDb, fresh.id);
+        });
+        const converged = tx.immediate();
+        if (!converged) {
+          return { outcome: 'skipped' as const };
+        }
+        if (!isStandalone) {
+          await flushPendingBudgetOutboxInternal(10);
+        }
+        return { outcome: 'landed' as const, job: converged };
+      }
+
+      // Check if Fact 3 already committed in project DB (either Hub marked `project_recorded`, OR crash happened
+      // right after project DB committed before Hub updated `project_recorded`) while Git ref diverged!
+      // Verify FULL project facts: branch, commit_sha, remote_base_sha, attempt_generation, and handoff binding!
+      let projectAlreadyCommitted = fresh.writebackCommitState === 'project_recorded';
+      if (!projectAlreadyCommitted && !isStandalone && expectedNew) {
+        try {
+          const api = await resolveInitializedProjectApi(fresh.projectId);
+          const nRow = api.db
+            .prepare(
+              'select branch_name, commit_sha, remote_base_sha, attempt_generation from nodes where id = ? and run_id = ?',
+            )
+            .get(fresh.nodeId, fresh.runId) as
+            | {
+                branch_name: string | null;
+                commit_sha: string | null;
+                remote_base_sha: string | null;
+                attempt_generation: number | null;
+              }
+            | undefined;
+          const nodeFactMatches = Boolean(
+            nRow &&
+              nRow.branch_name === branchName &&
+              nRow.commit_sha === expectedNew &&
+              (fresh.writebackSourceCommit == null || nRow.remote_base_sha === fresh.writebackSourceCommit) &&
+              (fresh.writebackAttemptGeneration == null ||
+                Number(nRow.attempt_generation) === fresh.writebackAttemptGeneration),
+          );
+          if (nodeFactMatches) {
+            if (fresh.jobKind === 'handoff_claim' && fresh.requestId) {
+              const expectedHandoffKey =
+                fresh.handoffCommitKey || `wjob:${fresh.id}:attempt:${fresh.attempt}`;
+              const extRow = api.db
+                .prepare(
+                  `select status, idempotency_key, result_json from external_tasks
+                   where run_id = ? and request_id = ?`,
+                )
+                .get(fresh.runId, fresh.requestId) as
+                | { status: string; idempotency_key: string | null; result_json: string | null }
+                | undefined;
+              let boundJobMatches = false;
+              if (extRow?.result_json) {
+                try {
+                  const parsed = JSON.parse(extRow.result_json) as Record<string, unknown>;
+                  boundJobMatches = parsed.__verifiedWritebackJobId === fresh.id;
+                } catch {
+                  boundJobMatches = false;
+                }
+              }
+              projectAlreadyCommitted = Boolean(
+                extRow &&
+                  extRow.status === 'completed' &&
+                  extRow.idempotency_key === expectedHandoffKey &&
+                  boundJobMatches,
+              );
+            } else {
+              projectAlreadyCommitted = true;
+            }
+          }
+        } catch {
+          // If project DB is temporarily unreachable while Git ref diverged from expectedNew, defer recovery safely!
+          return { outcome: 'skipped' as const };
+        }
+      }
+      if (projectAlreadyCommitted) {
+        const postConflict = markWorkerJobWritebackPostCommitConflict(hubDb, {
+          jobId: fresh.id,
+          expectedAttempt: fresh.attempt,
+          allowFromPendingAfterProjectCommit: fresh.writebackCommitState === 'pending',
+          errorMessage: `WRITEBACK_POST_COMMIT_CONFLICT: 项目库已提交回写事实，但目标引用 '${targetRef}' 当前指向 ${actualOid}（预期 ${expectedNew ?? 'none'}），需人工核查。`,
+        });
+        if (!postConflict) {
+          return { outcome: 'skipped' as const };
+        }
+        if (!isStandalone) {
+          await flushPendingBudgetOutboxInternal(10);
+        }
+        return { outcome: 'conflict' as const, job: postConflict };
+      }
+
+      if (actualOid === expectedOld) {
+        // Git ref never moved — safely roll back Hub (checking CAS result!) & release project lock!
+        const rolled = markWorkerJobWritebackRolledBack(hubDb, {
+          jobId: fresh.id,
+          expectedAttempt: fresh.attempt,
+          targetStatus: 'interrupted',
+          errorMessage: 'WRITEBACK_ROLLED_BACK: 回写落地前发生中断，Git 引用未变更，已安全回滚。',
+        });
+        if (!rolled) {
+          return { outcome: 'skipped' as const };
+        }
+        if (!isStandalone) {
+          try {
+            const api = await resolveInitializedProjectApi(fresh.projectId);
+            releaseRemoteWritebackLock(api.db, {
+              runId: fresh.runId,
+              nodeId: fresh.nodeId,
+              jobId: fresh.id,
+            });
+          } catch {
+            // orphan sweeper will clean up once project DB is reachable
+          }
+          await flushPendingBudgetOutboxInternal(10);
+        }
+        return { outcome: 'rolled_back' as const, job: rolled };
+      }
+
+      // Third OID — mark conflict (checking CAS result!) & require human attention, never auto-rerun!
+      const conflicted = markWorkerJobWritebackConflict(hubDb, {
+        jobId: fresh.id,
+        expectedAttempt: fresh.attempt,
+        errorMessage: `WRITEBACK_CONFLICT: 目标引用 '${targetRef}' 当前指向第三提交 ${actualOid}（预期旧值 ${expectedOld} / 新值 ${expectedNew ?? 'none'}），需人工核查。`,
+      });
+      if (!conflicted) {
+        return { outcome: 'skipped' as const };
+      }
+      if (!isStandalone) {
+        try {
+          const api = await resolveInitializedProjectApi(fresh.projectId);
+          releaseRemoteWritebackLock(api.db, {
+            runId: fresh.runId,
+            nodeId: fresh.nodeId,
+            jobId: fresh.id,
+          });
+        } catch {
+          // orphan sweeper handles unreachable project DB
+        }
+        await flushPendingBudgetOutboxInternal(10);
+      }
+      return { outcome: 'conflict' as const, job: conflicted };
+    });
+  }
+
+  let reconcileWritebackInFlight: Promise<{ scanned: number; reconciled: number }> | null = null;
+  async function reconcileWritebackCrashStepInternal(
+    batchSize = 10,
+  ): Promise<{ scanned: number; reconciled: number }> {
+    if (hubClosed) return { scanned: 0, reconciled: 0 };
+    if (reconcileWritebackInFlight) {
+      await reconcileWritebackInFlight.catch(() => {});
+      if (hubClosed) return { scanned: 0, reconciled: 0 };
+    }
+    const run = (async (): Promise<{ scanned: number; reconciled: number }> => {
+      const nowIso = new Date().toISOString();
+      const rows = hubDb
+        .prepare(
+          `select id from hub_worker_jobs
+           where writeback_commit_state in ('pending', 'project_recorded')
+             and (lease_expires_at is null or lease_expires_at <= ?)
+           order by updated_at asc
+           limit ?`,
+        )
+        .all(nowIso, Math.max(1, Math.min(50, batchSize))) as Array<{ id: string }>;
+      let reconciled = 0;
+      for (const r of rows) {
+        if (hubClosed) break;
+        const j = getWorkerJob(hubDb, r.id);
+        if (!j) continue;
+        try {
+          const res = await reconcileSingleWritebackJobInternal(j);
+          if (res.outcome === 'landed' || res.outcome === 'rolled_back' || res.outcome === 'conflict') {
+            reconciled += 1;
+          } else if (res.outcome === 'skipped') {
+            // Rotate skipped/unavailable jobs to back of queue so they never starve later jobs!
+            hubDb
+              .prepare('update hub_worker_jobs set updated_at = ? where id = ?')
+              .run(new Date().toISOString(), j.id);
+          }
+        } catch {
+          // Rotate failing job to back of queue (bump updated_at) so it never starves other jobs!
+          try {
+            hubDb
+              .prepare('update hub_worker_jobs set updated_at = ? where id = ?')
+              .run(new Date().toISOString(), j.id);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return { scanned: rows.length, reconciled };
+    })();
+    reconcileWritebackInFlight = run;
+    try {
+      return await run;
+    } finally {
+      if (reconcileWritebackInFlight === run) {
+        reconcileWritebackInFlight = null;
+      }
+    }
+  }
+
+  async function sweepOrphanedWritebackLocksStepInternal(): Promise<{
+    releasedNodeLocks: number;
+    releasedHandoffLocks: number;
+  }> {
+    let releasedNodeLocks = 0;
+    let releasedHandoffLocks = 0;
+    // First reconcile any crashed/expired Hub WIP pull locks (verifying actual Git ref under OS lock!)
+    const staleWipRows = hubDb
+      .prepare('select id, project_id from hub_worker_jobs where wip_pull_lock_id is not null')
+      .all() as Array<{ id: string; project_id: string }>;
+    for (const row of staleWipRows) {
+      try {
+        const j = getWorkerJob(hubDb, row.id);
+        if (!j || isWorkerJobWipPullLockAlive(j)) continue;
+        const isStandalone = j.payload.standaloneManual === true;
+        let repoPath: string | undefined;
+        let projDb: TekonDatabase | undefined;
+        if (isStandalone) {
+          // Standalone manual jobs do NOT have a project node lock, but STILL must pass repo fingerprint verification!
+          try {
+            repoPath = assertRegisteredProjectRepoIdentity(hubDb, row.project_id, {
+              requireInitializedDb: false,
+            }).repoPath;
+          } catch {
+            continue;
+          }
+        } else {
+          // NEW-02: Project-bound jobs MUST use `resolveInitializedProjectApi` so a temporarily
+          // missing/unmounted `.tekon/tekon.sqlite` is NEVER auto-created as an empty DB!
+          try {
+            const api = await resolveInitializedProjectApi(row.project_id);
+            repoPath = api.projectRoot;
+            projDb = api.db;
+          } catch {
+            continue;
+          }
+        }
+        await reconcileStaleWipPullLock(hubDb, { jobId: row.id, repoPath, projDb });
+      } catch {
+        // retry on next sweep
+      }
+    }
+
+    const allProjectIds = new Set<string>([
+      ...projectApis.keys(),
+      ...listHubProjects(hubDb).map((p) => p.id),
+    ]);
+    for (const pid of allProjectIds) {
+      try {
+        const api = await resolveInitializedProjectApi(pid);
+        const res = sweepOrphanedProjectWritebackLocks(api.db, (jobId) => {
+          if (jobId.startsWith('wip_pull:')) {
+            const parts = jobId.slice('wip_pull:'.length).split(':');
+            const actualId = parts[0]!;
+            const lockTag = parts[1];
+            const j = getWorkerJob(hubDb, actualId);
+            // NEVER unilaterally release a project node WIP lock while Hub STILL holds that exact
+            // `wip_pull_lock_id` (whether active OR awaiting repo recovery to reconcile)!
+            if (!j || !j.wipPullLockId) return false;
+            return lockTag ? j.wipPullLockId === lockTag : true;
+          }
+          const j = getWorkerJob(hubDb, jobId);
+          if (!j) return false;
+          // Keep lock active unless Hub job has strictly reached a terminal non-committing state!
+          if (isWorkerJobCommitInProgress(j)) return true;
+          return j.status === 'queued' || j.status === 'leased' || j.status === 'running';
+        });
+        if (res.releasedNodeLocks > 0 || res.releasedHandoffLocks > 0) {
+          appendHubAuditEvent(hubDb, {
+            type: 'hub.worker.orphaned_writeback_locks_released',
+            principalId: null,
+            principalKind: null,
+            projectId: pid,
+            payload: res,
+          });
+        }
+        releasedNodeLocks += res.releasedNodeLocks;
+        releasedHandoffLocks += res.releasedHandoffLocks;
+      } catch {
+        // ignore unavailable/unmounted project DB
+      }
+    }
+    return { releasedNodeLocks, releasedHandoffLocks };
+  }
+
+  async function sweepCancelledRunWorkerJobsStepInternal(): Promise<void> {
+    const activeJobs = hubDb
+      .prepare(
+        `select distinct project_id, run_id from hub_worker_jobs
+         where status in ('queued', 'leased', 'running', 'interrupted', 'needs_worker_attention')
+           and (handoff_commit_state is null or handoff_commit_state != 'pending')
+           and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded'))`,
+      )
+      .all() as Array<{ project_id: string; run_id: string }>;
+    for (const pair of activeJobs) {
+      try {
+        const api = await resolveInitializedProjectApi(pair.project_id);
+        const row = api.db
+          .prepare('select status from workflow_instances where id = ?')
+          .get(pair.run_id) as { status: string } | undefined;
+        if (row?.status === 'cancelled') {
+          const res = cancelWorkerJobsForRun(hubDb, {
+            projectId: pair.project_id,
+            runId: pair.run_id,
+            actor: createOwnerLocalPrincipal(),
+            reason: 'RUN_CANCELLED: 关联 Run 已取消（巡检补投）。',
+          });
+          if (res.cancelledJobIds.length > 0) {
+            await settleInterruptedRemoteBudgetsInternal(res.cancelledJobIds);
+          }
+        }
+      } catch {
+        // ignore unavailable project DB
+      }
+    }
+  }
+
+  async function deliverSingleBudgetNotification(
+    projectId: string,
+    api: ApiCaller,
+    runId: string,
+    existingSessionEventSeq: number | null,
+    recordSessionEventSeq?: (seq: number) => void,
+    budgetNotificationId?: string,
+  ): Promise<void> {
+    if (existingSessionEventSeq === null) {
+      const sessRow = api.db
+        .prepare('select id from sessions where run_id = ? order by created_at desc limit 1')
+        .get(runId) as { id: string } | undefined;
+      if (sessRow) {
+        // Atomic shared IMMEDIATE-tx entry point with Workbench (zero duplicate session_events even under race!)
+        const res = ensureBudgetTripSessionEvent(api.db, {
+          runId,
+          sessionId: sessRow.id,
+          budgetNotificationId,
+        });
+        if (res.seq !== null) {
+          recordSessionEventSeq?.(res.seq);
+        }
+        if (res.inserted && res.event && typeof api.bus?.publish === 'function') {
+          // Tag SSE bus event so Hub's `subscribeAll` listener knows external Push/IM delivery
+          // is ALREADY managed authoritatively by `deliverSingleBudgetNotification` (zero double-send!).
+          api.bus.publish({
+            ...res.event,
+            payload: {
+              ...(res.event.payload && typeof res.event.payload === 'object' ? res.event.payload : {}),
+              deliveryManagedByHub: true,
+            },
+          });
+        }
+      }
+    }
+    const projName = getHubProject(hubDb, projectId)?.name ?? 'Project';
+    await notifyTaskLifecycle(projectId, projName, runId, 'workflow/status', { rethrow: true });
+    if (options.onBudgetNotificationDelivered) {
+      await options.onBudgetNotificationDelivered({
+        projectId,
+        runId,
+        sessionEventSeq: existingSessionEventSeq,
+      });
+    }
+  }
+
+  async function emitRemoteBudgetTrippedNotification(
+    projectId: string,
+    api: ApiCaller,
+    runId: string,
+    options?: { rethrow?: boolean },
+  ): Promise<void> {
+    try {
+      const res = await deliverPendingBudgetNotifications(api.db, {
+        runId,
+        onDeliver: async (notif, helpers) => {
+          await deliverSingleBudgetNotification(
+            projectId,
+            api,
+            notif.runId,
+            notif.sessionEventSeq,
+            helpers.recordSessionEventSeq,
+            notif.id,
+          );
+        },
+      });
+      if (res.failed > 0 && options?.rethrow) {
+        throw new Error(`BUDGET_NOTIFICATION_DELIVERY_FAILED: ${res.failed} notifications failed`);
+      }
+      if (res.claimed === 0) {
+        // Check whether a still-undelivered notification exists (e.g. currently claimed by concurrent flush)
+        const stillPending = api.db
+          .prepare('select 1 from run_budget_notifications where run_id = ? and delivered_at is null limit 1')
+          .get(runId);
+        const alreadyDelivered = api.db
+          .prepare('select 1 from run_budget_notifications where run_id = ? and delivered_at is not null limit 1')
+          .get(runId);
+        if (!stillPending && !alreadyDelivered) {
+          await deliverSingleBudgetNotification(projectId, api, runId, null);
+        }
+      }
+    } catch (err) {
+      if (options?.rethrow) throw err;
+    }
+  }
+
+  async function flushPendingProjectBudgetNotificationsStepInternal(): Promise<void> {
+    const allProjectIds = new Set<string>([
+      ...projectApis.keys(),
+      ...listHubProjects(hubDb).map((p) => p.id),
+    ]);
+    for (const pid of allProjectIds) {
+      try {
+        const api = await resolveInitializedProjectApi(pid);
+        await deliverPendingBudgetNotifications(api.db, {
+          onDeliver: async (notif, helpers) => {
+            await deliverSingleBudgetNotification(
+              pid,
+              api,
+              notif.runId,
+              notif.sessionEventSeq,
+              helpers.recordSessionEventSeq,
+              notif.id,
+            );
+          },
+        });
+      } catch {
+        // retry on next tick
+      }
+    }
+  }
+
+  async function flushPendingBudgetOutboxInternal(
+    limit = 30,
+  ): Promise<{ processed: number; settled: number; failed: number }> {
+    return flushPendingWorkerBudgetOutbox(hubDb, {
+      limit,
+      resolveProjectDb: async (projectId: string) => {
+        const api = await resolveInitializedProjectApi(projectId);
+        return {
+          db: api.db,
+          // SINGLE-LAYER CLAIM: `flushPendingWorkerBudgetOutbox` already claimed the notification row;
+          // invoke `deliverSingleBudgetNotification` directly instead of double-claiming!
+          onTripped: async (runId, claimed) => {
+            if (claimed) {
+              await deliverSingleBudgetNotification(
+                projectId,
+                api,
+                claimed.notif.runId,
+                claimed.notif.sessionEventSeq,
+                claimed.recordSessionEventSeq,
+                claimed.notif.id,
+              );
+            } else {
+              await deliverSingleBudgetNotification(projectId, api, runId, null);
+            }
+          },
+        };
+      },
+    });
+  }
+
+  /**
+   * Cross-DB reconciliation for abandoned/late `worker_job` & `worker_reassign` budget reservations:
+   * - If Hub already committed reassignment for `worker_attempt`, enqueues settlement outbox with exact `reservationId`
+   * - If Hub NEVER admitted/committed and reservation is stale or job already terminated, releases it cleanly with proof!
+   */
+  async function reconcileOrphanBudgetReservationsStepInternal(
+    staleMs = 15_000,
+  ): Promise<{ released: number; enqueued: number }> {
+    let released = 0;
+    let enqueued = 0;
+    const nowMs = Date.now();
+    const allProjectIds = new Set<string>([
+      ...projectApis.keys(),
+      ...listHubProjects(hubDb).map((p) => p.id),
+    ]);
+    for (const pid of allProjectIds) {
+      try {
+        const api = await resolveInitializedProjectApi(pid);
+        const rows = api.db
+          .prepare(
+            `select id, run_id, kind, worker_job_id, worker_attempt, invocation_id, created_at
+             from run_budget_reservations
+             where kind in ('worker_job', 'worker_reassign')
+               and worker_job_id is not null
+               and worker_attempt is not null
+               and invocation_id is not null`,
+          )
+          .all() as Array<{
+          id: string;
+          run_id: string;
+          kind: string;
+          worker_job_id: string;
+          worker_attempt: number;
+          invocation_id: string;
+          created_at: string;
+        }>;
+        for (const r of rows) {
+          const job = getWorkerJob(hubDb, r.worker_job_id);
+          const pendingOutbox = hubDb
+            .prepare(
+              `select 1 from hub_worker_budget_outbox
+               where reservation_id = ? and settled_at is null limit 1`,
+            )
+            .get(r.id);
+          if (pendingOutbox) continue;
+          const ageMs = nowMs - Date.parse(r.created_at);
+          if (r.kind === 'worker_reassign') {
+            if (!job) {
+              if (ageMs >= staleMs) {
+                releaseWorkerBudgetReservationChecked(api.db, {
+                  idempotencyKey: `orphan_release:${r.id}`,
+                  runId: r.run_id,
+                  reservationId: r.id,
+                  workerJobId: r.worker_job_id,
+                  workerAttempt: Number(r.worker_attempt),
+                  invocationId: r.invocation_id,
+                });
+                released += 1;
+              }
+              continue;
+            }
+            if (job.attempt >= Number(r.worker_attempt)) {
+              // Hub DID commit this attempt — only release if another reservation already settled this attempt!
+              const alreadySettledEv = api.db
+                .prepare('select 1 from run_budget_events where idempotency_key = ?')
+                .get(`worker_reassign:${job.id}:${Number(r.worker_attempt)}`);
+              if (alreadySettledEv) {
+                releaseWorkerBudgetReservationChecked(api.db, {
+                  idempotencyKey: `orphan_release:${r.id}`,
+                  runId: r.run_id,
+                  reservationId: r.id,
+                  workerJobId: r.worker_job_id,
+                  workerAttempt: Number(r.worker_attempt),
+                  invocationId: r.invocation_id,
+                });
+                released += 1;
+              } else {
+                const tx = hubDb.transaction(() => {
+                  enqueueWorkerBudgetSettlementInTx(hubDb, {
+                    idempotencyKey: `worker_reassign:${job.id}:${Number(r.worker_attempt)}`,
+                    projectId: job.projectId,
+                    runId: r.run_id,
+                    jobId: job.id,
+                    attempt: Number(r.worker_attempt),
+                    invocationId: r.invocation_id,
+                    reservationId: r.id,
+                    source: 'worker_reassign',
+                    attemptUnits: 0,
+                    reassignmentUnits: 1,
+                    usage: null,
+                  });
+                });
+                tx.immediate();
+                enqueued += 1;
+              }
+            } else {
+              // Strictly coordinate with `hub_worker_reassign_intents`:
+              // - `'committed'` -> never release (Hub committed; handled by settlement)
+              // - `'aborted'` -> already aborted on a prior pass whose project release failed; retry idempotently!
+              // - `'pending'` -> abort ONLY if dead/expired, atomically enqueueing durable release outbox!
+              // - `null` (no intent) -> Core forbids committing without a pending intent, so stale orphan can be released!
+              const intentStatus = getWorkerReassignIntentStatus(hubDb, r.id);
+              const canSafelyRelease =
+                intentStatus === 'aborted'
+                  ? true
+                  : intentStatus === 'pending'
+                    ? abortWorkerReassignIntent(hubDb, r.id, {
+                        onlyIfDeadOrExpired: true,
+                        enqueueReleaseOutbox: true,
+                      })
+                    : intentStatus === 'committed'
+                      ? false
+                      : ageMs >= Math.max(60_000, staleMs) ||
+                        (job.status !== 'interrupted' && job.status !== 'needs_worker_attention');
+              if (canSafelyRelease) {
+                releaseWorkerBudgetReservationChecked(api.db, {
+                  idempotencyKey: `orphan_release:${r.id}`,
+                  runId: r.run_id,
+                  reservationId: r.id,
+                  workerJobId: r.worker_job_id,
+                  workerAttempt: Number(r.worker_attempt),
+                  invocationId: r.invocation_id,
+                });
+                released += 1;
+              }
+            }
+          } else if (r.kind === 'worker_job') {
+            // Late reservation created for an attempt that was NEVER dispatch-admitted and is now terminal/interrupted
+            const isUndispatchedTerminal =
+              !job ||
+              job.attempt > Number(r.worker_attempt) ||
+              (!job.dispatchAdmitted &&
+                job.status !== 'leased' &&
+                job.status !== 'running' &&
+                ageMs >= 5_000);
+            if (isUndispatchedTerminal) {
+              releaseWorkerBudgetReservationChecked(api.db, {
+                idempotencyKey: `orphan_release:${r.id}`,
+                runId: r.run_id,
+                reservationId: r.id,
+                workerJobId: r.worker_job_id,
+                workerAttempt: Number(r.worker_attempt),
+                invocationId: r.invocation_id,
+              });
+              released += 1;
+            }
+          }
+        }
+      } catch {
+        // ignore unavailable project DB
+      }
+    }
+    return { released, enqueued };
+  }
+
+  async function settleInterruptedRemoteBudgetsInternal(jobIds: string[]): Promise<void> {
+    const nowIso = new Date().toISOString();
+    for (const jobId of jobIds) {
+      const j = getWorkerJob(hubDb, jobId);
+      if (!j) continue;
+      if (j.payload.standaloneManual === true) continue;
+      // R4-14: Only settle jobs that were actually dispatch-admitted to a Worker!
+      if (!j.dispatchAdmitted) continue;
+      if (!j.assignedWorkerId && !j.leaseId) continue;
+      enqueueWorkerBudgetSettlementInTx(hubDb, {
+        idempotencyKey: `worker_job:${j.id}:${j.attempt}:inv1`,
+        projectId: j.projectId,
+        runId: j.runId,
+        jobId: j.id,
+        attempt: j.attempt,
+        invocationId: 'inv1',
+        reservationId: `wres:${j.id}:a${j.attempt}:inv1`,
+        source: 'worker_job',
+        attemptUnits: 1,
+        usage: null,
+        unknownReason: '__INTERRUPT__',
+        nowIso,
+      });
+    }
+    await flushPendingBudgetOutboxInternal(30);
+  }
+
+  let hubClosed = false;
+  const workerLeaseSweeper = setInterval(() => {
+    if (hubClosed) return;
+    try {
+      const swept = sweepExpiredWorkerLeases(hubDb);
+      if (swept.interruptedJobIds.length > 0 || swept.noProgressJobIds.length > 0) {
+        void settleInterruptedRemoteBudgetsInternal([
+          ...swept.interruptedJobIds,
+          ...swept.noProgressJobIds,
+        ]).catch(() => {});
+      }
+      void flushPendingBudgetOutboxInternal(30).catch(() => {});
+      void flushPendingProjectBudgetNotificationsStepInternal().catch(() => {});
+      void reconcileOrphanBudgetReservationsStepInternal().catch(() => {});
+      void reconcilePendingHandoffsStepInternal(10).catch(() => {});
+      void reconcileWritebackCrashStepInternal(10).catch(() => {});
+      void sweepOrphanedWritebackLocksStepInternal().catch(() => {});
+      void sweepCancelledRunWorkerJobsStepInternal().catch(() => {});
     } catch {
       // ignore sweeper errors while closing
     }
   }, 5_000);
   if (typeof workerLeaseSweeper.unref === 'function') workerLeaseSweeper.unref();
+  // Flush any durable pending budget settlements, project notifications & dead/expired orphan reservations on startup!
+  setTimeout(() => {
+    void flushPendingBudgetOutboxInternal(30).catch(() => {});
+    void flushPendingProjectBudgetNotificationsStepInternal().catch(() => {});
+    void reconcileOrphanBudgetReservationsStepInternal(60_000).catch(() => {});
+  }, 100).unref();
   let defaultProjectId = 'proj_default';
   const publicBaseUrl = options.publicBaseUrl?.trim().replace(/\/+$/u, '') || '';
   let runtimeServerOrigin = '';
@@ -523,9 +1897,11 @@ export async function createHubManager(
             ? '存在分支合并冲突，请前往 Web 端处理'
             : detail.pauseReason === 'awaiting_external'
               ? '等待外部代理完成并回传交接结果'
-              : detail.pauseReason === 'user_pause'
-                ? '已由人工暂停'
-                : '';
+              : detail.pauseReason === 'budget_exceeded'
+                ? '已触发 Run 级预算熔断，请调整预算后再恢复'
+                : detail.pauseReason === 'user_pause'
+                  ? '已由人工暂停'
+                  : '';
     const bpSteps =
       detail.pauseReason === 'blueprint_review' && detail.blueprint?.nodes?.length
         ? [
@@ -548,7 +1924,9 @@ export async function createHubManager(
       ...bpSteps,
     ];
     const origin = resolveTrustedOrigin(baseUrl).origin;
-    const isHighRiskPause = detail.pauseReason === 'merge_conflict';
+    const isHighRiskPause =
+      detail.pauseReason === 'merge_conflict' ||
+      detail.pauseReason === 'budget_exceeded';
     return {
       projectId,
       projectName,
@@ -574,7 +1952,13 @@ export async function createHubManager(
     };
   };
 
-  async function notifyTaskLifecycle(projectId: string, projectName: string, runId: string, eventType: string) {
+  async function notifyTaskLifecycle(
+    projectId: string,
+    projectName: string,
+    runId: string,
+    eventType: string,
+    notifyOptions?: { rethrow?: boolean },
+  ) {
     try {
       const api = projectApis.get(projectId);
       if (!api) return;
@@ -589,6 +1973,7 @@ export async function createHubManager(
             workspace?: 'worktree' | 'none';
             requiresWrite?: boolean;
             writeScope?: string[];
+            attemptGeneration?: number;
             driver?: string;
           }>;
           activeHandoff?: {
@@ -669,11 +2054,45 @@ export async function createHubManager(
               ? detail.activeHandoff.task.sourceCommit.trim()
               : null;
           const hasGitBundle = Boolean(projRec?.repoPath && isGitRepoDir(projRec.repoPath));
+          const resolvedSourceCommit =
+            sourceCommit && /^[0-9a-f]{40}$/iu.test(sourceCommit)
+              ? sourceCommit.toLowerCase()
+              : hasGitBundle && projRec?.repoPath
+                ? resolveGitOidSync(projRec.repoPath, sourceCommit ?? 'HEAD')
+                : null;
+          const writebackRequired = Boolean(requiresWrite && hasGitBundle && resolvedSourceCommit);
+          // Read authoritative `nodes.write_scope_json` directly from project DB & validate strictly (never silently drop corrupted scope to []!)
+          let writebackWriteScope: string[] | null = null;
+          let writebackAttemptGeneration =
+            typeof nodeRec?.attemptGeneration === 'number' ? nodeRec.attemptGeneration : 1;
+          if (handoffNodeId) {
+            const authNodeRow = api.db
+              .prepare(
+                `select write_scope_json, attempt_generation from nodes where id = ? and run_id = ?`,
+              )
+              .get(handoffNodeId, runId) as
+              | { write_scope_json: string | null; attempt_generation: number | null }
+              | undefined;
+            if (!authNodeRow) {
+              return;
+            }
+            try {
+              const strictScope = parseWriteScopeJsonStrict(authNodeRow.write_scope_json);
+              writebackWriteScope = strictScope.length > 0 ? strictScope : null;
+            } catch {
+              // Corrupted write_scope_json: refuse to auto-claim/dispatch with relaxed scope!
+              return;
+            }
+            if (typeof authNodeRow.attempt_generation === 'number') {
+              writebackAttemptGeneration = authNodeRow.attempt_generation;
+            }
+          }
 
           const route = routeToWorker(hubDb, {
             projectId,
             requiresCapabilities: reqCaps,
             requiresWrite,
+            writebackRequired,
             driver: driver ?? undefined,
           });
           if (route.placement === 'worker' && handoffToken) {
@@ -684,10 +2103,16 @@ export async function createHubManager(
                 nodeId: handoffNodeId || 'handoff',
                 requestId: reqId,
                 jobKind: 'handoff_claim',
-                driver,
+                driver: driver ?? undefined,
                 targetWorkerId: route.worker.id,
                 requiresCapabilities: reqCaps,
                 requiresWrite,
+                writebackRequired,
+                writebackSourceCommit: writebackRequired ? resolvedSourceCommit : null,
+                writebackWriteScope:
+                  writebackRequired && writebackWriteScope ? writebackWriteScope : undefined,
+                // Always freeze node attempt_generation for ALL project-bound handoffs (both read-only & writable, R4-02)!
+                writebackAttemptGeneration,
                 crossBoundaryApproved: !route.crossBoundaryApprovalRequired,
                 approvedWorkerId: !route.crossBoundaryApprovalRequired ? route.worker.id : null,
                 approvedTrustZone: null,
@@ -697,8 +2122,9 @@ export async function createHubManager(
                   title: detail.title,
                   prompt: sanitizedPrompt,
                   requiredCapabilities: reqCaps,
-                  ...(sourceCommit ? { sourceCommit } : {}),
+                  ...(resolvedSourceCommit ? { sourceCommit: resolvedSourceCommit } : sourceCommit ? { sourceCommit } : {}),
                   ...(hasGitBundle ? { hasGitBundle: true } : {}),
+                  ...(writebackRequired ? { writebackRequired: true } : {}),
                 },
                 actor: createOwnerLocalPrincipal(),
               });
@@ -710,6 +2136,11 @@ export async function createHubManager(
       }
 
       // 1) MF-B14/B15 (#10): Match real runtime states emitted via checkpoint/waiting, blueprint/updated, handoff/offered, workflow/status!
+      //    Budget pauses are delivered EXCLUSIVELY through `run_budget_notifications` -> `workflow/status`,
+      //    so `node/status` during `budget_exceeded` MUST NEVER trigger a second parallel Push!
+      if (eventType === 'node/status' && detail.pauseReason === 'budget_exceeded') {
+        return;
+      }
       let pushType: 'needs_you' | 'task_completed' | 'task_failed' | null = null;
       if (
         eventType === 'checkpoint/waiting' ||
@@ -718,6 +2149,7 @@ export async function createHubManager(
           (detail.pauseReason === 'confirm_checkpoint' ||
             detail.pauseReason === 'blueprint_review' ||
             detail.pauseReason === 'merge_conflict' ||
+            detail.pauseReason === 'budget_exceeded' ||
             detail.pauseReason === 'awaiting_external'))
       ) {
         pushType = 'needs_you';
@@ -729,15 +2161,11 @@ export async function createHubManager(
       if (!pushType) return;
 
       // Deduplicate repeated notifications for the same (projectId, runId, status, pauseReason, decisionVersion)
+      // Record dedup signature ONLY AFTER actual dispatch succeeds so a failure never poisons retries (R4-21)!
       const stateKey = `${projectId}:${runId}`;
       const stateSig = `${pushType}:${detail.status}:${detail.pauseReason ?? ''}:${detail.decisionVersion ?? 0}`;
       if (lastNotifiedState.get(stateKey) === stateSig) {
         return;
-      }
-      lastNotifiedState.set(stateKey, stateSig);
-      if (lastNotifiedState.size > 500) {
-        const firstKey = lastNotifiedState.keys().next().value;
-        if (firstKey) lastNotifiedState.delete(firstKey);
       }
 
       const pushPayload = buildSanitizedPushPayload({
@@ -747,11 +2175,20 @@ export async function createHubManager(
         projectName,
         status: detail.pauseReason || detail.status,
       });
-      await dispatchWebPushNotifications(hubDb, {
+      let hadDeliveryFailure = false;
+      const pushRes = await dispatchWebPushNotifications(hubDb, {
         userHome,
         payload: pushPayload,
         fetchFn: options.pushFetchFn,
       });
+      if (pushRes.failed > 0) {
+        hadDeliveryFailure = true;
+        if (notifyOptions?.rethrow) {
+          throw new Error(
+            `WEB_PUSH_DELIVERY_FAILED: ${pushRes.failed} Web Push 投递失败，需保留待重试。`,
+          );
+        }
+      }
 
       // 2) MF-B14 + SF-05-R3 + MF-R2-02: Pin adapter & configGen; abort loop if profile hot-switches mid-fanout!
       const notifyAdapter = larkAdapter;
@@ -784,12 +2221,27 @@ export async function createHubManager(
             if (!pRow) continue;
             const pIds = JSON.parse(pRow.project_ids_json) as string[];
             if (!pIds.includes('*') && !pIds.includes(projectId)) continue;
-            await notifyAdapter.sendStatusCard(route.chatId, card).catch(() => {});
+            try {
+              await notifyAdapter.sendStatusCard(route.chatId, card);
+            } catch (imErr) {
+              hadDeliveryFailure = true;
+              if (notifyOptions?.rethrow) throw imErr;
+            }
           }
         }
       }
-    } catch {
-      // non-fatal notification fan-out
+
+      // NEVER record dedup state if ANY Push or IM channel failed (even for fire-and-forget callers!)
+      if (!hadDeliveryFailure) {
+        lastNotifiedState.set(stateKey, stateSig);
+        if (lastNotifiedState.size > 500) {
+          const firstKey = lastNotifiedState.keys().next().value;
+          if (firstKey) lastNotifiedState.delete(firstKey);
+        }
+      }
+    } catch (err) {
+      if (notifyOptions?.rethrow) throw err;
+      // non-fatal notification fan-out for fire-and-forget callers
     }
   }
 
@@ -809,16 +2261,35 @@ export async function createHubManager(
   }
   projectRootsById.set(defaultProjectId, defaultRoot);
 
-  async function mountProject(projectId: string, repoPath: string): Promise<ApiCaller> {
+  async function mountProject(
+    projectId: string,
+    repoPath: string,
+    mountOptions: { allowAutoInit?: boolean } = {},
+  ): Promise<ApiCaller> {
+    const allowAutoInit = mountOptions.allowAutoInit !== false;
+    const dbPath = join(repoPath, '.tekon', 'tekon.sqlite');
+    if (!allowAutoInit && !existsSync(dbPath)) {
+      throw new ApiError(
+        'CONFLICT',
+        `PROJECT_DB_NOT_INITIALIZED: 项目数据库不存在，后台巡检/恢复拒绝自动创建空库 (${dbPath})。`,
+      );
+    }
     const existing = projectApis.get(projectId);
     if (existing) return existing;
     const inflight = pendingMounts.get(projectId);
     if (inflight) return inflight;
 
     const task = (async () => {
-      // Auto-initialize `.tekon/tekon.sqlite` when switching to a registered but uninitialized repo
-      const dbPath = join(repoPath, '.tekon', 'tekon.sqlite');
+      // Auto-initialize `.tekon/tekon.sqlite` ONLY on explicit foreground mounts (`allowAutoInit: true`).
+      // Background sweepers & crash recovery pass `allowAutoInit: false` and open SQLite with `fileMustExist: true`
+      // so even a TOCTOU disappearance between check and open NEVER creates an empty database!
       if (!existsSync(dbPath)) {
+        if (!allowAutoInit) {
+          throw new ApiError(
+            'CONFLICT',
+            `PROJECT_DB_NOT_INITIALIZED: 项目数据库不存在，后台巡检/恢复拒绝自动创建空库 (${dbPath})。`,
+          );
+        }
         mkdirSync(join(repoPath, '.tekon'), { recursive: true });
         const initDb = openTekonDatabase({ filename: dbPath });
         try {
@@ -836,6 +2307,8 @@ export async function createHubManager(
         circuitBreaker,
         getHubSettings: () => getHubSettings(hubDb),
         userHome,
+        fileMustExist: !allowAutoInit,
+        onBeforeOpenProjectDb: options.onBeforeOpenProjectDb,
       });
       projectApis.set(projectId, caller);
       const projName = getHubProject(hubDb, projectId)?.name ?? (basename(repoPath) || 'Project');
@@ -849,9 +2322,29 @@ export async function createHubManager(
             ev.type === 'workflow/status' ||
             ev.type === 'node/status'
           ) {
-            const payload = ev.payload as { runId?: unknown } | undefined;
+            const payload = ev.payload as
+              | {
+                  runId?: unknown;
+                  pauseReason?: unknown;
+                  deliveryManagedByHub?: unknown;
+                }
+              | undefined;
             const runId = typeof payload?.runId === 'string' ? payload.runId : '';
             if (runId) {
+              if (ev.type === 'node/status' && payload?.pauseReason === 'budget_exceeded') {
+                // Node-level budget pause is immediately followed by Run-level `workflow/status` ->
+                // NEVER fire a parallel Push from `node/status`!
+                return;
+              }
+              if (ev.type === 'workflow/status' && payload?.pauseReason === 'budget_exceeded') {
+                if (payload?.deliveryManagedByHub === true) {
+                  // Already handled by Hub's authoritative `deliverSingleBudgetNotification` -> ZERO double-send!
+                  return;
+                }
+                // Workbench-originated budget trip -> route through Hub's single durable claim/confirm pipeline!
+                void emitRemoteBudgetTrippedNotification(projectId, caller, runId);
+                return;
+              }
               void notifyTaskLifecycle(projectId, projName, runId, ev.type);
             }
           }
@@ -888,8 +2381,38 @@ export async function createHubManager(
     activeSseByPrincipal.delete(principalId);
   }
 
-  async function resolveProjectApi(projectId?: string): Promise<ApiCaller> {
+  async function resolveInitializedProjectApi(projectId?: string): Promise<ApiCaller> {
     const targetId = projectId?.trim() || defaultProjectId;
+    // Unregistered non-Git default project (`proj_default` without a Hub registry row):
+    // NEVER call `assertRegisteredProjectRepoIdentity` (which would throw PROJECT_NOT_FOUND and
+    // evict its active foreground connection & fallback root mapping!). Still enforce `requireInitializedDb: true`!
+    if (
+      targetId === defaultProjectId &&
+      defaultProjectId === 'proj_default' &&
+      !getHubProject(hubDb, targetId)
+    ) {
+      return resolveProjectApi(targetId, { requireInitializedDb: true });
+    }
+    try {
+      assertRegisteredProjectRepoIdentity(hubDb, targetId, { requireInitializedDb: true });
+    } catch (err) {
+      const stale = projectApis.get(targetId);
+      if (stale) {
+        projectApis.delete(targetId);
+        await stale.close().catch(() => {});
+      }
+      projectRootsById.delete(targetId);
+      throw err;
+    }
+    return resolveProjectApi(targetId, { requireInitializedDb: true });
+  }
+
+  async function resolveProjectApi(
+    projectId?: string,
+    resolveOptions: { requireInitializedDb?: boolean } = {},
+  ): Promise<ApiCaller> {
+    const targetId = projectId?.trim() || defaultProjectId;
+    const requireInitializedDb = resolveOptions.requireInitializedDb === true;
     const evictCached = async () => {
       const stale = projectApis.get(targetId);
       if (stale) {
@@ -917,19 +2440,30 @@ export async function createHubManager(
           `PROJECT_UNAVAILABLE: 项目目录不可达：${refreshed.repoPath}`,
         );
       }
+      if (requireInitializedDb && refreshed.status === 'uninitialized') {
+        await evictCached();
+        throw new ApiError(
+          'CONFLICT',
+          `PROJECT_DB_NOT_INITIALIZED: 项目 '${refreshed.name}' 尚未初始化数据库，拒绝后台自动建库。`,
+        );
+      }
       const prevRoot = projectRootsById.get(refreshed.id);
       if (prevRoot && prevRoot !== refreshed.repoPath) {
         await evictCached();
       }
       projectRootsById.set(refreshed.id, refreshed.repoPath);
-      return mountProject(refreshed.id, refreshed.repoPath);
+      return mountProject(refreshed.id, refreshed.repoPath, {
+        allowAutoInit: !requireInitializedDb,
+      });
     }
 
     // Non-git fallback default project (unit test tmp dir without `.git`)
     if (targetId === defaultProjectId && defaultProjectId === 'proj_default') {
       const fallbackRoot = projectRootsById.get(targetId);
       if (fallbackRoot && existsSync(fallbackRoot)) {
-        return mountProject(targetId, fallbackRoot);
+        return mountProject(targetId, fallbackRoot, {
+          allowAutoInit: !requireInitializedDb,
+        });
       }
     }
 
@@ -1139,8 +2673,26 @@ export async function createHubManager(
             }
             case 'token.revoke': {
               const targetId = String(inp.principalId ?? '');
+              const affectedJobs = (
+                hubDb
+                  .prepare(
+                    `select j.id from hub_worker_jobs j
+                     join hub_workers w on w.id = j.assigned_worker_id
+                     where w.principal_id = ? and j.status in ('leased', 'running')`,
+                  )
+                  .all(targetId) as Array<{ id: string }>
+              ).map((r) => r.id);
               revokeHubPrincipal(hubDb, targetId, principal);
               closePrincipalStreams(targetId);
+              if (affectedJobs.length > 0) {
+                const interrupted = affectedJobs.filter((jid) => {
+                  const row = hubDb
+                    .prepare('select status from hub_worker_jobs where id = ?')
+                    .get(jid) as { status?: string } | undefined;
+                  return row?.status === 'interrupted';
+                });
+                await settleInterruptedRemoteBudgetsInternal(interrupted);
+              }
               return { revoked: true };
             }
             case 'tool.listSkills': {
@@ -1370,6 +2922,7 @@ export async function createHubManager(
                 'confirm_checkpoint',
                 'awaiting_external',
                 'merge_conflict',
+                'budget_exceeded',
                 'blueprint_review',
               ]);
               for (const proj of projectList) {
@@ -1776,7 +3329,25 @@ export async function createHubManager(
               return { worker: resumeHubWorker(hubDb, String(inp.workerId ?? ''), principal) };
             }
             case 'worker.revoke': {
-              const result = revokeHubWorker(hubDb, String(inp.workerId ?? ''), principal);
+              const targetWorkerId = String(inp.workerId ?? '');
+              const affectedJobs = (
+                hubDb
+                  .prepare(
+                    `select id from hub_worker_jobs
+                     where assigned_worker_id = ? and status in ('leased', 'running')`,
+                  )
+                  .all(targetWorkerId) as Array<{ id: string }>
+              ).map((r) => r.id);
+              const result = revokeHubWorker(hubDb, targetWorkerId, principal);
+              if (affectedJobs.length > 0) {
+                const interrupted = affectedJobs.filter((jid) => {
+                  const row = hubDb
+                    .prepare('select status from hub_worker_jobs where id = ?')
+                    .get(jid) as { status?: string } | undefined;
+                  return row?.status === 'interrupted';
+                });
+                await settleInterruptedRemoteBudgetsInternal(interrupted);
+              }
               return result;
             }
             case 'worker.listJobs': {
@@ -1802,10 +3373,16 @@ export async function createHubManager(
                 typeof inp.projectId === 'string' && inp.projectId.trim()
                   ? inp.projectId.trim()
                   : reqProjectId || defaultProjectId;
+              if (!canAccessProject(principal, targetProj)) {
+                throw new ApiError(
+                  'FORBIDDEN',
+                  `PROJECT_ACCESS_DENIED: 无权在项目 '${targetProj}' 下派发远端任务。`,
+                );
+              }
               const reqCaps = Array.isArray(inp.requiresCapabilities)
                 ? (inp.requiresCapabilities as string[])
                 : [];
-              const requiresWrite = Boolean(inp.requiresWrite);
+              const requestedWrite = Boolean(inp.requiresWrite);
               const targetWorkerId =
                 typeof inp.targetWorkerId === 'string' && inp.targetWorkerId.trim()
                   ? inp.targetWorkerId.trim()
@@ -1814,12 +3391,126 @@ export async function createHubManager(
                 typeof inp.targetOs === 'string' && inp.targetOs.trim()
                   ? inp.targetOs.trim()
                   : null;
-              const driver =
-                inp.payload &&
-                typeof inp.payload === 'object' &&
-                typeof (inp.payload as Record<string, unknown>).driver === 'string'
-                  ? String((inp.payload as Record<string, unknown>).driver)
+              const queueTtlMs =
+                typeof inp.queueTtlMs === 'number' && Number.isFinite(inp.queueTtlMs)
+                  ? Math.round(inp.queueTtlMs)
                   : null;
+              const noProgressTimeoutMs =
+                typeof inp.noProgressTimeoutMs === 'number' && Number.isFinite(inp.noProgressTimeoutMs)
+                  ? Math.round(inp.noProgressTimeoutMs)
+                  : 0;
+              const requiresProgress = Boolean(inp.requiresProgress) || noProgressTimeoutMs > 0;
+              const rawPayload =
+                inp.payload && typeof inp.payload === 'object'
+                  ? { ...(inp.payload as Record<string, unknown>) }
+                  : {};
+              // Reject explicit `null` on `payload.driver` too (before SQLite nullable column coercion)!
+              if (rawPayload.driver === null) {
+                throw new ApiError(
+                  'BAD_REQUEST',
+                  'BUDGET_INVALID_IDENTITY: 任务载荷中的 driver 不可为 null，拒绝入队。',
+                );
+              }
+              const resolvedEnqueueIdentity = resolveEffectivePricingIdentity({
+                jobDriver: rawPayload.driver,
+                jobPayloadModel: rawPayload.model,
+              });
+              if (resolvedEnqueueIdentity.invalid) {
+                throw new ApiError(
+                  'BAD_REQUEST',
+                  'BUDGET_INVALID_IDENTITY: 任务载荷中的 driver/model 格式非法或包含敏感片段，拒绝入队。',
+                );
+              }
+              const driver = resolvedEnqueueIdentity.driver;
+              const runId = String(inp.runId ?? '');
+              const nodeId = String(inp.nodeId ?? '');
+
+              // Hub-authoritative writeback policy binding:
+              // Always verify registered project identity & git fingerprint via resolveProjectApi!
+              const api = await resolveProjectApi(targetProj);
+              const repoRoot = api.projectRoot;
+              const hasGitRepo = isGitRepoDir(repoRoot);
+              let requiresWrite = requestedWrite;
+              let writebackRequired = false;
+              let writebackSourceCommit: string | null = null;
+              let writebackWriteScope: string[] | null = null;
+              let writebackAttemptGeneration: number | null = null;
+
+              const runRow = api.db
+                .prepare('select id, source_commit from workflow_instances where id = ?')
+                .get(runId) as { id: string; source_commit: string | null } | undefined;
+              if (runRow) {
+                const nodeRow = api.db
+                  .prepare(
+                    `select id, workspace, attempt_generation, write_scope_json
+                     from nodes where id = ? and run_id = ?`,
+                  )
+                  .get(nodeId, runId) as
+                  | {
+                      id: string;
+                      workspace: string;
+                      attempt_generation: number;
+                      write_scope_json: string | null;
+                    }
+                  | undefined;
+                if (!nodeRow) {
+                  throw new Error(`NODE_NOT_FOUND: 运行 '${runId}' 下不存在节点 '${nodeId}'。`);
+                }
+                // Always freeze node attempt_generation for ALL project-bound jobs (both read-only & writable, R4-02)!
+                writebackAttemptGeneration = Number(nodeRow.attempt_generation) || 1;
+                if (nodeRow.workspace === 'none') {
+                  requiresWrite = false;
+                  writebackRequired = false;
+                } else if (requestedWrite && hasGitRepo) {
+                  const baseRef =
+                    (runRow.source_commit && runRow.source_commit.trim()) || 'HEAD';
+                  const oid = resolveGitOidSync(repoRoot, baseRef);
+                  if (!oid) {
+                    throw new Error(
+                      `WRITEBACK_BASE_MISMATCH: 无法在项目仓库解析权威 sourceCommit '${baseRef}'。`,
+                    );
+                  }
+                  const strictScope = parseWriteScopeJsonStrict(nodeRow.write_scope_json);
+                  const parsedScope = strictScope.length > 0 ? strictScope : null;
+                  writebackRequired = true;
+                  writebackSourceCommit = oid;
+                  writebackWriteScope = parsedScope;
+                }
+                delete rawPayload.standaloneManual;
+              } else if (requestedWrite && hasGitRepo) {
+                const requestedRef =
+                  typeof rawPayload.sourceCommit === 'string' && rawPayload.sourceCommit.trim()
+                    ? rawPayload.sourceCommit.trim()
+                    : 'HEAD';
+                const oid = resolveGitOidSync(repoRoot, requestedRef);
+                if (!oid) {
+                  throw new Error(
+                    `WRITEBACK_BASE_MISMATCH: 无法在项目仓库解析独立可写任务的 sourceCommit '${requestedRef}'。`,
+                  );
+                }
+                writebackRequired = true;
+                writebackSourceCommit = oid;
+                writebackWriteScope = null;
+                writebackAttemptGeneration = 1;
+                rawPayload.standaloneManual = true;
+              } else {
+                rawPayload.standaloneManual = true;
+              }
+
+              if (requiresProgress) {
+                rawPayload.requiresProgress = true;
+              }
+              if (noProgressTimeoutMs > 0) {
+                rawPayload.noProgressTimeoutMs = noProgressTimeoutMs;
+              }
+              if (writebackRequired && writebackSourceCommit) {
+                rawPayload.writebackRequired = true;
+                rawPayload.hasGitBundle = true;
+                rawPayload.sourceCommit = writebackSourceCommit;
+              } else {
+                delete rawPayload.writebackRequired;
+              }
+
               const routeDecision = routeToWorker(hubDb, {
                 projectId: targetProj,
                 targetWorkerId: targetWorkerId ?? undefined,
@@ -1827,7 +3518,13 @@ export async function createHubManager(
                 requiresWrite,
                 targetOs: targetOs ?? undefined,
                 driver: driver ?? undefined,
+                writebackRequired,
+                noProgressTimeoutMs,
+                requiresProgress,
               });
+              if (routeDecision.placement === 'blocked' && !queueTtlMs) {
+                throw new Error(`WORKER_PIN_BLOCKED: ${routeDecision.reason}`);
+              }
               // P0-05: Only pre-approve when a `local-trusted` non-cross-boundary worker matched;
               // bind strictly to that Worker (approvedTrustZone = null, never widened!).
               const autoApproved =
@@ -1835,30 +3532,465 @@ export async function createHubManager(
                 !routeDecision.crossBoundaryApprovalRequired;
               const job = enqueueWorkerJob(hubDb, {
                 projectId: targetProj,
-                runId: String(inp.runId ?? ''),
-                nodeId: String(inp.nodeId ?? ''),
+                runId,
+                nodeId,
                 requestId: typeof inp.requestId === 'string' ? inp.requestId : undefined,
                 jobKind: 'node_exec',
-                driver,
+                driver: driver ?? undefined,
                 targetWorkerId:
                   targetWorkerId ??
                   (routeDecision.placement === 'worker' ? routeDecision.worker.id : null),
                 requiresCapabilities: reqCaps,
                 requiresWrite,
                 targetOs,
+                queueTtlMs,
+                noProgressTimeoutMs,
+                writebackRequired,
+                writebackSourceCommit,
+                writebackWriteScope: writebackWriteScope ?? undefined,
+                writebackAttemptGeneration,
                 crossBoundaryApproved: autoApproved,
                 approvedWorkerId:
                   autoApproved && routeDecision.placement === 'worker'
                     ? routeDecision.worker.id
                     : null,
                 approvedTrustZone: null,
-                payload:
-                  inp.payload && typeof inp.payload === 'object'
-                    ? (inp.payload as Record<string, unknown>)
-                    : {},
+                payload: rawPayload,
                 actor: principal,
               });
               return { job: toPublicWorkerJobView(job), routeDecision };
+            }
+            case 'worker.cancelJob': {
+              const targetJobId = String(inp.jobId ?? '');
+              const beforeJob = getWorkerJob(hubDb, targetJobId);
+              const job = cancelWorkerJob(hubDb, {
+                jobId: targetJobId,
+                actor: principal,
+              });
+              // Only settle remote budget when this call actually transitioned an in-flight leased/running job to cancelled!
+              if (
+                beforeJob &&
+                (beforeJob.status === 'leased' || beforeJob.status === 'running') &&
+                job.status === 'cancelled'
+              ) {
+                await settleInterruptedRemoteBudgetsInternal([job.id]);
+              }
+              return { job: toPublicWorkerJobView(job) };
+            }
+            case 'worker.jobProgress': {
+              const targetJob = getWorkerJob(hubDb, String(inp.jobId ?? ''));
+              if (!targetJob) {
+                throw new Error('WORKER_JOB_NOT_FOUND: 找不到对应的远端任务。');
+              }
+              if (!canAccessProject(principal, targetJob.projectId)) {
+                throw new ApiError(
+                  'FORBIDDEN',
+                  `PROJECT_ACCESS_DENIED: 无权读取项目 '${targetJob.projectId}' 下任务进度。`,
+                );
+              }
+              const allEvents = listWorkerJobProgress(hubDb, {
+                jobId: targetJob.id,
+                limit: typeof inp.limit === 'number' ? inp.limit : 200,
+              });
+              const sinceSeq = typeof inp.sinceSeq === 'number' ? inp.sinceSeq : undefined;
+              const events =
+                sinceSeq !== undefined ? allEvents.filter((e) => e.seq > sinceSeq) : allEvents;
+              return { events };
+            }
+            case 'worker.pullWip': {
+              const targetJob = getWorkerJob(hubDb, String(inp.jobId ?? ''));
+              if (!targetJob) {
+                throw new Error('WORKER_JOB_NOT_FOUND: 找不到对应的远端任务。');
+              }
+              if (!canAccessProject(principal, targetJob.projectId)) {
+                throw new ApiError(
+                  'FORBIDDEN',
+                  `PROJECT_ACCESS_DENIED: 无权访问项目 '${targetJob.projectId}' 的 WIP 产物。`,
+                );
+              }
+              if (!targetJob.requiresWrite) {
+                throw new Error('WRITEBACK_READONLY_FORBIDDEN: 只读任务不允许拉回 WIP 代码分支。');
+              }
+              if (targetJob.writebackWriteScopeCorrupted) {
+                throw new Error('WRITEBACK_SCOPE_CORRUPTED: 任务冻结写域损坏，拒绝拉回 WIP 分支。');
+              }
+              const wipArtifact = getLatestWorkerWipArtifact(
+                hubDb,
+                targetJob.id,
+                targetJob.attempt,
+                targetJob.assignedWorkerId,
+              );
+              if (!wipArtifact) {
+                throw new Error('WORKER_WIP_NOT_FOUND: 该任务当前代次暂无可拉回的 WIP 代码快照。');
+              }
+              // Verify registered project identity & git fingerprint via resolveProjectApi!
+              const initialProjIdentity = assertRegisteredProjectRepoIdentity(hubDb, targetJob.projectId, {
+                requireInitializedDb: targetJob.payload.standaloneManual !== true,
+              });
+              const projApi = await resolveProjectApi(targetJob.projectId);
+              if (!isGitRepoDir(projApi.projectRoot)) {
+                throw new Error('PROJECT_UNAVAILABLE: 目标项目未绑定有效的本地 Git 仓库。');
+              }
+              const wipBranch = `tekon/wip/${targetJob.runId}/${targetJob.nodeId}`;
+              const wipRef = `refs/heads/${wipBranch}`;
+              const wipLockId = `wip_${randomUUID().slice(0, 12)}`;
+              const projWipLockTag = `wip_pull:${targetJob.id}:${wipLockId}`;
+              const verifyPullWipAuthorized = () => {
+                // Re-read current Hub job, WIP lock ownership, latest WIP artifact, registered project identity, AND project node generation/lock!
+                const freshJob = getWorkerJob(hubDb, targetJob.id);
+                if (
+                  !freshJob ||
+                  !freshJob.requiresWrite ||
+                  freshJob.writebackWriteScopeCorrupted ||
+                  freshJob.attempt !== targetJob.attempt ||
+                  freshJob.assignedWorkerId !== targetJob.assignedWorkerId
+                ) {
+                  throw new Error(
+                    'WRITEBACK_STALE_GENERATION: Hub 任务身份、代次或写权限在拉回期间发生变化，拒绝落地 WIP 快照。',
+                  );
+                }
+                if (freshJob.wipPullLockId !== wipLockId) {
+                  throw new Error(
+                    `WRITEBACK_LOCK_CONFLICT: Hub WIP 拉回锁归属已变化 (expected=${wipLockId}, actual=${freshJob.wipPullLockId ?? 'none'})，拒绝提交。`,
+                  );
+                }
+                const latestWip = getLatestWorkerWipArtifact(
+                  hubDb,
+                  freshJob.id,
+                  freshJob.attempt,
+                  freshJob.assignedWorkerId,
+                );
+                if (!latestWip || latestWip.id !== wipArtifact.id) {
+                  throw new Error(
+                    'WRITEBACK_STALE_GENERATION: 当前 WIP 快照已被取代或失效，拒绝落地旧 WIP。',
+                  );
+                }
+                const reVerifiedProj = assertRegisteredProjectRepoIdentity(hubDb, freshJob.projectId, {
+                  requireInitializedDb: freshJob.payload.standaloneManual !== true,
+                });
+                if (
+                  reVerifiedProj.repoPath !== initialProjIdentity.repoPath ||
+                  reVerifiedProj.fingerprint !== initialProjIdentity.fingerprint
+                ) {
+                  throw new Error(
+                    'PROJECT_REPO_IDENTITY_MISMATCH: 项目登记仓库路径或指纹在拉回期间发生变化，拒绝落地 WIP 快照。',
+                  );
+                }
+                if (freshJob.payload.standaloneManual === true) return;
+                if (freshJob.writebackAttemptGeneration == null) {
+                  throw new Error(
+                    'WRITEBACK_STALE_GENERATION: 项目绑定任务缺少冻结节点代次，拒绝拉回 WIP 快照。',
+                  );
+                }
+                const nodeGenRow = projApi.db
+                  .prepare('select attempt_generation, pending_writeback_job_id from nodes where id = ? and run_id = ?')
+                  .get(freshJob.nodeId, freshJob.runId) as
+                  | { attempt_generation: number; pending_writeback_job_id: string | null }
+                  | undefined;
+                if (!nodeGenRow || Number(nodeGenRow.attempt_generation) !== freshJob.writebackAttemptGeneration) {
+                  throw new Error(
+                    `WRITEBACK_STALE_GENERATION: 项目节点 '${freshJob.nodeId}' 代次已变化，拒绝拉回过期 WIP 快照。`,
+                  );
+                }
+                if (nodeGenRow.pending_writeback_job_id !== projWipLockTag) {
+                  throw new Error(
+                    `WRITEBACK_LOCK_CONFLICT: 项目节点 WIP 锁归属已变化 (expected=${projWipLockTag}, actual=${nodeGenRow.pending_writeback_job_id ?? 'none'})，拒绝提交。`,
+                  );
+                }
+              };
+              const auditPullWipFailure = (err: unknown, postLandConfirmFailure = false) => {
+                const rawMsg = err instanceof Error ? err.message : String(err);
+                const isOutcomeUnknown =
+                  postLandConfirmFailure || rawMsg.startsWith('WRITEBACK_COMMIT_OUTCOME_UNKNOWN');
+                appendHubAuditEvent(hubDb, {
+                  type: isOutcomeUnknown
+                    ? 'hub.worker.writeback_outcome_unknown'
+                    : 'hub.worker.writeback_rejected',
+                  principalId: principal.id,
+                  principalKind: principal.kind,
+                  projectId: targetJob.projectId,
+                  payload: {
+                    jobId: targetJob.id,
+                    runId: targetJob.runId,
+                    nodeId: targetJob.nodeId,
+                    attempt: targetJob.attempt,
+                    artifactId: wipArtifact.id,
+                    stage: postLandConfirmFailure ? 'pull_wip_post_land_confirm' : 'pull_wip',
+                    reason: redactSecrets(rawMsg).content.slice(0, 300),
+                  },
+                });
+              };
+              let hubWipLocked = false;
+              let projNodeWipLocked = false;
+              let keepWipLockForReconcile = false;
+              let gitLanded = false;
+              let authoritativeOldOid: string | null = null;
+              let authoritativeNewOid: string | null = wipArtifact.headCommit ?? null;
+              let landed: Awaited<ReturnType<typeof verifyAndLandIncrementalBundle>>;
+              try {
+                // Reconcile any crashed/expired prior WIP lock on this job before acquiring a fresh lock!
+                if (targetJob.wipPullLockId && !isWorkerJobWipPullLockAlive(targetJob)) {
+                  await reconcileStaleWipPullLock(hubDb, {
+                    jobId: targetJob.id,
+                    repoPath: projApi.projectRoot,
+                    projDb: projApi.db,
+                  });
+                }
+                const preOldOid =
+                  (await readGitRefOid(projApi.projectRoot, wipRef)) ??
+                  '0000000000000000000000000000000000000000';
+                authoritativeOldOid = preOldOid;
+                // Acquire crash-recoverable cross-process commit protection across Hub job + project node BEFORE landing!
+                acquireWorkerJobWipPullLock(hubDb, {
+                  jobId: targetJob.id,
+                  expectedAttempt: targetJob.attempt,
+                  expectedWorkerId: targetJob.assignedWorkerId,
+                  lockId: wipLockId,
+                  targetRef: wipRef,
+                  oldOid: preOldOid,
+                  newOid: wipArtifact.headCommit ?? null,
+                  artifactId: wipArtifact.id,
+                });
+                hubWipLocked = true;
+                if (targetJob.payload.standaloneManual !== true) {
+                  if (targetJob.writebackAttemptGeneration == null) {
+                    throw new Error(
+                      'WRITEBACK_STALE_GENERATION: 项目绑定任务缺少冻结节点代次，拒绝拉回 WIP 快照。',
+                    );
+                  }
+                  const lockNodeTx = projApi.db.transaction(() => {
+                    const nRow = projApi.db
+                      .prepare(
+                        'select attempt_generation, pending_writeback_job_id from nodes where id = ? and run_id = ?',
+                      )
+                      .get(targetJob.nodeId, targetJob.runId) as
+                      | { attempt_generation: number; pending_writeback_job_id: string | null }
+                      | undefined;
+                    if (!nRow || Number(nRow.attempt_generation) !== targetJob.writebackAttemptGeneration) {
+                      throw new Error(
+                        `WRITEBACK_STALE_GENERATION: 项目节点 '${targetJob.nodeId}' 代次已变化，拒绝拉回过期 WIP 快照。`,
+                      );
+                    }
+                    if (nRow.pending_writeback_job_id) {
+                      throw new Error(
+                        `WRITEBACK_LOCK_CONFLICT: 节点 '${targetJob.nodeId}' 正由 '${nRow.pending_writeback_job_id}' 锁定，拒绝并发拉回 WIP。`,
+                      );
+                    }
+                    // Exclude any actively committing handoff (`submitted` / `verified`) on the same node (R4-03)!
+                    const activeHandoff = projApi.db
+                      .prepare(
+                        `select id from external_tasks
+                         where run_id = ? and node_id = ? and status in ('submitted', 'verified')
+                         limit 1`,
+                      )
+                      .get(targetJob.runId, targetJob.nodeId);
+                    if (activeHandoff) {
+                      throw new Error(
+                        `WRITEBACK_LOCK_CONFLICT: 节点 '${targetJob.nodeId}' 存在正在提交的外部交接，拒绝并发拉回 WIP。`,
+                      );
+                    }
+                    const upd = projApi.db
+                      .prepare(
+                        `update nodes set pending_writeback_job_id = ?, updated_at = ?
+                         where id = ? and run_id = ? and attempt_generation = ? and pending_writeback_job_id is null`,
+                      )
+                      .run(
+                        projWipLockTag,
+                        new Date().toISOString(),
+                        targetJob.nodeId,
+                        targetJob.runId,
+                        targetJob.writebackAttemptGeneration,
+                      );
+                    if (upd.changes !== 1) {
+                      throw new Error('WRITEBACK_LOCK_CONFLICT: 获取项目节点 WIP 拉回锁冲突。');
+                    }
+                  });
+                  lockNodeTx.immediate();
+                  projNodeWipLocked = true;
+                }
+                verifyPullWipAuthorized();
+                // Strictly require Hub-authoritative frozen writebackSourceCommit (NEVER fall back to Worker self-reported baseCommit!)
+                const baseCommit = targetJob.writebackSourceCommit ?? '';
+                if (!/^[0-9a-f]{40}$/iu.test(baseCommit)) {
+                  throw new Error('WRITEBACK_BASE_MISSING: 任务缺少 Hub 权威冻结基线 sourceCommit，拒绝拉回 WIP。');
+                }
+                if (
+                  wipArtifact.baseCommit &&
+                  baseCommit.toLowerCase() !== wipArtifact.baseCommit.toLowerCase()
+                ) {
+                  throw new Error('WRITEBACK_BASE_MISMATCH: WIP 产物基线与任务冻结基线不一致。');
+                }
+                // Layer A ONLY: isolated verification & landing to tekon/wip/* ref with re-verification inside OS lock,
+                // freezing authoritative in-lock (oldOid, newOid) BEFORE prepare/commit!
+                landed = await verifyAndLandIncrementalBundle({
+                  repoPath: projApi.projectRoot,
+                  bundlePath: wipArtifact.storagePath,
+                  expectedSha256: wipArtifact.sha256,
+                  expectedBaseCommit: baseCommit,
+                  targetBranch: wipBranch,
+                  allowedWriteScopes: targetJob.writebackWriteScope ?? undefined,
+                  assertStillAuthorized: (info) => {
+                    verifyPullWipAuthorized();
+                    authoritativeOldOid = info.oldOid;
+                    authoritativeNewOid = info.newOid;
+                    const updated = updateWorkerJobWipPullOids(hubDb, {
+                      jobId: targetJob.id,
+                      lockId: wipLockId,
+                      targetRef: info.targetRef,
+                      oldOid: info.oldOid,
+                      newOid: info.newOid,
+                    });
+                    if (!updated) {
+                      throw new Error('WRITEBACK_LOCK_CONFLICT: 冻结 WIP 权威 OID 时锁已失效。');
+                    }
+                  },
+                  onPrepared: () => {
+                    verifyPullWipAuthorized();
+                  },
+                  onPacksInstalled: () => {
+                    verifyPullWipAuthorized();
+                  },
+                });
+                gitLanded = true;
+                // NEW-02 / R4-13: Clean project node WIP lock FIRST (verified!), then atomically consume Hub
+                // WIP lock + write terminal `hub.worker.wip_pulled` audit in ONE single CAS transaction!
+                // On ANY unlock or audit failure, preserve lock as abandoned (`alive === false`) and THROW
+                // instead of returning false success with zero audit or a permanently active lock!
+                if (projNodeWipLocked) {
+                  try {
+                    releaseProjectNodeWipPullLockVerified(projApi.db, {
+                      runId: targetJob.runId,
+                      nodeId: targetJob.nodeId,
+                      jobId: targetJob.id,
+                      lockId: wipLockId,
+                    });
+                    projNodeWipLocked = false;
+                  } catch (unlockProjErr) {
+                    keepWipLockForReconcile = true;
+                    registerAbandonedLocalWipPullLock(wipLockId);
+                    try {
+                      markWorkerJobWipPullPendingReconcile(hubDb, { jobId: targetJob.id, lockId: wipLockId });
+                    } catch {
+                      // ignore
+                    }
+                    throw unlockProjErr;
+                  }
+                }
+                if (hubWipLocked) {
+                  try {
+                    const consumed = consumeWorkerJobWipPullLockWithAudit(hubDb, {
+                      jobId: targetJob.id,
+                      lockId: wipLockId,
+                      expectedAttempt: targetJob.attempt,
+                      auditEvent: {
+                        type: 'hub.worker.wip_pulled',
+                        principalId: principal.id,
+                        principalKind: principal.kind,
+                        projectId: targetJob.projectId,
+                        payload: {
+                          jobId: targetJob.id,
+                          artifactId: wipArtifact.id,
+                          branch: wipBranch,
+                          headCommit: landed.newOid,
+                        },
+                      },
+                    });
+                    // `consumed === false` ONLY happens when the lock was already consumed by a peer
+                    // (zero-row failure while lock is still held throws `WIP_LOCK_RELEASE_FAILED`!).
+                    if (consumed || !getWorkerJob(hubDb, targetJob.id)?.wipPullLockId) {
+                      hubWipLocked = false;
+                    }
+                  } catch (consumeErr) {
+                    keepWipLockForReconcile = true;
+                    registerAbandonedLocalWipPullLock(wipLockId);
+                    try {
+                      markWorkerJobWipPullPendingReconcile(hubDb, { jobId: targetJob.id, lockId: wipLockId });
+                    } catch {
+                      // ignore
+                    }
+                    throw consumeErr;
+                  }
+                }
+              } catch (pullErr) {
+                const errMsg = pullErr instanceof Error ? pullErr.message : String(pullErr);
+                const isOutcomeUnknown = errMsg.startsWith('WRITEBACK_COMMIT_OUTCOME_UNKNOWN');
+                // R4-13: On unknown commit outcome OR post-land confirm failure (Git ALREADY landed!),
+                // enter lock-preserving state FIRST BEFORE any potentially failing audit write,
+                // and NEVER emit a contradictory `writeback_rejected` audit after Git already landed!
+                if (isOutcomeUnknown || gitLanded) {
+                  keepWipLockForReconcile = true;
+                  registerAbandonedLocalWipPullLock(wipLockId);
+                  try {
+                    markWorkerJobWipPullPendingReconcile(hubDb, {
+                      jobId: targetJob.id,
+                      lockId: wipLockId,
+                    });
+                  } catch {
+                    // lock remains preserved in Hub & project DB
+                  }
+                }
+                try {
+                  auditPullWipFailure(pullErr, gitLanded);
+                } catch {
+                  // NEVER drop lock-preserving state if initial audit throws (e.g. SQLITE_BUSY)!
+                }
+                if (isOutcomeUnknown && !gitLanded) {
+                  try {
+                    const immRec = await reconcileImmediateWipPullOutcome(hubDb, {
+                      jobId: targetJob.id,
+                      lockId: wipLockId,
+                      expectedAttempt: targetJob.attempt,
+                      repoPath: projApi.projectRoot,
+                      projDb: projApi.db,
+                      principalId: principal.id,
+                      principalKind: principal.kind,
+                      artifactId: wipArtifact.id,
+                      branch: wipBranch,
+                      ref: wipRef,
+                      expectedOldOid: authoritativeOldOid,
+                      expectedNewOid: authoritativeNewOid,
+                    });
+                    if (immRec.reconciled || immRec.alreadyConsumed) {
+                      keepWipLockForReconcile = false;
+                      hubWipLocked = false;
+                      projNodeWipLocked = false;
+                    }
+                  } catch {
+                    // Fail-closed: preserve Hub WIP lock + OIDs + project node lock for subsequent sweeper reconciliation!
+                    keepWipLockForReconcile = true;
+                  }
+                }
+                throw pullErr;
+              } finally {
+                if (!keepWipLockForReconcile && projNodeWipLocked) {
+                  try {
+                    projApi.db
+                      .prepare(
+                        `update nodes set pending_writeback_job_id = null, updated_at = ?
+                         where id = ? and run_id = ? and pending_writeback_job_id = ?`,
+                      )
+                      .run(new Date().toISOString(), targetJob.nodeId, targetJob.runId, projWipLockTag);
+                  } catch {
+                    // ignore; orphan sweeper also checks wipPullLockId
+                  }
+                }
+                if (!keepWipLockForReconcile && hubWipLocked) {
+                  try {
+                    releaseWorkerJobWipPullLock(hubDb, { jobId: targetJob.id, lockId: wipLockId });
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+              const baseCommit = targetJob.writebackSourceCommit!;
+              return {
+                jobId: targetJob.id,
+                branch: wipBranch,
+                ref: landed.landedRef,
+                headCommit: landed.newOid,
+                baseCommit,
+                artifactId: wipArtifact.id,
+              };
             }
             case 'worker.approveCrossBoundary': {
               const job = approveCrossBoundaryWorkerJob(hubDb, String(inp.jobId ?? ''), principal, {
@@ -1871,8 +4003,32 @@ export async function createHubManager(
             case 'worker.resumeJob': {
               const targetJobId = String(inp.jobId ?? '');
               const existingJob = getWorkerJob(hubDb, targetJobId);
+              if (
+                existingJob &&
+                (existingJob.writebackCommitState === 'pending' ||
+                  existingJob.writebackCommitState === 'project_recorded') &&
+                canAccessProject(principal, existingJob.projectId)
+              ) {
+                const wbRec = await reconcileSingleWritebackJobInternal(existingJob);
+                if (wbRec.outcome === 'active') {
+                  throw new Error(
+                    'WORKER_JOB_COMMIT_PENDING: 任务正在执行远端代码回写提交，请待收敛后再操作。',
+                  );
+                }
+                if (wbRec.outcome === 'landed' && wbRec.job) {
+                  return { job: toPublicWorkerJobView(wbRec.job), reconciled: true };
+                }
+                if (wbRec.outcome === 'conflict' && wbRec.job) {
+                  return { job: toPublicWorkerJobView(wbRec.job), reconciled: true };
+                }
+              }
               let readExternalTask:
-                | (() => { status?: string; idempotencyKey?: string | null; summary?: string | null } | null)
+                | (() => {
+                    status?: string;
+                    idempotencyKey?: string | null;
+                    summary?: string | null;
+                    workbenchStillAwaitingExternal?: boolean;
+                  } | null)
                 | undefined;
               if (
                 existingJob &&
@@ -1891,28 +4047,172 @@ export async function createHubManager(
                     }>;
                   };
                   const found = hoRes.tasks?.find((t) => t.requestId === existingJob.requestId) ?? null;
-                  readExternalTask = () => found;
+                  const wfNow = api.db
+                    .prepare('select status, pause_reason, current_node_id from workflow_instances where id = ?')
+                    .get(existingJob.runId) as
+                    | { status: string; pause_reason: string | null; current_node_id: string | null }
+                    | undefined;
+                  const awaitingExt =
+                    wfNow?.status === 'paused' &&
+                    wfNow.pause_reason === 'awaiting_external' &&
+                    wfNow.current_node_id === existingJob.nodeId;
+                  if (found?.status === 'completed' && awaitingExt) {
+                    // Complete pending workbench progression first via unified Hub handoff reconciler!
+                    const recFull = await reconcileWorkerJobHandoffInternal(existingJob, principal);
+                    if (recFull.outcome === 'committed') {
+                      return { job: toPublicWorkerJobView(recFull.job), reconciled: true };
+                    }
+                    if (recFull.outcome === 'unknown') {
+                      throw new Error(`HANDOFF_RECONCILE_UNKNOWN: ${recFull.reason}`);
+                    }
+                  }
+                  readExternalTask = () =>
+                    found ? { ...found, workbenchStillAwaitingExternal: awaitingExt } : null;
                 } catch (err) {
+                  if (err instanceof Error && err.message.startsWith('HANDOFF_RECONCILE_UNKNOWN')) {
+                    throw err;
+                  }
                   throw new Error(
                     `HANDOFF_RECONCILE_UNKNOWN: 无法连接项目库校验交接状态 (${err instanceof Error ? err.message : String(err)})`,
                   );
                 }
               }
-              const res = resumeOrReconcileWorkerJob(hubDb, {
-                jobId: targetJobId,
-                actor: principal,
-                targetWorkerId:
-                  inp.targetWorkerId === null
-                    ? null
-                    : typeof inp.targetWorkerId === 'string'
-                      ? inp.targetWorkerId
-                      : undefined,
-                readExternalTask,
-              });
-              return {
-                job: toPublicWorkerJobView(res.job),
-                ...(res.reconciled ? { reconciled: true } : {}),
-              };
+              // Reserve reassignment budget with a UNIQUE per-request reservationId (NEVER delete another concurrent request's reservation!)
+              let reassignReservation: { api: ApiCaller; reservationId: string | null; runId: string; jobId: string; nextAttempt: number } | null = null;
+              if (
+                existingJob &&
+                existingJob.payload.standaloneManual !== true &&
+                canAccessProject(principal, existingJob.projectId)
+              ) {
+                assertRegisteredProjectRepoIdentity(hubDb, existingJob.projectId, {
+                  requireInitializedDb: true,
+                });
+                const api = await resolveProjectApi(existingJob.projectId);
+                const nextAttempt = existingJob.attempt + 1;
+                const reassignResId = `wreassign:${existingJob.id}:a${nextAttempt}:${randomUUID().slice(0, 8)}`;
+                // Register durable Hub reassignment intent BEFORE creating project reservation so
+                // startup/periodic orphan sweepers NEVER reclaim an active live request's reservation!
+                createWorkerReassignIntent(hubDb, {
+                  reservationId: reassignResId,
+                  projectId: existingJob.projectId,
+                  runId: existingJob.runId,
+                  jobId: existingJob.id,
+                  expectedAttempt: existingJob.attempt,
+                  nextAttempt,
+                });
+                const reRes = reserveRunBudgetSlot(api.db, {
+                  reservationId: reassignResId,
+                  runId: existingJob.runId,
+                  kind: 'worker_reassign',
+                  workerJobId: existingJob.id,
+                  workerAttempt: nextAttempt,
+                  invocationId: 'reassign',
+                  attemptUnits: 0,
+                  fanoutSlots: 0,
+                  reassignmentUnits: 1,
+                });
+                if (!reRes.allowed) {
+                  abortWorkerReassignIntent(hubDb, reassignResId);
+                  if (reRes.newlyTripped) {
+                    await emitRemoteBudgetTrippedNotification(existingJob.projectId, api, existingJob.runId);
+                  }
+                  throw new Error(
+                    `RUN_BUDGET_EXCEEDED: Run 改派预算已达上限 (${reRes.trip.reason})，无法改派恢复任务。`,
+                  );
+                }
+                reassignReservation = {
+                  api,
+                  reservationId: reRes.reservationId,
+                  runId: existingJob.runId,
+                  jobId: existingJob.id,
+                  nextAttempt,
+                };
+              }
+              let resumeCommitted = false;
+              try {
+                const res = resumeOrReconcileWorkerJob(hubDb, {
+                  jobId: targetJobId,
+                  actor: principal,
+                  expectedAttempt: existingJob?.attempt,
+                  reservationId: reassignReservation?.reservationId,
+                  targetWorkerId:
+                    inp.targetWorkerId === null
+                      ? null
+                      : typeof inp.targetWorkerId === 'string'
+                        ? inp.targetWorkerId
+                        : undefined,
+                  readExternalTask,
+                });
+                if (reassignReservation) {
+                  if (res.reconciled) {
+                    if (reassignReservation.reservationId) {
+                      abortWorkerReassignIntent(hubDb, reassignReservation.reservationId, {
+                        enqueueReleaseOutbox: true,
+                      });
+                      try {
+                        releaseWorkerBudgetReservationChecked(reassignReservation.api.db, {
+                          idempotencyKey: `orphan_release:${reassignReservation.reservationId}`,
+                          runId: reassignReservation.runId,
+                          reservationId: reassignReservation.reservationId,
+                          workerJobId: reassignReservation.jobId,
+                          workerAttempt: reassignReservation.nextAttempt,
+                          invocationId: 'reassign',
+                        });
+                      } catch {
+                        // Durable outbox enqueued above will retry idempotently
+                      }
+                    }
+                  } else {
+                    // Reassignment is ALREADY committed in Hub DB: NEVER release its consumed reservation on settle failure!
+                    resumeCommitted = true;
+                    try {
+                      const settleRes = settleRunBudgetEvent(reassignReservation.api.db, {
+                        idempotencyKey: `worker_reassign:${reassignReservation.jobId}:${reassignReservation.nextAttempt}`,
+                        runId: reassignReservation.runId,
+                        source: 'worker_reassign',
+                        reservationId: reassignReservation.reservationId,
+                        workerJobId: reassignReservation.jobId,
+                        workerAttempt: reassignReservation.nextAttempt,
+                        invocationId: 'reassign',
+                        reassignmentUnits: 1,
+                      });
+                      if (settleRes.tripped) {
+                        await emitRemoteBudgetTrippedNotification(
+                          existingJob!.projectId,
+                          reassignReservation.api,
+                          reassignReservation.runId,
+                        );
+                      }
+                    } catch {
+                      // Durable outbox row was ALREADY written atomically inside resumeInterruptedWorkerJob tx;
+                      // periodic/startup flush will settle & notify idempotently!
+                    }
+                  }
+                }
+                return {
+                  job: toPublicWorkerJobView(res.job),
+                  ...(res.reconciled ? { reconciled: true } : {}),
+                };
+              } catch (resumeErr) {
+                if (reassignReservation && !resumeCommitted && reassignReservation.reservationId) {
+                  abortWorkerReassignIntent(hubDb, reassignReservation.reservationId, {
+                    enqueueReleaseOutbox: true,
+                  });
+                  try {
+                    releaseWorkerBudgetReservationChecked(reassignReservation.api.db, {
+                      idempotencyKey: `orphan_release:${reassignReservation.reservationId}`,
+                      runId: reassignReservation.runId,
+                      reservationId: reassignReservation.reservationId,
+                      workerJobId: reassignReservation.jobId,
+                      workerAttempt: reassignReservation.nextAttempt,
+                      invocationId: 'reassign',
+                    });
+                  } catch {
+                    // Durable outbox enqueued above will retry idempotently
+                  }
+                }
+                throw resumeErr;
+              }
             }
             case 'worker.routePreview': {
               const targetProj =
@@ -1936,11 +4236,22 @@ export async function createHubManager(
                   ? (inp.preferredLabels as string[])
                   : undefined,
                 requiresWrite: Boolean(inp.requiresWrite),
+                writebackRequired: Boolean(inp.writebackRequired),
+                noProgressTimeoutMs:
+                  typeof inp.noProgressTimeoutMs === 'number' ? inp.noProgressTimeoutMs : undefined,
+                requiresProgress: Boolean(inp.requiresProgress),
               });
               return { decision };
             }
             case 'worker.sweepLeases': {
-              return sweepExpiredWorkerLeases(hubDb);
+              const swept = sweepExpiredWorkerLeases(hubDb);
+              if (swept.interruptedJobIds.length > 0 || swept.noProgressJobIds.length > 0) {
+                await settleInterruptedRemoteBudgetsInternal([
+                  ...swept.interruptedJobIds,
+                  ...swept.noProgressJobIds,
+                ]);
+              }
+              return swept;
             }
 
             // ── M3: Open Ecosystem (ACP), Container Sandbox, Multi-User RBAC, Project Memory, Eval, Export & Retention ──
@@ -2176,6 +4487,676 @@ export async function createHubManager(
       return reconcilePendingHandoffsStepInternal(batchSize);
     },
 
+    async reconcileWritebackCrashStep(
+      batchSize?: number,
+    ): Promise<{ scanned: number; reconciled: number }> {
+      return reconcileWritebackCrashStepInternal(batchSize);
+    },
+
+    async flushPendingBudgetOutboxStep(
+      limit?: number,
+    ): Promise<{ processed: number; settled: number; failed: number }> {
+      return flushPendingBudgetOutboxInternal(limit);
+    },
+
+    async flushPendingBudgetNotificationsStep(): Promise<void> {
+      await flushPendingProjectBudgetNotificationsStepInternal();
+    },
+
+    async sweepOrphanedWritebackLocksStep(): Promise<{
+      releasedNodeLocks: number;
+      releasedHandoffLocks: number;
+    }> {
+      return sweepOrphanedWritebackLocksStepInternal();
+    },
+
+    async sweepCancelledRunWorkerJobsStep(): Promise<void> {
+      await sweepCancelledRunWorkerJobsStepInternal();
+    },
+
+    onRunCancelled(projectId: string, runId: string, actor?: HubPrincipal): void {
+      try {
+        const res = cancelWorkerJobsForRun(hubDb, {
+          projectId,
+          runId,
+          actor: actor ?? createOwnerLocalPrincipal(),
+          reason: 'RUN_CANCELLED: 关联 Run 已被取消。',
+        });
+        if (res.cancelledJobIds.length > 0) {
+          void settleInterruptedRemoteBudgetsInternal(res.cancelledJobIds);
+        }
+      } catch {
+        // non-fatal cascade; periodic sweep will also reconcile
+      }
+    },
+
+    async assertClaimAllowedByProjectAndBudget(job: WorkerJobRecord): Promise<void> {
+      if (job.writebackWriteScopeCorrupted) {
+        throw new Error('WRITEBACK_SCOPE_CORRUPTED: 任务冻结写域损坏，拒绝下发远端任务。');
+      }
+      const isStandalone = job.payload.standaloneManual === true;
+      // Standalone manual jobs without a project Run still verify repo identity if registered
+      if (isStandalone) {
+        if (getHubProject(hubDb, job.projectId)) {
+          assertRegisteredProjectRepoIdentity(hubDb, job.projectId, { requireInitializedDb: false });
+        }
+        return;
+      }
+      // Project-bound job: NEVER auto-create empty DB if missing, NEVER treat missing Run or corrupt budget as unlimited!
+      if (getHubProject(hubDb, job.projectId)) {
+        assertRegisteredProjectRepoIdentity(hubDb, job.projectId, { requireInitializedDb: true });
+      }
+      const api = await resolveProjectApi(job.projectId);
+      const pricingId = resolveEffectivePricingIdentity({
+        jobDriver: job.payload.driver !== undefined ? job.payload.driver : (job.driver ?? undefined),
+        jobPayloadModel: job.payload.model,
+      });
+      if (pricingId.invalid) {
+        throw new Error(
+          'BUDGET_INVALID_IDENTITY: 任务默认计价身份（driver/model）非法或包含敏感内容，拒绝回退至 mock-default 并拒绝派发。',
+        );
+      }
+      const effectiveDriver = pricingId.driver;
+      const effectiveModel = pricingId.model;
+      const isTrustedMock = effectiveDriver === 'mock' && effectiveModel === 'mock-default';
+
+      // R4-02 + R4-21: Run ALL eligibility checks (Run, Node, generation, handoff offer) AND
+      // budget reservation atomically inside ONE SQLite IMMEDIATE transaction!
+      const checkAndReserve = api.db.transaction(() => {
+        const nowCheckIso = new Date().toISOString();
+        const wfRow = api.db
+          .prepare('select status from workflow_instances where id = ?')
+          .get(job.runId) as { status: string } | undefined;
+        if (!wfRow) {
+          throw new Error(`RUN_NOT_FOUND: 项目库中不存在运行 '${job.runId}'，拒绝下发项目绑定远端任务。`);
+        }
+        if (wfRow.status === 'cancelled') {
+          throw new Error(`RUN_CANCELLED: 运行 '${job.runId}' 已取消，拒绝下发远端任务。`);
+        }
+        if (wfRow.status === 'passed' || wfRow.status === 'failed') {
+          throw new Error(`RUN_TERMINAL: 运行 '${job.runId}' 已处于终态 (${wfRow.status})，拒绝下发远端任务。`);
+        }
+        const nodeRow = api.db
+          .prepare('select id, status, attempt_generation, pending_writeback_job_id from nodes where id = ? and run_id = ?')
+          .get(job.nodeId, job.runId) as
+          | { id: string; status: string; attempt_generation: number; pending_writeback_job_id: string | null }
+          | undefined;
+        if (!nodeRow) {
+          throw new Error(`NODE_NOT_FOUND: 运行 '${job.runId}' 下不存在节点 '${job.nodeId}'，拒绝下发远端任务。`);
+        }
+        if (nodeRow.status === 'passed' || nodeRow.status === 'skipped' || nodeRow.status === 'failed') {
+          throw new Error(
+            `NODE_TERMINAL: 节点 '${job.nodeId}' 已处于终态 (${nodeRow.status})，拒绝下发过期远端任务。`,
+          );
+        }
+        if (nodeRow.pending_writeback_job_id !== null) {
+          throw new Error(
+            `WRITEBACK_LOCK_CONFLICT: 节点 '${job.nodeId}' 正在执行远端回写锁定 (${nodeRow.pending_writeback_job_id})，拒绝重复下发。`,
+          );
+        }
+        if (
+          job.writebackAttemptGeneration == null ||
+          Number(nodeRow.attempt_generation) !== job.writebackAttemptGeneration
+        ) {
+          throw new Error(
+            `WRITEBACK_STALE_GENERATION: 节点 '${job.nodeId}' 执行代次已变更或缺失冻结代次，拒绝下发过期远端任务。`,
+          );
+        }
+        if (job.jobKind === 'handoff_claim') {
+          if (!job.requestId) {
+            throw new Error('HANDOFF_JOB_INVALID: 交接任务缺少 requestId，拒绝下发。');
+          }
+          // Reuse shared transactional handoff identity verification (nodeId, offered, non-expired,
+          // active execution_attempt + attempt_generation, and cryptographic handoffToken match!)
+          assertHandoffOfferEligibleInTx(api.db, {
+            runId: job.runId,
+            nodeId: job.nodeId,
+            requestId: job.requestId,
+            attemptGeneration: job.writebackAttemptGeneration,
+            handoffToken: job.internalHandoffToken,
+            jobId: job.id,
+            nowIso: nowCheckIso,
+          });
+        }
+        // getRunBudgetSnapshot validates budget_json strictly (throws RUN_BUDGET_CORRUPTED if damaged!)
+        getRunBudgetSnapshot(api.db, job.runId);
+        return reserveRunBudgetSlot(api.db, {
+          reservationId: `wres:${job.id}:a${job.attempt}:inv1`,
+          runId: job.runId,
+          kind: 'worker_job',
+          workerJobId: job.id,
+          workerAttempt: job.attempt,
+          invocationId: 'inv1',
+          attemptUnits: 1,
+          fanoutSlots: 1,
+          maxCallTokens: isTrustedMock ? 100 : null,
+          maxCallCostUsd: isTrustedMock ? 0.0001 : null,
+          driver: effectiveDriver,
+          model: effectiveModel,
+        });
+      });
+
+      const res = checkAndReserve.immediate();
+      if (!res.allowed) {
+        if (res.newlyTripped) {
+          await emitRemoteBudgetTrippedNotification(job.projectId, api, job.runId);
+        }
+        throw new Error(`RUN_BUDGET_EXCEEDED: ${res.trip.reason}`);
+      }
+    },
+
+    async settleRemoteBudgetOnComplete(
+      job: WorkerJobRecord,
+      _result: Record<string, unknown> | undefined,
+      _status: 'completed' | 'failed',
+    ): Promise<void> {
+      if (job.payload.standaloneManual === true) return;
+      // Durable settlement row was already written atomically inside completeWorkerJob tx;
+      // flush it now (and any retries happen automatically via startup/periodic outbox flush)!
+      await flushPendingBudgetOutboxInternal(10);
+    },
+
+    async landWorkerWritebackAndComplete(input: {
+      job: WorkerJobRecord;
+      workerId: string;
+      principalId: string;
+      leaseId: string;
+      result: Record<string, unknown>;
+    }): Promise<{ job: WorkerJobRecord; reconciled?: boolean }> {
+      const { job, workerId, principalId, leaseId, result } = input;
+      const wbRaw =
+        result.writeback && typeof result.writeback === 'object' && !Array.isArray(result.writeback)
+          ? (result.writeback as Record<string, unknown>)
+          : null;
+
+      const auditWritebackRejected = (stage: string, err: unknown) => {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        appendHubAuditEvent(hubDb, {
+          type: 'hub.worker.writeback_rejected',
+          principalId,
+          principalKind: 'worker',
+          projectId: job.projectId,
+          surface: 'worker',
+          payload: {
+            jobId: job.id,
+            runId: job.runId,
+            nodeId: job.nodeId,
+            attempt: job.attempt,
+            stage,
+            reason: redactSecrets(rawMsg).content.slice(0, 300),
+          },
+        });
+      };
+
+      if (job.writebackWriteScopeCorrupted) {
+        const err = new Error('WRITEBACK_SCOPE_CORRUPTED: 任务冻结写域损坏，拒绝回写落地。');
+        auditWritebackRejected('pre_fact1_scope', err);
+        throw err;
+      }
+
+      if (!job.writebackRequired) {
+        if (wbRaw) {
+          const err = new Error(
+            'WRITEBACK_READONLY_FORBIDDEN: 只读或未授权回写的任务禁止提交 result.writeback。',
+          );
+          auditWritebackRejected('pre_fact1_readonly', err);
+          throw err;
+        }
+        throw new Error('WRITEBACK_NOT_REQUIRED');
+      }
+      if (!wbRaw) {
+        const err = new Error(
+          'WRITEBACK_MISSING: 该可写任务必须携带 result.writeback（mode: bundle 或 no_changes）。',
+        );
+        auditWritebackRejected('pre_fact1_missing', err);
+        throw err;
+      }
+
+      const mode = wbRaw.mode;
+      const baseCommit =
+        typeof wbRaw.baseCommit === 'string' ? wbRaw.baseCommit.trim().toLowerCase() : '';
+      const expectedBase = (job.writebackSourceCommit ?? '').toLowerCase();
+      if (!expectedBase || baseCommit !== expectedBase) {
+        const err = new Error(
+          `WRITEBACK_BASE_MISMATCH: 回写基线 (${baseCommit || 'none'}) 与任务冻结 sourceCommit (${expectedBase || 'none'}) 不一致。`,
+        );
+        auditWritebackRejected('pre_fact1_base_mismatch', err);
+        throw err;
+      }
+
+      if (mode === 'no_changes') {
+        let handoffDone = false;
+        if (job.jobKind === 'handoff_claim') {
+          const summaryStr = typeof result.summary === 'string' ? result.summary.trim() : '';
+          const docStr = typeof result.documentContent === 'string' ? result.documentContent : undefined;
+          const verifiedArtifacts = verifyWorkerJobArtifactRefs(hubDb, job, result.artifactIds);
+          const evidencePairs = verifiedArtifacts.filter(({ record }) => record.kind !== 'git_bundle');
+          // Pre-validate secrets & evidence sizes BEFORE markWorkerJobHandoffCommitPending!
+          try {
+            prevalidateHandoffSubmission({
+              summary: summaryStr,
+              documentContent: docStr,
+              evidenceBuffers: evidencePairs.map(({ record, bytes }) => ({
+                title: record.filename,
+                filename: record.filename,
+                buffer: bytes,
+              })),
+            });
+          } catch (preErr) {
+            auditWritebackRejected('pre_fact1_no_changes_handoff', preErr);
+            throw preErr;
+          }
+          const { job: pendingJob, commitKey } = markWorkerJobHandoffCommitPending(hubDb, {
+            jobId: job.id,
+            workerId,
+            principalId,
+            leaseId,
+            result,
+            leaseTtlMs: 30_000,
+          });
+          // Use the EXACT frozen normalized summary & documentContent from pendingJob so initial submit & replay match!
+          const frozenPayload = pendingJob.handoffCommitResultJson
+            ? (JSON.parse(pendingJob.handoffCommitResultJson) as Record<string, unknown>)
+            : {};
+          const frozenSummary =
+            typeof frozenPayload.summary === 'string' && frozenPayload.summary.trim()
+              ? frozenPayload.summary.trim()
+              : summaryStr;
+          const frozenDoc =
+            typeof frozenPayload.documentContent === 'string'
+              ? frozenPayload.documentContent
+              : docStr;
+          const handoffToken = pendingJob.internalHandoffToken ?? '';
+          if (!pendingJob.requestId || !handoffToken || !frozenSummary) {
+            throw new Error('HANDOFF_JOB_INVALID: 交接任务缺少必需的 requestId/token/summary。');
+          }
+          const evidenceFiles = evidencePairs.map(({ record, bytes }) => ({
+            title: record.filename,
+            filename: record.filename,
+            mimeType: record.mimeType,
+            base64: bytes.toString('base64'),
+          }));
+          const api = await resolveProjectApi(pendingJob.projectId);
+          await api.handoff.submit({
+            runId: pendingJob.runId,
+            requestId: pendingJob.requestId,
+            handoffToken,
+            idempotencyKey: commitKey || `wjob:${pendingJob.id}:attempt:${pendingJob.attempt}`,
+            summary: frozenSummary,
+            documentContent: frozenDoc,
+            executorIdentity:
+              typeof frozenPayload.executorIdentity === 'string' && frozenPayload.executorIdentity.trim()
+                ? frozenPayload.executorIdentity.trim()
+                : `worker:${workerId}`,
+            evidenceFiles,
+          });
+          handoffDone = true;
+        }
+        const done = completeWorkerJob(hubDb, {
+          jobId: job.id,
+          workerId,
+          principalId,
+          leaseId,
+          status: 'completed',
+          result,
+          allowHandoffCommitted: handoffDone,
+        });
+        return { job: done };
+      }
+
+      if (mode !== 'bundle') {
+        const err = new Error(`WRITEBACK_BUNDLE_INVALID: 不支持的回写模式 '${String(mode)}'。`);
+        auditWritebackRejected('pre_fact1_mode', err);
+        throw err;
+      }
+
+      const bundleArtifactId =
+        typeof wbRaw.artifactId === 'string' ? wbRaw.artifactId.trim() : '';
+      if (!bundleArtifactId) {
+        const err = new Error('WRITEBACK_BUNDLE_INVALID: bundle 模式必须提供 artifactId。');
+        auditWritebackRejected('pre_fact1_missing_artifact', err);
+        throw err;
+      }
+      // Reject any malformed non-object descriptor declaration (keep `undefined` when omitted so optional legacy calls succeed!)
+      let claimedDesc: Partial<ArtifactDescriptor> | undefined = undefined;
+      if (wbRaw.descriptor !== undefined) {
+        if (
+          wbRaw.descriptor === null ||
+          typeof wbRaw.descriptor !== 'object' ||
+          Array.isArray(wbRaw.descriptor)
+        ) {
+          const err = new Error(
+            'ARTIFACT_DESCRIPTOR_MISMATCH: 回写描述符格式非法（必须为对象），已拒收。',
+          );
+          auditWritebackRejected('pre_fact1_descriptor', err);
+          throw err;
+        }
+        claimedDesc = wbRaw.descriptor as Partial<ArtifactDescriptor>;
+      }
+      let verifiedArt: ReturnType<typeof verifyWritebackBundleArtifact>;
+      try {
+        verifiedArt = verifyWritebackBundleArtifact(
+          hubDb,
+          job,
+          bundleArtifactId,
+          claimedDesc,
+        );
+      } catch (artErr) {
+        auditWritebackRejected('pre_fact1_descriptor', artErr);
+        throw artErr;
+      }
+
+      // Always verify registered project identity & git fingerprint via resolveProjectApi FIRST!
+      const projectApi = await resolveProjectApi(job.projectId);
+      const repoRoot = projectApi.projectRoot;
+      if (!isGitRepoDir(repoRoot)) {
+        throw new Error('PROJECT_UNAVAILABLE: 项目未绑定有效本地 Git 仓库，无法回写。');
+      }
+      const targetBranch = resolveWritebackBranchName(job);
+      const targetRef = `refs/heads/${targetBranch}`;
+      const isStandalone = job.payload.standaloneManual === true;
+      const summary = typeof result.summary === 'string' ? result.summary.trim() : '';
+      const documentContent =
+        typeof result.documentContent === 'string' ? result.documentContent : undefined;
+      const handoffCommitKey = `wjob:${job.id}:attempt:${job.attempt}`;
+
+      // Pre-validate handoff submission (secret scan on summary/document + evidence size limits)
+      // BEFORE Fact 1 & BEFORE any Git write so rejected secrets NEVER enter crash recovery!
+      const verifiedEvidencePairs = verifyWorkerJobArtifactRefs(hubDb, job, result.artifactIds)
+        .filter(({ record }) => record.kind !== 'git_bundle');
+      const verifiedEvidenceIds = verifiedEvidencePairs.map(({ record }) => record.id);
+      if (job.jobKind === 'handoff_claim' && job.requestId) {
+        try {
+          prevalidateHandoffSubmission({
+            summary,
+            documentContent,
+            evidenceBuffers: verifiedEvidencePairs.map(({ record, bytes }) => ({
+              title: record.filename,
+              filename: record.filename,
+              buffer: bytes,
+            })),
+          });
+        } catch (hoValErr) {
+          auditWritebackRejected('pre_fact1_handoff', hoValErr);
+          throw hoValErr;
+        }
+      }
+
+      // Step 1: Isolated verification BEFORE Fact 1 so Hub persists server-authoritative non-zero `tipOid`!
+      let verifiedBundle: Awaited<ReturnType<typeof verifyIncrementalBundleInIsolation>>;
+      try {
+        verifiedBundle = await verifyIncrementalBundleInIsolation({
+          repoPath: repoRoot,
+          bundlePath: verifiedArt.record.storagePath,
+          expectedSha256: verifiedArt.record.sha256,
+          expectedBaseCommit: expectedBase,
+          allowedWriteScopes: job.writebackWriteScope ?? undefined,
+        });
+      } catch (isoErr) {
+        auditWritebackRejected('pre_fact1_isolated_verify', isoErr);
+        throw isoErr;
+      }
+
+      try {
+        if (
+          typeof wbRaw.headCommit === 'string' &&
+          wbRaw.headCommit.trim() &&
+          wbRaw.headCommit.trim().toLowerCase() !== verifiedBundle.tipOid.toLowerCase()
+        ) {
+          const mismatchErr = new Error(
+            `WRITEBACK_BUNDLE_INVALID: 声明的 headCommit (${wbRaw.headCommit}) 与 Bundle 实际 tip (${verifiedBundle.tipOid}) 不一致。`,
+          );
+          auditWritebackRejected('pre_fact1_head_mismatch', mismatchErr);
+          throw mismatchErr;
+        }
+
+        const oldOid =
+          (await readGitRefOid(repoRoot, targetRef)) ??
+          '0000000000000000000000000000000000000000';
+
+        // Reject ambiguous oldOid === tipOid unless already proven committed by this exact job!
+        if (oldOid === verifiedBundle.tipOid) {
+          const err = new Error(
+            `WRITEBACK_REF_CONFLICT: 目标分支 '${targetBranch}' 已指向提交 ${verifiedBundle.tipOid.slice(0, 8)}，无法建立无歧义回写意图。`,
+          );
+          auditWritebackRejected('pre_fact1_same_oid', err);
+          throw err;
+        }
+
+        // Fact 1: Persist Hub writeback pending intent with SERVER-VERIFIED `tipOid` AND FULL
+        // whitelisted/sanitized canonical result + usage + descriptor metadata for BOTH node_exec and handoff_claim (R4-04 / R4-07)!
+        const canonicalPreResult = sanitizeWorkerCompletionResult(result) ?? { summary };
+        const persistedHandoffPayload = {
+          summary: typeof canonicalPreResult.summary === 'string' ? canonicalPreResult.summary : summary,
+          ...(typeof canonicalPreResult.documentContent === 'string'
+            ? { documentContent: canonicalPreResult.documentContent }
+            : {}),
+          ...(typeof canonicalPreResult.executorIdentity === 'string'
+            ? { executorIdentity: canonicalPreResult.executorIdentity }
+            : {}),
+          ...(canonicalPreResult.usage ? { usage: canonicalPreResult.usage } : {}),
+          canonicalResult: canonicalPreResult,
+          artifactId: bundleArtifactId,
+          artifactSizeBytes: verifiedArt.record.sizeBytes,
+          commitCount: verifiedBundle.commitCount,
+          changedPaths: verifiedBundle.changedPaths,
+          ...(job.jobKind === 'handoff_claim' && job.requestId
+            ? {
+                evidenceArtifactIds: verifiedEvidenceIds,
+                handoffCommitKey,
+              }
+            : {}),
+        };
+        const pendingAfterFact1 = markWorkerJobWritebackPending(hubDb, {
+          jobId: job.id,
+          workerId,
+          principalId,
+          leaseId,
+          targetRef,
+          oldOid,
+          newOid: verifiedBundle.tipOid,
+          artifactSha256: verifiedArt.record.sha256,
+          handoffPayload: persistedHandoffPayload,
+          leaseTtlMs: 120_000,
+        });
+
+        // Project Lock (between Fact 1 and Fact 2)
+        if (!isStandalone) {
+          try {
+            acquireRemoteWritebackLock(projectApi.db, {
+              runId: job.runId,
+              nodeId: job.nodeId,
+              attemptGeneration: job.writebackAttemptGeneration ?? 1,
+              jobId: job.id,
+              handoffRequestId: job.jobKind === 'handoff_claim' ? job.requestId : null,
+              handoffToken: job.jobKind === 'handoff_claim' ? job.internalHandoffToken : null,
+            });
+          } catch (lockErr) {
+            const rolled = markWorkerJobWritebackRolledBack(hubDb, {
+              jobId: job.id,
+              expectedAttempt: job.attempt,
+              targetStatus: 'failed',
+              errorMessage: lockErr instanceof Error ? lockErr.message : String(lockErr),
+            });
+            if (rolled) {
+              auditWritebackRejected('fact2_lock', lockErr);
+            }
+            throw lockErr;
+          }
+        }
+
+        // Fact 2: Layer A zero-gap Git ref landing with full oldOid + newOid + lease + intent re-check inside OS lock!
+        let landed: Awaited<ReturnType<typeof landVerifiedIncrementalBundle>>;
+        try {
+          landed = await landVerifiedIncrementalBundle(verifiedBundle, {
+            repoPath: repoRoot,
+            targetBranch,
+            expectedOldOid: oldOid,
+            assertStillAuthorized: (info) => {
+              const cur = getWorkerJob(hubDb, job.id);
+              const now = new Date().toISOString();
+              if (
+                !cur ||
+                cur.attempt !== job.attempt ||
+                cur.leaseId !== leaseId ||
+                cur.writebackCommitState !== 'pending' ||
+                cur.writebackTargetRef !== info.targetRef ||
+                cur.writebackOldOid !== info.oldOid ||
+                cur.writebackNewOid !== info.newOid ||
+                !cur.leaseExpiresAt ||
+                cur.leaseExpiresAt <= now
+              ) {
+                throw new Error(
+                  'WORKER_LEASE_LOST: 回写提交前任务租约、意图或授权已失效，中止 Git 落地。',
+                );
+              }
+            },
+          });
+        } catch (landErr) {
+          const errMsg = landErr instanceof Error ? landErr.message : String(landErr);
+          if (errMsg.startsWith('WRITEBACK_COMMIT_OUTCOME_UNKNOWN')) {
+            // Outcome unknown: Git may have succeeded; record pending-reconcile audit (NEVER `writeback_rejected`!)
+            appendHubAuditEvent(hubDb, {
+              type: 'hub.worker.writeback_outcome_unknown',
+              principalId,
+              principalKind: 'worker',
+              projectId: job.projectId,
+              surface: 'worker',
+              payload: {
+                jobId: job.id,
+                runId: job.runId,
+                nodeId: job.nodeId,
+                attempt: job.attempt,
+                reason: redactSecrets(errMsg).content.slice(0, 300),
+              },
+            });
+          } else {
+            const rolled = markWorkerJobWritebackRolledBack(hubDb, {
+              jobId: job.id,
+              expectedAttempt: job.attempt,
+              targetStatus: 'failed',
+              errorMessage: errMsg,
+            });
+            if (rolled) {
+              auditWritebackRejected('fact2_land', landErr);
+            }
+            if (!isStandalone) {
+              try {
+                releaseRemoteWritebackLock(projectApi.db, {
+                  runId: job.runId,
+                  nodeId: job.nodeId,
+                  jobId: job.id,
+                });
+              } catch {
+                // ignore
+              }
+            }
+          }
+          throw landErr;
+        }
+
+        // Fact 3: Consume the EXACT persisted Fact 1 payload so normal & crash-recovery paths are 100% identical!
+        if (!isStandalone) {
+          if (job.jobKind === 'handoff_claim' && job.requestId) {
+            const handoffToken = job.internalHandoffToken ?? '';
+            if (!handoffToken) {
+              throw new Error('HANDOFF_TOKEN_MISSING: Hub 缺少该交接任务的内部令牌。');
+            }
+            const authoritativeHo = pendingAfterFact1.writebackHandoffPayloadJson
+              ? (JSON.parse(pendingAfterFact1.writebackHandoffPayloadJson) as {
+                  summary: string;
+                  documentContent?: string;
+                  handoffCommitKey?: string;
+                  evidenceArtifactIds?: string[];
+                })
+              : {
+                  summary,
+                  documentContent,
+                  handoffCommitKey,
+                  evidenceArtifactIds: verifiedEvidenceIds,
+                };
+            const authEvidencePairs = verifyWorkerJobArtifactRefs(
+              hubDb,
+              job,
+              authoritativeHo.evidenceArtifactIds ?? [],
+            ).filter(({ record }) => record.kind !== 'git_bundle');
+            const evidenceFiles = authEvidencePairs.map(({ record, bytes }) => ({
+              title: record.filename,
+              filename: record.filename,
+              mimeType: record.mimeType,
+              base64: bytes.toString('base64'),
+            }));
+            await projectApi.handoff.submit({
+              runId: job.runId,
+              requestId: job.requestId,
+              handoffToken,
+              idempotencyKey: authoritativeHo.handoffCommitKey || handoffCommitKey,
+              summary: authoritativeHo.summary,
+              documentContent: authoritativeHo.documentContent,
+              executorIdentity:
+                typeof canonicalPreResult.executorIdentity === 'string' &&
+                canonicalPreResult.executorIdentity.trim()
+                  ? canonicalPreResult.executorIdentity.trim()
+                  : `worker:${workerId}`,
+              evidenceFiles,
+              writebackCommit: {
+                jobId: job.id,
+                branchName: targetBranch,
+                baseCommitSha: expectedBase,
+                headCommitSha: landed.newOid,
+                attemptGeneration: job.writebackAttemptGeneration ?? 1,
+              },
+            });
+          } else {
+            commitRemoteNodeWritebackAndHandoff(projectApi.db, {
+              runId: job.runId,
+              nodeId: job.nodeId,
+              branchName: targetBranch,
+              baseCommitSha: expectedBase,
+              headCommitSha: landed.newOid,
+              attemptGeneration: job.writebackAttemptGeneration ?? 1,
+              jobId: job.id,
+              handoff: null,
+            });
+          }
+          const recorded = markWorkerJobWritebackProjectRecorded(hubDb, job.id, job.attempt);
+          if (!recorded) {
+            throw new Error(
+              `WRITEBACK_PROJECT_RECORD_CAS_FAILED: 无法将任务 '${job.id}' 标记为 project_recorded，中止进入 Fact 4。`,
+            );
+          }
+        }
+
+        // Fact 4: Converge Hub Worker Job to `completed` + `writeback_commit_state = 'landed'`
+        // using the EXACT SAME canonical result builder as crash recovery!
+        const finalResult = buildCanonicalWritebackCompletionResult({
+          baseResult: canonicalPreResult,
+          artifactId: bundleArtifactId,
+          artifactSha256: verifiedArt.record.sha256,
+          artifactSizeBytes: verifiedArt.record.sizeBytes,
+          baseCommit: expectedBase,
+          headCommit: landed.newOid,
+          branch: targetBranch,
+          ref: landed.landedRef,
+          commitCount: landed.commitCount,
+          changedPaths: landed.changedPaths,
+        });
+        const completed = completeWorkerJob(hubDb, {
+          jobId: job.id,
+          workerId,
+          principalId,
+          leaseId,
+          status: 'completed',
+          result: finalResult,
+          allowWritebackCommitted: true,
+          allowHandoffCommitted: job.jobKind === 'handoff_claim',
+        });
+        return { job: completed };
+      } finally {
+        verifiedBundle.cleanup();
+      }
+    },
+
     async submitWorkerHandoffBeforeComplete(
       job: WorkerJobRecord,
       result: Record<string, unknown>,
@@ -2200,12 +5181,15 @@ export async function createHubManager(
       }
 
       const verifiedArtifacts = verifyWorkerJobArtifactRefs(hubDb, job, result.artifactIds);
-      const evidenceFiles = verifiedArtifacts.map(({ record, bytes }) => ({
-        title: record.filename,
-        filename: record.filename,
-        mimeType: record.mimeType,
-        base64: bytes.toString('base64'),
-      }));
+      // Explicitly exclude git_bundle artifacts from EvidenceStore handoff evidence!
+      const evidenceFiles = verifiedArtifacts
+        .filter(({ record }) => record.kind !== 'git_bundle')
+        .map(({ record, bytes }) => ({
+          title: record.filename,
+          filename: record.filename,
+          mimeType: record.mimeType,
+          base64: bytes.toString('base64'),
+        }));
 
       const api = await resolveProjectApi(job.projectId);
       await api.handoff.submit({
@@ -2225,6 +5209,7 @@ export async function createHubManager(
     },
 
     async close(): Promise<void> {
+      hubClosed = true;
       clearInterval(workerLeaseSweeper);
       for (const unsub of busUnsubs.splice(0)) {
         try {

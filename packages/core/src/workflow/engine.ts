@@ -92,6 +92,7 @@ export interface WorkflowEngineStartInput {
   planSnapshot?: string;
   planDigest?: string;
   canonicalPlan?: RunPlan;
+  budget?: Record<string, number>;
 }
 
 export interface WorkflowEngineResult {
@@ -180,6 +181,7 @@ export interface CreateWorkflowEngineOptions {
   planSnapshot?: string;
   planDigest?: string;
   canonicalPlan?: RunPlan;
+  budget?: Record<string, number>;
 }
 
 export function createWorkflowEngine(
@@ -446,6 +448,7 @@ export function createWorkflowEngine(
       canonicalPlan: options.canonicalPlan,
       planDigest: options.planDigest,
       planSnapshot: options.planSnapshot,
+      budget: options.budget,
     });
   }
 
@@ -481,7 +484,11 @@ export function createWorkflowEngine(
     });
     const repoCommands = captureRepoCommands(settings.repoPath, workflowSpec);
     assertNoMissingRepoCommands(workflowSpec, repoCommands);
-    const prepared = buildRunPlan({ ...input, workflowSpec }, { ...settings, profile: input.profile ?? settings.profile, repoCommands });
+    const effectiveBudget = input.budget ?? settings.budget;
+    const prepared = buildRunPlan(
+      { ...input, ...(effectiveBudget ? { budget: effectiveBudget } : {}), workflowSpec },
+      { ...settings, profile: input.profile ?? settings.profile, repoCommands },
+    );
     const runId = `run_${randomUUID()}`;
     const execution = runPlanToExecutionPlan(prepared.canonicalPlan, runId);
     return {
@@ -500,6 +507,9 @@ export function createWorkflowEngine(
       allowDirtyBase: settings.allowDirtyBase ?? false,
       planSnapshot: prepared.planSnapshot,
       planDigest: prepared.planDigest,
+      ...(prepared.canonicalPlan.budget
+        ? { budgetJson: JSON.stringify(prepared.canonicalPlan.budget) }
+        : {}),
       ...(settings.agentProvider ? { providerSnapshot: {
         provider: settings.agentProvider,
         configSummary: settings.agentConfigSummary ?? {},

@@ -383,6 +383,12 @@ export function createGateRunner(deps: GateRunnerDeps): GateRunner {
                 promptSummary: repairInput.prompt,
               },
               deps.agentEventSink,
+              repositories.reserveRunBudget && repositories.settleRunBudget
+                ? {
+                    reserve: repositories.reserveRunBudget,
+                    settle: repositories.settleRunBudget,
+                  }
+                : undefined,
             );
             if (await interrupted()) return false;
             assertSuccessfulAgentRun(repairResult);

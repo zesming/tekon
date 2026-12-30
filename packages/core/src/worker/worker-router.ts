@@ -15,6 +15,12 @@ export interface WorkerRouteRequest {
   preferredLabels?: string[];
   /** Whether the node needs write access to a worktree/workspace. */
   requiresWrite?: boolean;
+  /** Whether the job requires incremental git bundle writeback (`writeback_v1`). */
+  writebackRequired?: boolean;
+  /** Whether the job requires bounded progress reporting (`progress_v1`). */
+  requiresProgress?: boolean;
+  /** Non-zero no-progress timeout implies `progress_v1` requirement. */
+  noProgressTimeoutMs?: number;
   /** Hub's own trust zone (used to detect cross-trust-boundary execution). */
   hubTrustZone?: string;
 }
@@ -25,6 +31,13 @@ export type WorkerRouteDecision =
       level: 1 | 2;
       worker: HubWorkerRecord;
       crossBoundaryApprovalRequired: boolean;
+      reason: string;
+    }
+  | {
+      placement: 'blocked';
+      level: 1;
+      worker: null;
+      crossBoundaryApprovalRequired: false;
       reason: string;
     }
   | {
@@ -98,6 +111,25 @@ export function workerSatisfiesRequest(
     if (!allowedByPolicy || !hasExecutor) {
       return { ok: false, reason: `Worker '${worker.name}' 不具备执行器 ${req.driver}` };
     }
+    if (worker.capabilities.executorAuth?.[req.driver] === 'unauthenticated') {
+      return { ok: false, reason: `Worker '${worker.name}' 的执行器 ${req.driver} 未登录` };
+    }
+  }
+  const features = worker.capabilities.protocolFeatures ?? [];
+  if (req.writebackRequired && !features.includes('writeback_v1')) {
+    return {
+      ok: false,
+      reason: `Worker '${worker.name}' 不支持代码增量回写协议 (writeback_v1)`,
+    };
+  }
+  if (
+    (req.requiresProgress || (req.noProgressTimeoutMs ?? 0) > 0) &&
+    !features.includes('progress_v1')
+  ) {
+    return {
+      ok: false,
+      reason: `Worker '${worker.name}' 不支持实时进度上报协议 (progress_v1)`,
+    };
   }
   const required = req.requiresCapabilities ?? [];
   if (required.length > 0) {
@@ -135,26 +167,26 @@ export function routeToWorker(
     workerCanAccessProject(db, w, req.projectId),
   );
 
-  // Level 1: Explicit worker pin
+  // Level 1: Explicit worker pin — NEVER silently fall back or substitute another Worker!
   if (req.targetWorkerId) {
     const pinned = workers.find((w) => w.id === req.targetWorkerId);
     if (!pinned) {
       return {
-        placement: 'external_handoff',
-        level: 4,
+        placement: 'blocked',
+        level: 1,
         worker: null,
         crossBoundaryApprovalRequired: false,
-        reason: `指定的 Worker '${req.targetWorkerId}' 不可用或无权访问当前项目，回退至外部交接。`,
+        reason: `指定的 Worker '${req.targetWorkerId}' 不可用或无权访问当前项目，已阻断派发（不自动替换）。`,
       };
     }
     const check = workerSatisfiesRequest(db, pinned, req, nowMs);
     if (!check.ok) {
       return {
-        placement: 'external_handoff',
-        level: 4,
+        placement: 'blocked',
+        level: 1,
         worker: null,
         crossBoundaryApprovalRequired: false,
-        reason: `${check.reason}，回退至外部交接。`,
+        reason: `${check.reason}，已阻断派发（不自动替换）。`,
       };
     }
     return {

@@ -48,6 +48,7 @@ export const workflowPauseReasonSchema = z.enum([
   'awaiting_external',
   'merge_conflict',
   'fallback_choice',
+  'budget_exceeded',
 ]);
 export type WorkflowPauseReason = z.infer<typeof workflowPauseReasonSchema>;
 

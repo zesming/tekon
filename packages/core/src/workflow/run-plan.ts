@@ -15,6 +15,7 @@ import {
   type CommandBindingBehavior,
 } from './repo-command-binding.js';
 import { gatesWithStableKeys } from './workflow-runtime.js';
+import { runBudgetLimitsSchema } from './run-budget.js';
 import {
   readTekonConfig,
   resolveDefaultAgent,
@@ -69,6 +70,7 @@ export interface RunPlanV2 {
   progressHeartbeatMs?: number;
   templateId?: string;
   templateVersion?: number | string;
+  budget?: Record<string, number>;
 }
 
 export interface RunPlanV3 extends Omit<RunPlanV2, 'digestVersion'> {
@@ -95,6 +97,7 @@ export interface RunPlanPreview {
   progressHeartbeatMs?: number;
   templateId?: string;
   templateVersion?: number | string;
+  budget?: Record<string, number>;
 }
 
 export interface RunPlanContext {
@@ -107,6 +110,7 @@ export interface RunPlanContext {
   progressHeartbeatMs?: number;
   templateId?: string;
   templateVersion?: number | string;
+  budget?: Record<string, number>;
 }
 
 /**
@@ -247,6 +251,7 @@ export function projectRunPlanPreview(
     ...(plan.allowDirtyBase !== undefined
       ? { allowDirtyBase: plan.allowDirtyBase }
       : {}),
+    ...(plan.budget !== undefined ? { budget: plan.budget } : {}),
     ...(plan.timeoutMs !== undefined ? { timeoutMs: plan.timeoutMs } : {}),
     ...(plan.noProgressTimeoutMs !== undefined
       ? { noProgressTimeoutMs: plan.noProgressTimeoutMs }
@@ -333,6 +338,7 @@ export function projectRunPlanV2(
     ...(context.allowDirtyBase !== undefined
       ? { allowDirtyBase: context.allowDirtyBase }
       : {}),
+    ...(context.budget !== undefined ? { budget: context.budget } : {}),
     ...(context.timeoutMs !== undefined
       ? { timeoutMs: context.timeoutMs }
       : {}),
@@ -399,6 +405,7 @@ const planContextSchema = z.object({
   mode: z.enum(['workflow', 'goal']),
   profile: z.string().optional(),
   allowDirtyBase: z.boolean().optional(),
+  budget: runBudgetLimitsSchema.optional(),
   timeoutMs: z.number().int().positive().optional(),
   noProgressTimeoutMs: z.number().int().positive().optional(),
   progressHeartbeatMs: z.number().int().positive().optional(),

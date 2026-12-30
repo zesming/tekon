@@ -14,6 +14,7 @@ import { parse as parseYaml } from 'yaml';
 
 import { resolveTekonHome } from '../hub/hub-db.js';
 import { redactSecrets } from '../security/secrets.js';
+import { createSharedStreamingLineRedactor } from '../security/stream-line-redactor.js';
 import type { AgentAdapterConfig } from '../types/config.js';
 import type { AgentAdapter, AgentRunInput, AgentRunResult } from './agent-adapter.js';
 import type { CommandGateway } from './command-gateway.js';
@@ -568,6 +569,8 @@ class AcpStdioClient {
       params: Record<string, unknown>,
     ) => void;
     onStderrLine?: (line: string) => void;
+    onStderrChunk?: (chunk: string) => void;
+    onStdoutChunk?: (chunk: string) => void;
   }) {
     assertSafeAcpCommand(options.command, options.args);
     const excludeDirs = [
@@ -605,6 +608,7 @@ class AcpStdioClient {
 
     this.proc.stdout.setEncoding('utf8');
     this.proc.stdout.on('data', (chunk: string) => {
+      options.onStdoutChunk?.(chunk);
       this.buffer += chunk;
       if (this.buffer.length > MAX_ACP_LINE_BYTES * 2) {
         this.destroy(new Error('ACP_FRAME_TOO_LARGE: ACP 服务端输出单帧超过 2 MiB 上限。'));
@@ -621,8 +625,13 @@ class AcpStdioClient {
 
     this.proc.stderr.setEncoding('utf8');
     this.proc.stderr.on('data', (chunk: string) => {
-      for (const line of chunk.split(/\r?\n/u)) {
-        if (line.trim()) options.onStderrLine?.(line.trim());
+      // Preserve exact raw transport chunk boundaries & newlines so stateful stderr redactors
+      // reliably reassemble split PEM headers and cross-chunk secrets!
+      options.onStderrChunk?.(chunk);
+      if (options.onStderrLine) {
+        for (const line of chunk.split(/\r?\n/u)) {
+          if (line.trim()) options.onStderrLine(line.trim());
+        }
       }
     });
 
@@ -894,6 +903,17 @@ export interface AcpAdapterOptions {
  * - Fail-closed server-request permission gate when `readOnlyWorkspace === true`
  * - Clean `session/cancel` propagation on `AbortSignal`
  */
+export function createAcpDeltaRedactor(onRedactedLine: (line: string) => void): {
+  push: (delta: string) => void;
+  flush: () => void;
+} {
+  const shared = createSharedStreamingLineRedactor(onRedactedLine);
+  return {
+    push: shared.push,
+    flush: shared.flush,
+  };
+}
+
 export function createAcpAdapter(
   config: AgentAdapterConfig,
   _gateway?: CommandGateway,
@@ -905,6 +925,7 @@ export function createAcpAdapter(
   const timeoutMs = options?.timeoutMs ?? config.timeoutMs ?? 300_000;
 
   return {
+    providerName: config.provider || 'acp',
     async runAgent(input: AgentRunInput): Promise<AgentRunResult> {
       const startedAt = Date.now();
       if (input.signal?.aborted) {
@@ -933,6 +954,20 @@ export function createAcpAdapter(
       let unregisterSteer: (() => void) | null = null;
 
       let client: AcpStdioClient | null = null;
+      const acpRedactor = createAcpDeltaRedactor((safeLine) => {
+        input.onOutputLine?.({
+          stream: 'stdout',
+          line: safeLine,
+          timestamp: new Date().toISOString(),
+        });
+      });
+      const acpStderrRedactor = createAcpDeltaRedactor((safeLine) => {
+        input.onOutputLine?.({
+          stream: 'stderr',
+          line: safeLine,
+          timestamp: new Date().toISOString(),
+        });
+      });
       const onAbort = () => {
         if (activeSessionId && client) {
           client.notify('session/cancel', { sessionId: activeSessionId });
@@ -949,13 +984,12 @@ export function createAcpAdapter(
           onNotification: (method, params) => {
             if (method === 'session/update') {
               const delta = extractTextFromSessionUpdate(params);
-              if (delta && assistantText.length < MAX_ACP_OUTPUT_CHARS) {
-                assistantText += delta.slice(0, MAX_ACP_OUTPUT_CHARS - assistantText.length);
-                input.onOutputLine?.({
-                  stream: 'stdout',
-                  line: redactSecrets(delta).content,
-                  timestamp: new Date().toISOString(),
-                });
+              if (delta) {
+                input.onOutputActivity?.();
+                if (assistantText.length < MAX_ACP_OUTPUT_CHARS) {
+                  assistantText += delta.slice(0, MAX_ACP_OUTPUT_CHARS - assistantText.length);
+                }
+                acpRedactor.push(delta);
               }
               const usage =
                 params.usage && typeof params.usage === 'object'
@@ -1023,12 +1057,12 @@ export function createAcpAdapter(
             }
             client?.respondError(id, -32601, `Method '${method}' not supported by Tekon ACP client`);
           },
-          onStderrLine: (line) => {
-            input.onOutputLine?.({
-              stream: 'stderr',
-              line: redactSecrets(line).content,
-              timestamp: new Date().toISOString(),
-            });
+          onStdoutChunk: () => {
+            input.onOutputActivity?.();
+          },
+          onStderrChunk: (chunk) => {
+            input.onOutputActivity?.();
+            acpStderrRedactor.push(chunk);
           },
         });
 
@@ -1176,6 +1210,23 @@ export function createAcpAdapter(
         const redactedOut = redactSecrets(assistantText).content;
         writeFileSync(transcriptPath, redactedOut, 'utf8');
 
+        acpRedactor.flush();
+        acpStderrRedactor.flush();
+        // Only emit tokenUsage when BOTH inputTokens & outputTokens are known numbers (never coerce missing side to 0!)
+        const resolvedUsage =
+          typeof inputTokens === 'number' &&
+          Number.isFinite(inputTokens) &&
+          typeof outputTokens === 'number' &&
+          Number.isFinite(outputTokens)
+            ? {
+                inputTokens,
+                ...(typeof cachedInputTokens === 'number' && Number.isFinite(cachedInputTokens)
+                  ? { cachedInputTokens }
+                  : {}),
+                outputTokens,
+              }
+            : undefined;
+
         if (stopReason === 'cancelled') {
           return {
             provider: 'acp',
@@ -1185,6 +1236,7 @@ export function createAcpAdapter(
             assistantText: redactedOut,
             providerThreadId: sessionId,
             sessionResumeFallback: resumeFallback,
+            tokenUsage: resolvedUsage,
             cancelled: true,
             timedOut: false,
             diagnostic: {
@@ -1204,6 +1256,7 @@ export function createAcpAdapter(
             assistantText: redactedOut,
             providerThreadId: sessionId,
             sessionResumeFallback: resumeFallback,
+            tokenUsage: resolvedUsage,
             timedOut: false,
             diagnostic: {
               code: reasonLabel === 'refusal' ? 'approval-blocked' : 'exit-nonzero',
@@ -1221,25 +1274,34 @@ export function createAcpAdapter(
           assistantText: redactedOut,
           providerThreadId: sessionId,
           sessionResumeFallback: resumeFallback,
-          tokenUsage:
-            inputTokens !== undefined || outputTokens !== undefined
-              ? {
-                  inputTokens: inputTokens ?? 0,
-                  cachedInputTokens: cachedInputTokens ?? 0,
-                  outputTokens: outputTokens ?? 0,
-                }
-              : undefined,
+          tokenUsage: resolvedUsage,
           timedOut: false,
         };
       } catch (err) {
+        acpRedactor.flush();
+        acpStderrRedactor.flush();
         const msg = err instanceof Error ? err.message : String(err);
         const isCancelled = Boolean(input.signal?.aborted) || msg.includes('ACP_CANCELLED');
         const isTimeout = msg.includes('ACP_TIMEOUT');
+        const caughtUsage =
+          typeof inputTokens === 'number' &&
+          Number.isFinite(inputTokens) &&
+          typeof outputTokens === 'number' &&
+          Number.isFinite(outputTokens)
+            ? {
+                inputTokens,
+                ...(typeof cachedInputTokens === 'number' && Number.isFinite(cachedInputTokens)
+                  ? { cachedInputTokens }
+                  : {}),
+                outputTokens,
+              }
+            : undefined;
         return {
           provider: 'acp',
           exitCode: isCancelled ? null : 1,
           durationMs: Date.now() - startedAt,
           outputFiles: [],
+          tokenUsage: caughtUsage,
           cancelled: isCancelled,
           timedOut: isTimeout,
           diagnostic: {

@@ -604,6 +604,7 @@ export function createNodeExecutor(deps: NodeExecutorDeps): NodeExecutor {
           return false;
         }
         let agentSucceeded = false;
+        let budgetExceededError: Error | null = null;
         try {
           // PD-31：blocked 恢复重跑时把最近一次门禁失败原因注入提示词，
           // 让 agent 知道要修复什么；白名单确定性失败已在入口 fail-fast，
@@ -643,6 +644,12 @@ export function createNodeExecutor(deps: NodeExecutorDeps): NodeExecutor {
               promptSummary: agentInput.prompt,
             },
             deps.agentEventSink,
+            repositories.reserveRunBudget && repositories.settleRunBudget
+              ? {
+                  reserve: repositories.reserveRunBudget.bind(repositories),
+                  settle: repositories.settleRunBudget.bind(repositories),
+                }
+              : undefined,
           );
           assertSuccessfulAgentRun(agentResult);
           agentSucceeded = true;
@@ -650,26 +657,20 @@ export function createNodeExecutor(deps: NodeExecutorDeps): NodeExecutor {
             roleRunId,
             completedAt: new Date().toISOString(),
           });
+        } catch (innerErr) {
+          if (innerErr instanceof Error && innerErr.message.startsWith('RUN_BUDGET_EXCEEDED')) {
+            budgetExceededError = innerErr;
+          }
+          throw innerErr;
         } finally {
           if (!agentSucceeded) {
-            // P1-05: the agent did not complete — mark this role_run as
-            // interrupted (symmetric to markRoleRunCompleted) so recovery
-            // can distinguish crashed runs from finished ones.
             await repositories.markRoleRunInterrupted({
               roleRunId,
               interruptedAt: new Date().toISOString(),
             });
-            // Ownership-lost fencing: the new owner is authoritative. Stand
-            // down without side effects — do NOT touch shared node/workflow
-            // rows (would revert its terminal state) and do NOT finalize the
-            // lease (commit + promote would push this stale worktree onto the
-            // run branch the new owner already owns). Our own role_run is
-            // marked interrupted above.
-            if (!isJobOwnershipLostAbort(deps.signal)) {
+            if (!isJobOwnershipLostAbort(deps.signal) && !budgetExceededError) {
               await repositories.transitionNode(node.id, 'interrupted');
               if (isJobCancellationAbort(deps.signal)) {
-                // S5: abort path — the workflow settles `cancelled` via the
-                // idempotent terminal writer (M2), not `interrupted`.
                 await writeWorkflowTerminal(
                   repositories,
                   runId,
@@ -677,7 +678,6 @@ export function createNodeExecutor(deps: NodeExecutorDeps): NodeExecutor {
                   node.id,
                 );
               } else {
-                // Genuine interrupt: guarded write never overwrites terminal.
                 await repositories.updateWorkflowInstanceStatusIfActive(
                   runId,
                   'interrupted',
@@ -691,6 +691,12 @@ export function createNodeExecutor(deps: NodeExecutorDeps): NodeExecutor {
           }
         }
       } catch (error) {
+        if (error instanceof Error && error.message.startsWith('RUN_BUDGET_EXCEEDED')) {
+          // Budget fuse already atomically paused the Run (`status='paused', pause_reason='budget_exceeded'`)
+          // and appended `budget.tripped` via appendAuditEventTxn inside persistBudgetTripInTx!
+          // Never overwrite workflow_instances to 'interrupted'/'cancelled' or duplicate `budget.tripped`!
+          throw error;
+        }
         // A terminal-status conflict must propagate to the executor (which
         // maps it to job cancelled), never be swallowed into `interrupted`.
         if (isWorkflowTerminalError(error)) {

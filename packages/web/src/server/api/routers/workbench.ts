@@ -64,9 +64,13 @@ function mapWorkbenchError(error: unknown): never {
     msg.startsWith('TASK_ALREADY_RUNNING') ||
     msg.startsWith('TASK_NOT_RESUMABLE') ||
     msg.startsWith('TASK_NOT_PAUSABLE') ||
+    msg.startsWith('RUN_BUDGET_EXCEEDED') ||
     msg.startsWith('LEGACY_TASK_READONLY')
   ) {
     throw new ApiError('CONFLICT', msg);
+  }
+  if (msg.startsWith('WRITEBACK_')) {
+    throw new ApiError('UNPROCESSABLE_ENTITY', msg);
   }
   if (msg.startsWith('FOLLOWUP_FAILED')) {
     throw new ApiError('INTERNAL_ERROR', msg);
@@ -290,9 +294,37 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
         templateId?: string;
         prompt: string;
         attachments?: Array<{ name: string; content: string }>;
+        budget?: {
+          maxTokens?: number;
+          maxCostUsd?: number;
+          maxAttempts?: number;
+          maxReassignments?: number;
+          maxParallelFanout?: number;
+        };
       }) {
         try {
           return await runtime.createTask(input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async updateBudget(input: {
+        runId: string;
+        budget: {
+          maxTokens?: number;
+          maxCostUsd?: number;
+          maxAttempts?: number;
+          maxReassignments?: number;
+          maxParallelFanout?: number;
+        } | null;
+        expectedDecisionVersion?: number;
+      }) {
+        try {
+          return {
+            task: await runtime.updateBudget(input.runId, input.budget, {
+              expectedDecisionVersion: input.expectedDecisionVersion,
+            }),
+          };
         } catch (err) {
           mapWorkbenchError(err);
         }
@@ -304,9 +336,13 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
           mapWorkbenchError(err);
         }
       },
-      async resume(input: { runId: string }) {
+      async resume(input: { runId: string; expectedDecisionVersion?: number }) {
         try {
-          return { task: await runtime.resumeTask(input.runId) };
+          return {
+            task: await runtime.resumeTask(input.runId, {
+              expectedDecisionVersion: input.expectedDecisionVersion,
+            }),
+          };
         } catch (err) {
           mapWorkbenchError(err);
         }
@@ -660,6 +696,13 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
           kind?: 'screenshot' | 'recording' | 'log' | 'json' | 'file';
           base64: string;
         }>;
+        writebackCommit?: {
+          jobId: string;
+          branchName: string;
+          baseCommitSha: string;
+          headCommitSha: string;
+          attemptGeneration: number;
+        };
       }) {
         try {
           assertWorkbenchTask(input.runId);
@@ -679,6 +722,7 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
               executorIdentity: input.executorIdentity,
               idempotencyKey: input.idempotencyKey,
               evidenceBuffers,
+              writebackCommit: input.writebackCommit,
             }),
           };
         } catch (err) {

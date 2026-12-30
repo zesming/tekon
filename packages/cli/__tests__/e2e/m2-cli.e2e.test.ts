@@ -5,11 +5,23 @@ import { join, resolve } from 'node:path';
 
 import {
   addHubProject,
+  claimNextWorkerJob,
   createOwnerLocalPrincipal,
+  createWorkerEnrollment,
+  defaultWorkerLocalPolicy,
   enqueueWorkerJob,
+  getHubProjectByPath,
   migrateDatabase,
   openHubDatabase,
   openTekonDatabase,
+  readGitRefOid,
+  reconcileStaleWipPullLock,
+  recordWorkerWipArtifact,
+  redeemWorkerEnrollment,
+  startWorkerJobLease,
+  storeWorkerArtifactBytes,
+  summarizeWorkerPolicy,
+  WORKER_PROTOCOL_FEATURES,
 } from '@tekon/core';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -51,7 +63,7 @@ afterEach(() => {
 });
 
 describe('M2 CLI real-process E2E: worker & tool commands', () => {
-  it('manages worker enrollment tokens, rejects empty --projects, and manages L2 tools.lock.json end-to-end', () => {
+  it('manages worker enrollment tokens, rejects empty --projects, and manages L2 tools.lock.json end-to-end', async () => {
     const fakeHome = makeTmp('tekon-m2-cli-e2e-');
     const env = { TEKON_HOME_OVERRIDE: fakeHome };
 
@@ -142,6 +154,13 @@ describe('M2 CLI real-process E2E: worker & tool commands', () => {
 
       const seedExtTask = (runId: string, reqId: string, status: string, idempKey: string | null) => {
         const now = new Date().toISOString();
+        projDb
+          .prepare(
+            `insert or ignore into workflow_instances
+              (id, project_id, demand_id, status, created_at, updated_at)
+             values (?, 'prj_cli', ?, 'running', ?, ?)`,
+          )
+          .run(runId, `dem_${runId}`, now, now);
         projDb
           .prepare(
             `insert into external_tasks
@@ -248,5 +267,411 @@ describe('M2 CLI real-process E2E: worker & tool commands', () => {
     const offParsed = JSON.parse(offProc.stdout) as { job: { status: string; attempt: number } };
     expect(offParsed.job.status).toBe('queued');
     expect(offParsed.job.attempt).toBe(2);
-  }, 30_000);
+
+    // Real-process CLI tests for `worker cancel-job` & `worker progress`
+    const cancelProc = runCliProc(['worker', 'cancel-job', offeredJobId, '--json'], env);
+    expect(cancelProc.status).toBe(0);
+    const cancelParsed = JSON.parse(cancelProc.stdout) as { job: { status: string } };
+    expect(cancelParsed.job.status).toBe('cancelled');
+
+    const progProc = runCliProc(['worker', 'progress', offeredJobId, '--json'], env);
+    expect(progProc.status).toBe(0);
+    const progParsed = JSON.parse(progProc.stdout) as { jobId: string; events: unknown[] };
+    expect(progParsed.jobId).toBe(offeredJobId);
+    expect(Array.isArray(progParsed.events)).toBe(true);
+
+    // 6. Real-process CLI `worker pull-wip` into isolated `refs/heads/tekon/wip/...` branch!
+    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: cliRepo, encoding: 'utf8' }).trim();
+    const cloneWork = makeTmp('tekon-m2-cli-wip-');
+    const cloneDir = join(cloneWork, 'clone');
+    execFileSync('git', ['clone', '-q', cliRepo, cloneDir], { stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@tekon.local'], { cwd: cloneDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Tekon'], { cwd: cloneDir, stdio: 'ignore' });
+    writeFileSync(join(cloneDir, 'wip.txt'), 'wip work from remote\n', 'utf8');
+    execFileSync('git', ['add', 'wip.txt'], { cwd: cloneDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-q', '-m', 'wip commit'], { cwd: cloneDir, stdio: 'ignore' });
+    const wipHeadSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: cloneDir, encoding: 'utf8' }).trim();
+    const wipBundlePath = join(cloneWork, 'wip.bundle');
+    execFileSync('git', ['bundle', 'create', wipBundlePath, `${baseSha}..HEAD`], { cwd: cloneDir, stdio: 'ignore' });
+    const wipBytes = execFileSync('cat', [wipBundlePath]);
+
+    let wipJobId = '';
+    const db2 = openHubDatabase({ userHome: fakeHome });
+    try {
+      const owner = createOwnerLocalPrincipal();
+      const proj = addHubProject(db2, { repoPath: cliRepo, name: 'CLI E2E Proj' });
+      const enr = createWorkerEnrollment(db2, {
+        label: 'CLI WIP Worker',
+        projectIds: ['*'],
+        trustZone: 'local-trusted',
+        issuer: owner,
+      });
+      const redeemed = redeemWorkerEnrollment(db2, {
+        code: enr.enrollmentCode,
+        os: 'linux',
+        arch: 'x64',
+        hostname: 'cli-wip-host',
+        capabilities: {
+          executors: ['mock'],
+          models: {},
+          tools: ['git'],
+          capabilities: ['git'],
+          hasGui: false,
+          computerUse: false,
+          labels: ['linux'],
+          executorAuth: { mock: 'authenticated' },
+          protocolFeatures: [...WORKER_PROTOCOL_FEATURES],
+        },
+        policySummary: summarizeWorkerPolicy(defaultWorkerLocalPolicy()),
+        maxConcurrency: 2,
+        userHome: fakeHome,
+      });
+      // Seed matching project node with attempt_generation = 1 for real project-bound WIP pull verification!
+      const wipProjDb = openTekonDatabase({ filename: join(cliRepo, '.tekon', 'tekon.sqlite') });
+      try {
+        const now = new Date().toISOString();
+        wipProjDb.exec('pragma foreign_keys = off');
+        wipProjDb
+          .prepare(
+            `insert or ignore into nodes (id, run_id, phase_id, role, status, workspace, attempt_generation, node_order, gates, inputs, outputs, dependencies, created_at, updated_at)
+             values ('n_wip', 'run_cli_wip', 'ph_wip', 'coder', 'running', 'worktree', 1, 0, '[]', '[]', '[]', '[]', ?, ?)`,
+          )
+          .run(now, now);
+      } finally {
+        wipProjDb.close();
+      }
+      const wipJob = enqueueWorkerJob(db2, {
+        projectId: proj.id,
+        runId: 'run_cli_wip',
+        nodeId: 'n_wip',
+        jobKind: 'node_exec',
+        requiresWrite: true,
+        writebackSourceCommit: baseSha,
+        writebackAttemptGeneration: 1,
+        targetWorkerId: redeemed.worker.id,
+        crossBoundaryApproved: true,
+        approvedWorkerId: redeemed.worker.id,
+        payload: { prompt: 'wip job' },
+        actor: owner,
+      });
+      wipJobId = wipJob.id;
+      const claimed = claimNextWorkerJob(db2, {
+        workerId: redeemed.worker.id,
+        principalId: redeemed.worker.principalId,
+        userHome: fakeHome,
+      })!;
+      startWorkerJobLease(db2, {
+        jobId: wipJobId,
+        workerId: redeemed.worker.id,
+        principalId: redeemed.worker.principalId,
+        leaseId: claimed.envelope.leaseId,
+      });
+      const stored = storeWorkerArtifactBytes({
+        userHome: fakeHome,
+        jobId: wipJobId,
+        filename: 'wip.bundle',
+        content: wipBytes,
+      });
+      recordWorkerWipArtifact(db2, {
+        jobId: wipJobId,
+        workerId: redeemed.worker.id,
+        principalId: redeemed.worker.principalId,
+        leaseId: claimed.envelope.leaseId,
+        filename: stored.filename,
+        sha256: stored.sha256,
+        sizeBytes: stored.sizeBytes,
+        storagePath: stored.storagePath,
+        baseCommit: baseSha,
+        headCommit: wipHeadSha,
+      });
+    } finally {
+      db2.close();
+    }
+
+    const pullWipProc = runCliProc(['worker', 'pull-wip', wipJobId, '--json'], env);
+    expect(pullWipProc.status, pullWipProc.stderr).toBe(0);
+    const pullWipJson = JSON.parse(pullWipProc.stdout) as { branch: string; headCommit: string };
+    expect(pullWipJson.branch).toBe('tekon/wip/run_cli_wip/n_wip');
+    expect(pullWipJson.headCommit).toBe(wipHeadSha);
+    expect(await readGitRefOid(cliRepo, 'refs/heads/tekon/wip/run_cli_wip/n_wip')).toBe(wipHeadSha);
+
+    // 6a2. R4-13: Real-process CLI `worker pull-wip` post-land audit INSERT zero-row failure MUST:
+    //      (1) land Git ref while exiting non-zero, (2) preserve Hub WIP lock as recoverable,
+    //      (3) record ZERO contradictory `hub.worker.writeback_rejected` audits before & after recovery,
+    //      and (4) recover cleanly to EXACTLY ONE `hub.worker.wip_pulled` audit!
+    const dbCliPl = openHubDatabase({ userHome: fakeHome });
+    let plCliJobId = '';
+    try {
+      const ownerPl = createOwnerLocalPrincipal();
+      const projPl = getHubProjectByPath(dbCliPl, cliRepo)!;
+      const workerPl = dbCliPl
+        .prepare('select id, principal_id from hub_workers where revoked_at is null limit 1')
+        .get() as { id: string; principal_id: string };
+      dbCliPl.prepare(`update hub_workers set active_jobs = 0 where id = ?`).run(workerPl.id);
+      const enqPl = enqueueWorkerJob(dbCliPl, {
+        projectId: projPl.id,
+        runId: 'run_cli_wip_postland',
+        nodeId: 'n_wip_pl',
+        jobKind: 'node_exec',
+        requiresWrite: true,
+        writebackRequired: true,
+        writebackSourceCommit: baseSha,
+        targetWorkerId: workerPl.id,
+        crossBoundaryApproved: true,
+        approvedWorkerId: workerPl.id,
+        payload: { prompt: 'cli postland audit ignore', standaloneManual: true },
+        actor: ownerPl,
+      });
+      plCliJobId = enqPl.id;
+      const clPl = claimNextWorkerJob(dbCliPl, {
+        workerId: workerPl.id,
+        principalId: workerPl.principal_id,
+        userHome: fakeHome,
+      })!;
+      startWorkerJobLease(dbCliPl, {
+        jobId: plCliJobId,
+        workerId: workerPl.id,
+        principalId: workerPl.principal_id,
+        leaseId: clPl.envelope.leaseId,
+      });
+      const storedPl = storeWorkerArtifactBytes({
+        userHome: fakeHome,
+        jobId: plCliJobId,
+        filename: 'wip-pl.bundle',
+        content: wipBytes,
+      });
+      recordWorkerWipArtifact(dbCliPl, {
+        jobId: plCliJobId,
+        workerId: workerPl.id,
+        principalId: workerPl.principal_id,
+        leaseId: clPl.envelope.leaseId,
+        filename: storedPl.filename,
+        sha256: storedPl.sha256,
+        sizeBytes: storedPl.sizeBytes,
+        storagePath: storedPl.storagePath,
+        baseCommit: baseSha,
+        headCommit: wipHeadSha,
+      });
+      dbCliPl.exec(`
+        create trigger trg_cli_r20_postland_aud_ignore
+        before insert on hub_audit_events
+        when new.type = 'hub.worker.wip_pulled' and new.payload like '%${plCliJobId}%'
+        begin
+          select raise(ignore);
+        end;
+      `);
+    } finally {
+      dbCliPl.close();
+    }
+    try {
+      const failPullCli = runCliProc(['worker', 'pull-wip', plCliJobId, '--json'], env);
+      expect(failPullCli.status).not.toBe(0);
+      expect(
+        await readGitRefOid(cliRepo, 'refs/heads/tekon/wip/run_cli_wip_postland/n_wip_pl'),
+      ).toBe(wipHeadSha);
+      const dbChk1 = openHubDatabase({ userHome: fakeHome });
+      try {
+        const jRow = dbChk1
+          .prepare('select wip_pull_lock_id from hub_worker_jobs where id = ?')
+          .get(plCliJobId) as { wip_pull_lock_id: string | null };
+        expect(jRow.wip_pull_lock_id).toBeTruthy();
+        expect(
+          (
+            dbChk1
+              .prepare(`select count(*) as cnt from hub_audit_events where type = 'hub.worker.wip_pulled' and payload like ?`)
+              .get(`%${plCliJobId}%`) as { cnt: number }
+          ).cnt,
+        ).toBe(0);
+        expect(
+          (
+            dbChk1
+              .prepare(`select count(*) as cnt from hub_audit_events where type = 'hub.worker.writeback_rejected' and payload like ?`)
+              .get(`%${plCliJobId}%`) as { cnt: number }
+          ).cnt,
+        ).toBe(0);
+      } finally {
+        dbChk1.close();
+      }
+    } finally {
+      const dbDrop = openHubDatabase({ userHome: fakeHome });
+      try {
+        dbDrop.exec(`drop trigger if exists trg_cli_r20_postland_aud_ignore`);
+      } finally {
+        dbDrop.close();
+      }
+    }
+    // Reconcile after DB recovers (previous CLI process exited -> lock is immediately recoverable!)
+    const dbRecCli = openHubDatabase({ userHome: fakeHome });
+    try {
+      const recCliRes = await reconcileStaleWipPullLock(dbRecCli, {
+        jobId: plCliJobId,
+        repoPath: cliRepo,
+      });
+      expect(recCliRes).toEqual({ reconciled: true, outcome: 'landed' });
+      const jRow2 = dbRecCli
+        .prepare('select wip_pull_lock_id from hub_worker_jobs where id = ?')
+        .get(plCliJobId) as { wip_pull_lock_id: string | null };
+      expect(jRow2.wip_pull_lock_id).toBeNull();
+      expect(
+        (
+          dbRecCli
+            .prepare(`select count(*) as cnt from hub_audit_events where type = 'hub.worker.wip_pulled' and payload like ?`)
+            .get(`%${plCliJobId}%`) as { cnt: number }
+        ).cnt,
+      ).toBe(1);
+      expect(
+        (
+          dbRecCli
+            .prepare(`select count(*) as cnt from hub_audit_events where type = 'hub.worker.writeback_rejected' and payload like ?`)
+            .get(`%${plCliJobId}%`) as { cnt: number }
+        ).cnt,
+      ).toBe(0);
+    } finally {
+      dbRecCli.close();
+    }
+
+    // 6b. Real-process CLI `worker resume-job` enforces maxReassignments (NOT maxAttempts, R4-16)!
+    const reassProjDb = openTekonDatabase({ filename: join(cliRepo, '.tekon', 'tekon.sqlite') });
+    const dbReass = openHubDatabase({ userHome: fakeHome });
+    let reassJobId = '';
+    try {
+      const now = new Date().toISOString();
+      reassProjDb.exec('pragma foreign_keys = off');
+      reassProjDb
+        .prepare(
+          `insert or ignore into workflow_instances
+            (id, project_id, demand_id, status, budget_json, created_at, updated_at)
+           values ('run_cli_reass', 'prj_cli', 'dem_cli_reass', 'running', '{"maxReassignments":1}', ?, ?)`,
+        )
+        .run(now, now);
+      const ownerReass = createOwnerLocalPrincipal();
+      const projReass = getHubProjectByPath(dbReass, cliRepo)!;
+      const rj = enqueueWorkerJob(dbReass, {
+        projectId: projReass.id,
+        runId: 'run_cli_reass',
+        nodeId: 'n_r',
+        jobKind: 'node_exec',
+        driver: 'mock',
+        payload: { prompt: 'reassignment cap test' },
+        actor: ownerReass,
+      });
+      reassJobId = rj.id;
+      dbReass.prepare(`update hub_worker_jobs set status = 'interrupted' where id = ?`).run(reassJobId);
+    } finally {
+      reassProjDb.close();
+      dbReass.close();
+    }
+    const r1Proc = runCliProc(['worker', 'resume-job', reassJobId, '--json'], env);
+    expect(r1Proc.status, r1Proc.stderr).toBe(0);
+    // Interrupt again -> 2nd reassignment MUST be blocked by maxReassignments=1!
+    const dbReass2 = openHubDatabase({ userHome: fakeHome });
+    try {
+      dbReass2.prepare(`update hub_worker_jobs set status = 'interrupted' where id = ?`).run(reassJobId);
+    } finally {
+      dbReass2.close();
+    }
+    const r2Proc = runCliProc(['worker', 'resume-job', reassJobId, '--json'], env);
+    expect(r2Proc.status).not.toBe(0);
+    expect(r2Proc.stderr).toMatch(/RUN_BUDGET_EXCEEDED/u);
+    const reassCheckDb = openTekonDatabase({ filename: join(cliRepo, '.tekon', 'tekon.sqlite') });
+    try {
+      const sums = reassCheckDb
+        .prepare(
+          `select coalesce(sum(attempt_units), 0) as attempts, coalesce(sum(reassignment_units), 0) as reassignments
+           from run_budget_events where run_id = 'run_cli_reass'`,
+        )
+        .get() as { attempts: number; reassignments: number };
+      expect(sums.attempts).toBe(0);
+      expect(sums.reassignments).toBe(1);
+    } finally {
+      reassCheckDb.close();
+    }
+
+    // 7. Real-process CLI `cancel` cascades cancellation to Hub Worker jobs via resolveTekonHome!
+    const runToCancelId = 'run_cli_cancel_cascade';
+    const projDbCancel = openTekonDatabase({ filename: join(cliRepo, '.tekon', 'tekon.sqlite') });
+    let cliCancelJobId = '';
+    const db3 = openHubDatabase({ userHome: fakeHome });
+    try {
+      const now = new Date().toISOString();
+      projDbCancel.exec('pragma foreign_keys = off');
+      projDbCancel
+        .prepare(`insert into demands (id, title, body, created_at) values ('dem_cc', 'cc', 'cc', ?)`)
+        .run(now);
+      projDbCancel
+        .prepare(`insert into projects (id, name, repo_path, created_at) values ('prj_cc', 'cc', ?, ?)`)
+        .run(cliRepo, now);
+      projDbCancel
+        .prepare(
+          `insert into workflow_instances (id, project_id, demand_id, status, kind, created_at, updated_at)
+           values (?, 'prj_cc', 'dem_cc', 'paused', 'workflow', ?, ?)`,
+        )
+        .run(runToCancelId, now, now);
+      const owner = createOwnerLocalPrincipal();
+      const proj = addHubProject(db3, { repoPath: cliRepo, name: 'CLI E2E Proj' });
+      const cj = enqueueWorkerJob(db3, {
+        projectId: proj.id,
+        runId: runToCancelId,
+        nodeId: 'n1',
+        jobKind: 'node_exec',
+        payload: { prompt: 'cancel me from cli' },
+        actor: owner,
+      });
+      cliCancelJobId = cj.id;
+    } finally {
+      projDbCancel.close();
+      db3.close();
+    }
+
+    const cliCancelProc = runCliProc(['cancel', runToCancelId, '--repo', cliRepo], env);
+    expect(cliCancelProc.status, cliCancelProc.stderr).toBe(0);
+    const db4 = openHubDatabase({ userHome: fakeHome });
+    try {
+      const row = db4
+        .prepare('select status from hub_worker_jobs where id = ?')
+        .get(cliCancelJobId) as { status: string };
+      expect(row.status).toBe('cancelled');
+    } finally {
+      db4.close();
+    }
+
+    // 8. Real-process CLI `tekon run --agent mock --max-attempts 1` enforces Run-level hard budget fuse!
+    const budgetRepo = makeTmp('tekon-cli-budget-e2e-');
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: budgetRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@tekon.local'], { cwd: budgetRepo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Tekon'], { cwd: budgetRepo, stdio: 'ignore' });
+    writeFileSync(join(budgetRepo, 'README.md'), '# budget cli test\n');
+    execFileSync('git', ['add', '.'], { cwd: budgetRepo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: budgetRepo, stdio: 'ignore' });
+    const budgetRun = runCliProc(
+      ['run', 'Test CLI budget fuse', '--repo', budgetRepo, '--agent', 'mock', '--max-attempts', '1'],
+      env,
+    );
+    expect(budgetRun.status).not.toBe(0);
+    // Verify REAL persisted project DB state: Run paused with pause_reason='budget_exceeded' (NEVER overwritten to interrupted)
+    // and strictly 1 attempt executed in run_budget_events!
+    const budgetProjDb = openTekonDatabase({ filename: join(budgetRepo, '.tekon', 'tekon.sqlite') });
+    try {
+      const wfRow = budgetProjDb
+        .prepare('select id, status, pause_reason, budget_json, plan_snapshot from workflow_instances limit 1')
+        .get() as {
+          id: string;
+          status: string;
+          pause_reason: string | null;
+          budget_json: string | null;
+          plan_snapshot: string | null;
+        } | undefined;
+      expect(wfRow).toBeDefined();
+      expect(wfRow!.status).toBe('paused');
+      expect(wfRow!.pause_reason).toBe('budget_exceeded');
+      expect(JSON.parse(wfRow!.budget_json!)).toEqual({ maxAttempts: 1 });
+      expect(JSON.parse(wfRow!.plan_snapshot!).budget).toEqual({ maxAttempts: 1 });
+      const evRow = budgetProjDb
+        .prepare('select coalesce(sum(attempt_units), 0) as attempts from run_budget_events where run_id = ?')
+        .get(wfRow!.id) as { attempts: number };
+      expect(evRow.attempts).toBe(1);
+    } finally {
+      budgetProjDb.close();
+    }
+  }, 45_000);
 });

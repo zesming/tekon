@@ -28,6 +28,7 @@ import {
   createOwnerLocalPrincipal,
   createProductionWorkerExecutor,
   createWorkerEnrollment,
+  createWorkerReassignIntent,
   defaultWorkerLocalPolicy,
   drainHubWorker,
   enqueueWorkerJob,
@@ -390,7 +391,7 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
       });
       expect(() => drainHubWorker(db, win.worker.id, adminA.principal)).toThrow(/FORBIDDEN/u);
       const leakedRoute = routeToWorker(db, { projectId: 'proj_a', targetWorkerId: win.worker.id });
-      expect(leakedRoute.placement).toBe('external_handoff');
+      expect(leakedRoute.placement).toBe('blocked');
       expect(leakedRoute.reason).not.toContain('Win Rig');
 
       // P0-05: Same-zone 2-worker isolation! Enroll Worker B in the SAME `lab-windows` trustZone!
@@ -659,9 +660,19 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
         expect(unchanged.handoffCommitState).toBe('pending');
         expect(unchanged.handoffCommitResultJson).toBe('{"ok":true}');
       }
+      const winReassignResId = `wreassign:${winJob.id}:a2:test1`;
+      createWorkerReassignIntent(db, {
+        reservationId: winReassignResId,
+        projectId: winJob.projectId,
+        runId: winJob.runId,
+        jobId: winJob.id,
+        expectedAttempt: 1,
+        nextAttempt: 2,
+      });
       const resumedRes = resumeOrReconcileWorkerJob(db, {
         jobId: winJob.id,
         actor: owner,
+        reservationId: winReassignResId,
         readExternalTask: () => ({ status: 'offered', idempotencyKey: null }),
       });
       const resumed = resumedRes.job;

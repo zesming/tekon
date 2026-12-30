@@ -222,6 +222,18 @@ export const dynamicBlueprintNodeRpcSchema = z.object({
     .optional(),
 });
 
+export const artifactDescriptorRpcSchema = z.object({
+  kind: z.enum(['inline', 'evidence', 'output_doc', 'git_bundle']),
+  sha256: z.string(),
+  sizeBytes: z.number(),
+  location: z.union([
+    z.object({ type: z.literal('inline') }),
+    z.object({ type: z.literal('evidence_store'), relPath: z.string() }),
+    z.object({ type: z.literal('hub_worker_artifact'), artifactId: z.string() }),
+    z.object({ type: z.literal('git_ref'), ref: z.string(), commit: z.string() }),
+  ]),
+});
+
 export const evidenceItemSchema = z.object({
   id: z.string(),
   runId: z.string(),
@@ -233,6 +245,7 @@ export const evidenceItemSchema = z.object({
   filePath: z.string(),
   sha256: z.string(),
   sizeBytes: z.number(),
+  descriptor: artifactDescriptorRpcSchema.optional(),
   metadata: z.record(z.string(), z.unknown()),
   createdAt: z.string(),
 });
@@ -424,6 +437,51 @@ export const persistedMergeStateSchema = z.object({
   decisionVersion: z.number(),
 });
 
+export const runBudgetLimitsRpcSchema = z
+  .object({
+    maxTokens: z.number().int().positive().optional(),
+    maxCostUsd: z.number().positive().optional(),
+    maxAttempts: z.number().int().positive().optional(),
+    maxReassignments: z.number().int().positive().optional(),
+    maxParallelFanout: z.number().int().positive().optional(),
+  })
+  .strict()
+  .refine(
+    (v) =>
+      v.maxTokens !== undefined ||
+      v.maxCostUsd !== undefined ||
+      v.maxAttempts !== undefined ||
+      v.maxReassignments !== undefined ||
+      v.maxParallelFanout !== undefined,
+    { message: 'INVALID_BUDGET_LIMITS: 预算对象至少需设置一项上限，清空预算请显式传 null。' },
+  );
+
+export const runBudgetSnapshotRpcSchema = z.object({
+  limits: runBudgetLimitsRpcSchema.nullable(),
+  usage: z.object({
+    tokens: z.number(),
+    costUsd: z.number(),
+    attempts: z.number(),
+    reassignments: z.number(),
+    activeFanout: z.number(),
+    reservedTokens: z.number(),
+    reservedCostUsd: z.number(),
+    reservedAttempts: z.number(),
+    reservedReassignments: z.number(),
+    unknownCostCount: z.number(),
+  }),
+  trip: z
+    .object({
+      dimension: z.string(),
+      reason: z.string(),
+      limit: z.number(),
+      current: z.number(),
+      projected: z.number(),
+      trippedAt: z.string(),
+    })
+    .nullable(),
+});
+
 export const taskDetailViewSchema = z.object({
   runId: z.string(),
   sessionId: z.string().nullable(),
@@ -456,6 +514,7 @@ export const taskDetailViewSchema = z.object({
   followUps: z.array(followUpTurnSchema),
   activeHandoff: externalHandoffViewSchema.nullable().optional(),
   evidenceItems: z.array(evidenceItemSchema).optional(),
+  budget: runBudgetSnapshotRpcSchema.nullable().optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
@@ -652,12 +711,22 @@ export const workbenchProcedureSpecs = {
       attachments: z
         .array(z.object({ name: z.string().min(1), content: z.string() }))
         .optional(),
+      budget: runBudgetLimitsRpcSchema.optional(),
     }),
     output: z.object({
       runId: z.string(),
       sessionId: z.string(),
       task: taskDetailViewSchema,
     }),
+  },
+  'task.updateBudget': {
+    auth: 'session' as const,
+    input: z.object({
+      runId: z.string().min(1),
+      budget: runBudgetLimitsRpcSchema.nullable(),
+      expectedDecisionVersion: z.number().int().min(0),
+    }),
+    output: z.object({ task: taskDetailViewSchema }),
   },
   'task.pause': {
     auth: 'session' as const,
@@ -666,7 +735,10 @@ export const workbenchProcedureSpecs = {
   },
   'task.resume': {
     auth: 'session' as const,
-    input: z.object({ runId: z.string().min(1) }),
+    input: z.object({
+      runId: z.string().min(1),
+      expectedDecisionVersion: z.number().int().min(0).optional(),
+    }),
     output: z.object({ task: taskDetailViewSchema }),
   },
   'task.cancel': {
@@ -1485,7 +1557,16 @@ export const workbenchProcedureSpecs = {
         projectId: z.string().min(1).optional(),
         runId: z.string().min(1).optional(),
         status: z
-          .enum(['queued', 'leased', 'running', 'completed', 'failed', 'interrupted', 'cancelled'])
+          .enum([
+            'queued',
+            'leased',
+            'running',
+            'completed',
+            'failed',
+            'interrupted',
+            'cancelled',
+            'needs_worker_attention',
+          ])
           .optional(),
         limit: z.number().int().min(1).max(200).optional(),
       })
@@ -1500,10 +1581,13 @@ export const workbenchProcedureSpecs = {
       nodeId: z.string().min(1),
       requestId: z.string().min(1).optional(),
       jobKind: z.enum(['node_exec', 'handoff_claim']).default('node_exec'),
-      targetWorkerId: z.string().min(1).nullable().optional(),
+      targetWorkerId: z.string().trim().min(1).nullable().optional(),
       requiresCapabilities: z.array(z.string().min(1)).optional(),
       requiresWrite: z.boolean().optional(),
       targetOs: z.string().min(1).nullable().optional(),
+      queueTtlMs: z.number().int().min(1_000).max(86_400_000).optional(),
+      noProgressTimeoutMs: z.number().int().min(0).max(86_400_000).optional(),
+      requiresProgress: z.boolean().optional(),
       payload: z.record(z.string(), z.unknown()).default({}),
     }),
     output: z.object({
@@ -1511,20 +1595,54 @@ export const workbenchProcedureSpecs = {
       routeDecision: z.record(z.string(), z.unknown()),
     }),
   },
-  'worker.approveCrossBoundary': {
+  'worker.cancelJob': {
     auth: 'session' as const,
     input: z.object({
       jobId: z.string().min(1),
-      targetWorkerId: z.string().min(1).optional(),
-      trustZone: z.string().min(1).max(64).optional(),
+    }),
+    output: z.object({
+      job: z.record(z.string(), z.unknown()),
+    }),
+  },
+  'worker.jobProgress': {
+    auth: 'session' as const,
+    input: z.object({
+      jobId: z.string().min(1),
+      limit: z.number().int().min(1).max(200).optional(),
+      sinceSeq: z.number().int().nonnegative().optional(),
+    }),
+    output: z.object({
+      events: z.array(z.record(z.string(), z.unknown())),
+    }),
+  },
+  'worker.pullWip': {
+    auth: 'session' as const,
+    input: z.object({
+      jobId: z.string().min(1),
+    }),
+    output: z.object({
+      jobId: z.string(),
+      branch: z.string(),
+      ref: z.string(),
+      headCommit: z.string(),
+      baseCommit: z.string(),
+      artifactId: z.string(),
+    }),
+  },
+  'worker.approveCrossBoundary': {
+    auth: 'session' as const,
+    input: z.object({
+      jobId: z.string().trim().min(1),
+      targetWorkerId: z.string().trim().min(1).optional(),
+      trustZone: z.string().trim().min(1).max(64).optional(),
     }),
     output: z.object({ job: z.record(z.string(), z.unknown()) }),
   },
   'worker.resumeJob': {
     auth: 'session' as const,
     input: z.object({
-      jobId: z.string().min(1),
-      targetWorkerId: z.string().min(1).nullable().optional(),
+      jobId: z.string().trim().min(1),
+      targetWorkerId: z.string().trim().min(1).nullable().optional(),
     }),
     output: z.object({
       job: z.record(z.string(), z.unknown()),
@@ -1535,12 +1653,15 @@ export const workbenchProcedureSpecs = {
     auth: 'session' as const,
     input: z.object({
       projectId: z.string().min(1).optional(),
-      targetWorkerId: z.string().min(1).optional(),
+      targetWorkerId: z.string().trim().min(1).optional(),
       requiresCapabilities: z.array(z.string().min(1)).optional(),
       targetOs: z.string().min(1).optional(),
       driver: z.string().min(1).optional(),
       preferredLabels: z.array(z.string().min(1)).optional(),
       requiresWrite: z.boolean().optional(),
+      writebackRequired: z.boolean().optional(),
+      noProgressTimeoutMs: z.number().int().min(0).max(86_400_000).optional(),
+      requiresProgress: z.boolean().optional(),
     }),
     output: z.object({ decision: z.record(z.string(), z.unknown()) }),
   },

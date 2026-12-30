@@ -1,6 +1,6 @@
 import type { TekonDatabase } from './connection.js';
 
-const WORK_USABLE_SCHEMA_VERSION = 11;
+const WORK_USABLE_SCHEMA_VERSION = 12;
 
 function assertIntegrityOk(db: TekonDatabase): void {
   const rows = db.pragma('integrity_check') as unknown;
@@ -657,7 +657,75 @@ export function migrateDatabase(db: TekonDatabase): void {
         token text not null,
         acquired_at text not null
       );
+
+      -- v12: Unified Run hard budget ledger & 5-dimension atomic reservations
+      create table if not exists run_budget_events (
+        idempotency_key text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        source text not null,
+        attempt_units integer not null default 0,
+        reassignment_units integer not null default 0,
+        tokens integer not null default 0,
+        cost_usd real not null default 0,
+        cost_known integer not null default 1,
+        tokens_known integer not null default 1,
+        identity_json text,
+        created_at text not null
+      );
+      create index if not exists idx_run_budget_events_run
+        on run_budget_events(run_id);
+
+      create table if not exists run_budget_reservations (
+        id text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        kind text not null,
+        worker_job_id text,
+        worker_attempt integer,
+        invocation_id text,
+        attempt_units integer not null default 0,
+        reassignment_units integer not null default 0,
+        fanout_slots integer not null default 0,
+        reserved_tokens integer not null default 0,
+        reserved_cost_usd real not null default 0,
+        driver text,
+        model text,
+        created_at text not null
+      );
+      create index if not exists idx_run_budget_reservations_run
+        on run_budget_reservations(run_id);
+
+      create table if not exists run_budget_releases (
+        idempotency_key text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        reservation_id text not null,
+        worker_job_id text not null,
+        worker_attempt integer not null,
+        invocation_id text not null,
+        released_at text not null
+      );
+      create index if not exists idx_run_budget_releases_run
+        on run_budget_releases(run_id);
+
+      create table if not exists run_budget_notifications (
+        id text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        decision_version integer not null,
+        trip_json text not null,
+        session_event_seq integer,
+        delivered_at text,
+        claimed_by text,
+        claimed_until text,
+        created_at text not null,
+        updated_at text not null
+      );
+      create index if not exists idx_run_budget_notifications_pending
+        on run_budget_notifications(delivered_at, claimed_until);
     `);
+
+    addColumnIfMissing(db, 'run_budget_events', 'tokens_known', 'integer not null default 1');
+    addColumnIfMissing(db, 'run_budget_events', 'identity_json', 'text');
+    addColumnIfMissing(db, 'run_budget_reservations', 'driver', 'text');
+    addColumnIfMissing(db, 'run_budget_reservations', 'model', 'text');
 
     addColumnIfMissing(db, 'audit_events', 'principal_id', 'text');
     addColumnIfMissing(db, 'audit_events', 'principal_kind', 'text');
@@ -672,6 +740,10 @@ export function migrateDatabase(db: TekonDatabase): void {
     addColumnIfMissing(db, 'nodes', 'binding_sources_json', 'text');
     addColumnIfMissing(db, 'nodes', 'fallback_policy', 'text');
     addColumnIfMissing(db, 'nodes', 'fallback_state_json', 'text');
+    addColumnIfMissing(db, 'nodes', 'remote_base_sha', 'text');
+    addColumnIfMissing(db, 'nodes', 'pending_writeback_job_id', 'text');
+
+    addColumnIfMissing(db, 'external_tasks', 'pending_writeback_job_id', 'text');
 
     addColumnIfMissing(db, 'execution_attempts', 'fallback_of_attempt_id', 'text');
     addColumnIfMissing(db, 'execution_attempts', 'fallback_reason', 'text');
@@ -687,6 +759,8 @@ export function migrateDatabase(db: TekonDatabase): void {
     addColumnIfMissing(db, 'workflow_instances', 'merge_conflict_json', 'text');
     addColumnIfMissing(db, 'workflow_instances', 'probe_catalog_sha256', 'text');
     addColumnIfMissing(db, 'workflow_instances', 'probe_catalog_at', 'text');
+    addColumnIfMissing(db, 'workflow_instances', 'budget_json', 'text');
+    addColumnIfMissing(db, 'workflow_instances', 'budget_trip_json', 'text');
 
     addColumnIfMissing(db, 'blueprint_versions', 'probe_catalog_json', 'text');
     addColumnIfMissing(db, 'blueprint_versions', 'probe_catalog_sha256', 'text');

@@ -118,6 +118,9 @@ import type {
   RoleProviderOverrides,
 } from '../runtime/agent-adapter.js';
 import {
+  extractTokenUsageFromError,
+} from '../runtime/agent-adapter.js';
+import {
   applyAgentExecutability,
   detectLocalSimulatorCapabilities,
   isAgentExecutable,
@@ -161,6 +164,22 @@ import {
   nodeExecutionTargetSchema,
   roleSchema,
 } from '../types/domain.js';
+import {
+  canResumeBudgetPausedRun,
+  ensureBudgetTripSessionEvent,
+  getRunBudgetSnapshot,
+  hasAnyBudgetLimit,
+  persistBudgetTripInTx,
+  readRunBudgetUsage,
+  releaseRunBudgetReservation,
+  reserveRunBudgetSlot,
+  runBudgetLimitsSchema,
+  setRunBudgetLimits,
+  settleRunBudgetEvent,
+  type RunBudgetLimits,
+  type RunBudgetSnapshot,
+  type RunBudgetTripRecord,
+} from './run-budget.js';
 import {
   createExternalHandoffManager,
   resolveNodeExecutionRoute,
@@ -419,6 +438,7 @@ export interface TaskDetailView {
   followUps: FollowUpTurnRecord[];
   activeHandoff: ExternalHandoffView | null;
   evidenceItems: EvidenceItemRecord[];
+  budget?: RunBudgetSnapshot | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -495,13 +515,19 @@ export interface WorkbenchRuntime {
     templateId?: string;
     prompt: string;
     attachments?: Array<{ name: string; content: string }>;
+    budget?: RunBudgetLimits;
   }): Promise<{
     runId: string;
     sessionId: string;
     task: TaskDetailView;
   }>;
+  updateBudget(
+    runId: string,
+    budget: RunBudgetLimits | null,
+    options?: { expectedDecisionVersion?: number },
+  ): Promise<TaskDetailView>;
   pauseTask(runId: string): Promise<TaskDetailView>;
-  resumeTask(runId: string): Promise<TaskDetailView>;
+  resumeTask(runId: string, options?: { expectedDecisionVersion?: number }): Promise<TaskDetailView>;
   cancelTask(runId: string): Promise<TaskDetailView>;
   appendConstraint(runId: string, text: string, options?: { nodeId?: string }): Promise<TaskDetailView>;
   approveCheckpoint(
@@ -630,7 +656,7 @@ export interface WorkbenchRuntime {
 interface ActiveRunControl {
   controller: AbortController;
   promise: Promise<void>;
-  reason?: 'pause' | 'cancel';
+  reason?: 'pause' | 'cancel' | 'budget_exceeded';
 }
 
 function deriveTitle(prompt: string): string {
@@ -887,12 +913,18 @@ export function createWorkbenchRuntime(
       }
       const leaseRow = db
         .prepare(
-          `select base_head from worktree_leases
+          `select base_head, released_at from worktree_leases
            where run_id = ? and node_id = ? order by created_at desc limit 1`,
         )
-        .get(runId, nodeId) as { base_head: string | null } | undefined;
+        .get(runId, nodeId) as { base_head: string | null; released_at: string | null } | undefined;
+      const remoteBaseRow = db
+        .prepare('select remote_base_sha from nodes where id = ? and run_id = ?')
+        .get(nodeId, runId) as { remote_base_sha: string | null } | undefined;
+      const hasActiveLocalLease = Boolean(leaseRow && !leaseRow.released_at && leaseRow.base_head);
       const headSha = node.commitSha ?? task.sourceCommit ?? resolveHead();
-      const baseSha = leaseRow?.base_head ?? `${headSha}~1`;
+      const baseSha = hasActiveLocalLease
+        ? leaseRow!.base_head!
+        : (remoteBaseRow?.remote_base_sha ?? leaseRow?.base_head ?? task.sourceCommit ?? `${headSha}~1`);
       return { baseSha, headSha };
     }
 
@@ -1208,8 +1240,8 @@ export function createWorkbenchRuntime(
     sessionId: string | null,
     type: string,
     payload: Record<string, unknown>,
-  ): Promise<void> {
-    if (!sessionId) return;
+  ): Promise<number | null> {
+    if (!sessionId) return null;
     try {
       const ev = await sessionStore.appendEvent({
         sessionId,
@@ -1219,6 +1251,35 @@ export function createWorkbenchRuntime(
         modelVisible: false,
       });
       eventBus?.publish(ev);
+      return ev.seq;
+    } catch {
+      // non-fatal event projection error
+      return null;
+    }
+  }
+
+  /**
+   * Single unified emitter for ALL Workbench-originated `budget_exceeded` pauses
+   * (wave fanout, normal node execution, planning, and `updateTaskBudget`):
+   * - Attaches the exact persisted `run_budget_notifications.id` (`budgetNotificationId`)
+   * - Persists `session_event_seq` WITHOUT stamping `delivered_at` (leaving external Push/IM confirmation to Hub!)
+   * - Deduplicates if `session_event_seq` was already written for this notification!
+   */
+  async function emitWorkbenchBudgetTripStatus(
+    sessionId: string | null,
+    runId: string,
+  ): Promise<void> {
+    if (!sessionId) return;
+    try {
+      const res = await writeQueue.enqueue(() =>
+        ensureBudgetTripSessionEvent(db, {
+          runId,
+          sessionId,
+        }),
+      );
+      if (res.inserted && res.event) {
+        eventBus?.publish(res.event);
+      }
     } catch {
       // non-fatal event projection error
     }
@@ -1948,7 +2009,8 @@ export function createWorkbenchRuntime(
       queuedConstraints: generalEntries.filter((e) => e.status === 'queued_next'),
       followUps: contextManager.listFollowUpTurns(runId),
       activeHandoff: handoffManager.getActiveOffer(runId),
-      evidenceItems: handoffManager.evidenceStore.listEvidence(runId),
+      evidenceItems: handoffManager.listConfirmedEvidence(runId),
+      budget: getRunBudgetSnapshot(db, runId),
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -2051,7 +2113,7 @@ export function createWorkbenchRuntime(
         .prepare(
           `update workflow_instances
            set status = 'running', pause_reason = null, paused_at = null, updated_at = ?
-           where id = ? and status not in ('cancelled', 'passed')`,
+           where id = ? and status not in ('cancelled', 'passed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
         )
         .run(nowIso(), runId);
       started = info.changes === 1;
@@ -2104,6 +2166,13 @@ export function createWorkbenchRuntime(
       }
 
       if (signal.aborted) {
+        const isBudget =
+          signal.reason === 'budget_exceeded' ||
+          activeRuns.get(runId)?.reason === 'budget_exceeded' ||
+          (db.prepare('select pause_reason from workflow_instances where id = ?').get(runId) as { pause_reason: string | null } | undefined)?.pause_reason === 'budget_exceeded';
+        if (isBudget) {
+          return;
+        }
         const isPause =
           signal.reason === JOB_ABORT_REASON_PAUSE ||
           activeRuns.get(runId)?.reason === 'pause';
@@ -2111,7 +2180,7 @@ export function createWorkbenchRuntime(
           db.prepare(
             `update workflow_instances
              set status = ?, pause_reason = ?, paused_at = ?, updated_at = ?
-             where id = ?`,
+             where id = ? and coalesce(pause_reason, '') != 'budget_exceeded'`,
           ).run(
             isPause ? 'paused' : 'cancelled',
             isPause ? 'user_pause' : null,
@@ -2238,8 +2307,10 @@ export function createWorkbenchRuntime(
             });
             const mergedAt = nowIso();
             if (mergeOutcome.status === 'conflict') {
+              let conflictApplied = false;
               await writeQueue.enqueue(() => {
-                db.prepare(
+                // CAS guard: NEVER overwrite a concurrent `budget_exceeded` / pause / terminal transition (R4-21)!
+                const upd = db.prepare(
                   `update workflow_instances
                    set status = 'paused',
                        pause_reason = 'merge_conflict',
@@ -2248,25 +2319,31 @@ export function createWorkbenchRuntime(
                        current_node_id = ?,
                        paused_at = ?,
                        updated_at = ?
-                   where id = ?`,
+                   where id = ?
+                     and status = 'running'
+                     and decision_version = ?`,
                 ).run(
                   JSON.stringify(mergeOutcome.state),
                   mergeNode.id,
                   mergedAt,
                   mergedAt,
                   runId,
+                  wfCur?.decision_version ?? 0,
                 );
+                conflictApplied = upd.changes === 1;
               });
-              await recordAudit(runId, 'dag.fanin.conflict', {
-                mergeNodeId: mergeNode.id,
-                conflictingBranch: mergeOutcome.state.conflictingBranch?.branchName,
-                conflictFiles: mergeOutcome.state.conflictFiles,
-              });
-              await emitEvent(sessionId, 'workflow/status', {
-                runId,
-                status: 'paused',
-                pauseReason: 'merge_conflict',
-              });
+              if (conflictApplied) {
+                await recordAudit(runId, 'dag.fanin.conflict', {
+                  mergeNodeId: mergeNode.id,
+                  conflictingBranch: mergeOutcome.state.conflictingBranch?.branchName,
+                  conflictFiles: mergeOutcome.state.conflictFiles,
+                });
+                await emitEvent(sessionId, 'workflow/status', {
+                  runId,
+                  status: 'paused',
+                  pauseReason: 'merge_conflict',
+                });
+              }
               return;
             }
 
@@ -2286,6 +2363,34 @@ export function createWorkbenchRuntime(
             await worktreeManager.cleanupRun(runId, repoPath).catch(() => {});
           }
         }
+      }
+
+      // Check Run maxParallelFanout BEFORE launching parallel wave
+      const waveBudgetSnap = getRunBudgetSnapshot(db, runId);
+      if (
+        waveBudgetSnap?.limits?.maxParallelFanout !== undefined &&
+        wave.length > waveBudgetSnap.limits.maxParallelFanout
+      ) {
+        const trip: RunBudgetTripRecord = {
+          dimension: 'maxParallelFanout',
+          reason: 'RUN_BUDGET_FANOUT_EXCEEDED',
+          limit: waveBudgetSnap.limits.maxParallelFanout,
+          current: waveBudgetSnap.usage.activeFanout,
+          projected: waveBudgetSnap.usage.activeFanout + wave.length,
+          trippedAt: nowIso(),
+        };
+        let waveBudgetTripped = false;
+        await writeQueue.enqueue(() => {
+          const tripTx = db.transaction(() =>
+            persistBudgetTripInTx(db, runId, trip, trip.trippedAt),
+          );
+          waveBudgetTripped = tripTx.immediate();
+        });
+        if (waveBudgetTripped) {
+          await recordAudit(runId, 'workbench.budget.tripped', { ...trip });
+          await emitWorkbenchBudgetTripStatus(sessionId, runId);
+        }
+        return;
       }
 
       // MF-15: Only defer branch promotion when >= 2 writable worktree nodes run in the same wave!
@@ -2315,27 +2420,45 @@ export function createWorkbenchRuntime(
           : { outcome: 'failed' as const, node: wave[i]! },
       );
 
+      // Never overwrite a budget_exceeded pause with confirm_checkpoint or cancelled from sibling nodes!
+      const budgetTrippedInWave =
+        outcomes.some((o) => o.outcome === 'budget_exceeded') ||
+        (db
+          .prepare('select pause_reason from workflow_instances where id = ?')
+          .get(runId) as { pause_reason: string | null } | undefined)?.pause_reason ===
+          'budget_exceeded';
+      if (budgetTrippedInWave) {
+        await emitWorkbenchBudgetTripStatus(sessionId, runId);
+        return;
+      }
+
       // Reconcile parallel confirm_checkpoint cleanly so multiple confirmAfter nodes never clobber each other
       const confirmTarget = outcomes.find((o) => o.outcome === 'confirm_checkpoint');
       if (confirmTarget && isParallelWave) {
         const pausedAt = nowIso();
+        let pausedConfirm = false;
         await writeQueue.enqueue(() => {
-          db.prepare(
-            `update workflow_instances
-             set status = 'paused',
-                 pause_reason = 'confirm_checkpoint',
-                 decision_version = decision_version + 1,
-                 current_node_id = ?,
-                 paused_at = ?,
-                 updated_at = ?
-             where id = ?`,
-          ).run(confirmTarget.node.id, pausedAt, pausedAt, runId);
+          const upd = db
+            .prepare(
+              `update workflow_instances
+               set status = 'paused',
+                   pause_reason = 'confirm_checkpoint',
+                   decision_version = decision_version + 1,
+                   current_node_id = ?,
+                   paused_at = ?,
+                   updated_at = ?
+               where id = ? and status = 'running' and coalesce(pause_reason, '') != 'budget_exceeded'`,
+            )
+            .run(confirmTarget.node.id, pausedAt, pausedAt, runId);
+          pausedConfirm = upd.changes === 1;
         });
-        await emitEvent(sessionId, 'checkpoint/waiting', {
-          runId,
-          nodeId: confirmTarget.node.id,
-          nodeName: confirmTarget.node.name ?? confirmTarget.node.id,
-        });
+        if (pausedConfirm) {
+          await emitEvent(sessionId, 'checkpoint/waiting', {
+            runId,
+            nodeId: confirmTarget.node.id,
+            nodeName: confirmTarget.node.name ?? confirmTarget.node.id,
+          });
+        }
         return;
       }
 
@@ -2393,28 +2516,34 @@ export function createWorkbenchRuntime(
           if (outcome.status === 'conflict') {
             // MF-15: Final delivery merge conflict MUST pause for human resolution — NEVER mark passed!
             const pausedAt = nowIso();
+            let pausedConflict = false;
             await writeQueue.enqueue(() => {
-              db.prepare(
-                `update workflow_instances
-                 set status = 'paused',
-                     pause_reason = 'merge_conflict',
-                     merge_conflict_json = ?,
-                     decision_version = decision_version + 1,
-                     paused_at = ?,
-                     updated_at = ?
-                 where id = ?`,
-              ).run(JSON.stringify(outcome.state), pausedAt, pausedAt, runId);
+              const upd = db
+                .prepare(
+                  `update workflow_instances
+                   set status = 'paused',
+                       pause_reason = 'merge_conflict',
+                       merge_conflict_json = ?,
+                       decision_version = decision_version + 1,
+                       paused_at = ?,
+                       updated_at = ?
+                   where id = ? and status not in ('cancelled', 'passed', 'failed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
+                )
+                .run(JSON.stringify(outcome.state), pausedAt, pausedAt, runId);
+              pausedConflict = upd.changes === 1;
             });
-            await recordAudit(runId, 'dag.fanin.conflict', {
-              mergeNodeId: 'final-delivery-sync',
-              conflictingBranch: outcome.state.conflictingBranch?.branchName,
-              conflictFiles: outcome.state.conflictFiles,
-            });
-            await emitEvent(sessionId, 'workflow/status', {
-              runId,
-              status: 'paused',
-              pauseReason: 'merge_conflict',
-            });
+            if (pausedConflict) {
+              await recordAudit(runId, 'dag.fanin.conflict', {
+                mergeNodeId: 'final-delivery-sync',
+                conflictingBranch: outcome.state.conflictingBranch?.branchName,
+                conflictFiles: outcome.state.conflictFiles,
+              });
+              await emitEvent(sessionId, 'workflow/status', {
+                runId,
+                status: 'paused',
+                pauseReason: 'merge_conflict',
+              });
+            }
             return;
           }
           await writeQueue.enqueue(() => {
@@ -2443,30 +2572,42 @@ export function createWorkbenchRuntime(
         });
         if (stillMissing.length > 0) {
           const failAt = nowIso();
+          let markedFailed = false;
           await writeQueue.enqueue(() => {
-            db.prepare(
-              `update workflow_instances set status = 'failed', updated_at = ? where id = ?`,
-            ).run(failAt, runId);
+            const upd = db
+              .prepare(
+                `update workflow_instances set status = 'failed', updated_at = ?
+                 where id = ? and status = 'running' and coalesce(pause_reason, '') != 'budget_exceeded'`,
+              )
+              .run(failAt, runId);
+            markedFailed = upd.changes === 1;
           });
-          await recordAudit(runId, 'dag.delivery.incomplete', {
-            missingNodes: stillMissing.map((n) => n.id),
-          });
-          // R3-04: Emit terminal workflow/status event on delivery integrity failure!
-          await emitEvent(sessionId, 'workflow/status', { runId, status: 'failed' });
+          if (markedFailed) {
+            await recordAudit(runId, 'dag.delivery.incomplete', {
+              missingNodes: stillMissing.map((n) => n.id),
+            });
+            // R3-04: Emit terminal workflow/status event on delivery integrity failure!
+            await emitEvent(sessionId, 'workflow/status', { runId, status: 'failed' });
+          }
           return;
         }
       }
     }
 
-    // All nodes passed!
+    // All nodes passed! Never overwrite a concurrent budget_exceeded pause or cancellation!
     const doneAt = nowIso();
+    let markedPassed = false;
     await writeQueue.enqueue(() => {
-      db.prepare(
-        `update workflow_instances
-         set status = 'passed', pause_reason = null, current_node_id = null, updated_at = ?
-         where id = ?`,
-      ).run(doneAt, runId);
+      const upd = db
+        .prepare(
+          `update workflow_instances
+           set status = 'passed', pause_reason = null, current_node_id = null, updated_at = ?
+           where id = ? and status = 'running' and coalesce(pause_reason, '') != 'budget_exceeded'`,
+        )
+        .run(doneAt, runId);
+      markedPassed = upd.changes === 1;
     });
+    if (!markedPassed) return;
     await recordAudit(runId, 'workbench.run.completed', { runId });
     await emitEvent(sessionId, 'node/status', {
       runId,
@@ -2486,7 +2627,7 @@ export function createWorkbenchRuntime(
     signal: AbortSignal,
     isParallelWave: boolean,
     reconcileAtWave = false,
-  ): Promise<'passed' | 'paused' | 'confirm_checkpoint' | 'failed' | 'cancelled'> {
+  ): Promise<'passed' | 'paused' | 'budget_exceeded' | 'confirm_checkpoint' | 'failed' | 'cancelled'> {
     const nowIso = () => new Date().toISOString();
     {
       // Activate queued user constraints & check auto-compaction at node start boundary (T9)
@@ -2553,7 +2694,7 @@ export function createWorkbenchRuntime(
         db.prepare(
           `update workflow_instances
            set status = 'running', current_node_id = ?, last_role_id = ?, updated_at = ?
-           where id = ?`,
+           where id = ? and status not in ('cancelled', 'passed', 'failed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
         ).run(node.id, node.role, startedAt, runId);
         db.prepare(
           `insert into role_runs (id, run_id, node_id, role, status, started_at, attempt_generation)
@@ -2700,7 +2841,7 @@ export function createWorkbenchRuntime(
                  current_node_id = ?,
                  paused_at = ?,
                  updated_at = ?
-             where id = ?`,
+             where id = ? and status not in ('cancelled', 'passed', 'failed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
           ).run(node.id, pausedAt, pausedAt, runId);
         });
 
@@ -2863,7 +3004,8 @@ export function createWorkbenchRuntime(
              where id = ?`,
           ).run(durMs, errMsg, finished, activeAttemptId);
           db.prepare(
-            `update workflow_instances set status = 'failed', updated_at = ? where id = ?`,
+            `update workflow_instances set status = 'failed', updated_at = ?
+             where id = ? and status not in ('cancelled', 'passed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
           ).run(finished, runId);
         });
         await recordAudit(runId, 'workbench.node.failed', {
@@ -3111,9 +3253,21 @@ export function createWorkbenchRuntime(
       try {
         let backoffAttempts = 0;
         const maxBackoffAttempts = 2;
+        let isFailoverNextCall = false;
+        let pendingFailoverCommit: {
+          prevAttemptId: string;
+          prevDriver: string;
+          prevModel: string;
+          nextAttemptId: string;
+          availCode: string | null;
+          diagMsg: string;
+          finishedAt: string;
+          costRatio: number | null;
+          evaluations: unknown;
+        } | null = null;
 
         while (true) {
-          // MF-09: Uniform final read-only sandbox capability guard before ANY adapter invocation
+          // Uniform final read-only sandbox capability guard before ANY adapter invocation
           // (covers initial execution, manual retry, and automatic failover)!
           if (
             isReadOnlyWorkspace &&
@@ -3126,15 +3280,208 @@ export function createWorkbenchRuntime(
             );
             return 'failed';
           }
+
+          // Atomic 5-dimension hard budget admission & reservation BEFORE EVERY invocation
+          // and BEFORE persisting any failover attempt/resolved_driver mutation!
+          const invocationAttemptId = pendingFailoverCommit?.nextAttemptId ?? activeAttemptId;
+          const invocationBudgetKey = `local_inv:${invocationAttemptId}:${backoffAttempts}:${triedKeys.size}:${randomUUID().slice(0, 8)}`;
+          const adapterAny = activeAdapter as unknown as {
+            maxCallTokens?: number;
+            maxCallCostUsd?: number;
+          };
+          const budgetAdmission = reserveRunBudgetSlot(db, {
+            runId,
+            kind: isFailoverNextCall ? 'failover' : 'local_invocation',
+            invocationId: invocationBudgetKey,
+            attemptUnits: 1,
+            reassignmentUnits: isFailoverNextCall ? 1 : 0,
+            fanoutSlots: 1,
+            maxCallTokens: typeof adapterAny.maxCallTokens === 'number' ? adapterAny.maxCallTokens : null,
+            maxCallCostUsd: typeof adapterAny.maxCallCostUsd === 'number' ? adapterAny.maxCallCostUsd : null,
+            driver: activeDriver,
+            model: activeModel,
+          });
+          if (!budgetAdmission.allowed) {
+            const trip = budgetAdmission.trip;
+            const activeCtrl = activeRuns.get(runId);
+            if (activeCtrl) {
+              activeCtrl.reason = 'budget_exceeded';
+              activeCtrl.controller.abort('budget_exceeded');
+            }
+            await writeQueue.enqueue(() => {
+              db.prepare(
+                `update nodes set status = 'paused', pause_reason = 'budget_exceeded', updated_at = ? where id = ?`,
+              ).run(trip.trippedAt, node.id);
+              db.prepare(
+                `update execution_attempts set status = 'paused', completed_at = ? where id = ? and status = 'running'`,
+              ).run(trip.trippedAt, activeAttemptId);
+            });
+            await recordAudit(runId, 'workbench.budget.tripped', {
+              nodeId: node.id,
+              attemptId: activeAttemptId,
+              ...trip,
+            });
+            await emitEvent(sessionId, 'node/status', {
+              runId,
+              nodeId: node.id,
+              status: 'paused',
+              pauseReason: 'budget_exceeded',
+              trip,
+            });
+            return 'budget_exceeded';
+          }
+          const activeBudgetReservationId = budgetAdmission.reservationId;
+          const settledReassignUnits = isFailoverNextCall ? 1 : 0;
+          isFailoverNextCall = false;
+
+          if (pendingFailoverCommit) {
+            const pf = pendingFailoverCommit;
+            pendingFailoverCommit = null;
+            activeAttemptId = pf.nextAttemptId;
+            try {
+              await writeQueue.enqueue(() => {
+                db.prepare(
+                  `update execution_attempts
+                   set status = 'failed', diagnostic_code = ?, error_message = ?, completed_at = ?
+                   where id = ?`,
+                ).run(pf.availCode, pf.diagMsg || 'provider unavailable', pf.finishedAt, pf.prevAttemptId);
+                db.prepare(
+                  `insert into execution_attempts (
+                     id, run_id, node_id, kind, role_id, attempt_generation, status,
+                     driver, model, effort, prompt_path, prompt_sha256,
+                     context_manifest_path, context_manifest_sha256,
+                     source_commit, fallback_of_attempt_id, fallback_reason, started_at
+                   ) values (?, ?, ?, 'node', ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+                ).run(
+                  activeAttemptId,
+                  runId,
+                  node.id,
+                  node.role,
+                  attemptGen,
+                  activeDriver,
+                  activeModel,
+                  activeEffort,
+                  attemptArtifacts.promptPath,
+                  attemptArtifacts.promptSha256,
+                  attemptArtifacts.contextManifestPath,
+                  attemptArtifacts.contextManifestSha256,
+                  effectiveSourceCommit,
+                  pf.prevAttemptId,
+                  pf.availCode,
+                  nowIso(),
+                );
+                db.prepare(
+                  `update nodes
+                   set resolved_driver = ?, resolved_model = ?, resolved_effort = ?,
+                       fallback_state_json = ?, updated_at = ?
+                   where id = ?`,
+                ).run(
+                  activeDriver,
+                  activeModel,
+                  activeEffort,
+                  JSON.stringify({ history: failoverHistory, evaluations: pf.evaluations }),
+                  nowIso(),
+                  node.id,
+                );
+              });
+            } catch (persistErr) {
+              releaseRunBudgetReservation(db, activeBudgetReservationId);
+              throw persistErr;
+            }
+            await recordAudit(runId, 'workbench.failover.switched', {
+              nodeId: node.id,
+              fromAttemptId: pf.prevAttemptId,
+              toAttemptId: activeAttemptId,
+              from: `${pf.prevDriver}/${pf.prevModel}`,
+              to: `${activeDriver}/${activeModel}`,
+              reason: pf.availCode,
+              costRatio: pf.costRatio,
+            });
+            await emitEvent(sessionId, 'node/status', {
+              runId,
+              nodeId: node.id,
+              status: 'running',
+              driver: activeDriver,
+              model: activeModel,
+              effort: activeEffort,
+            });
+          }
+
+          let activeResIdForCall: string | null = activeBudgetReservationId;
+          let fallbackReservationId: string | null = null;
+          let budgetTrippedOnResumeFallback = false;
           try {
-            result = await activeAdapter.runAgent(runInput);
+            result = await activeAdapter.runAgent({
+              ...runInput,
+              onBeforeFallbackInvocation: async (firstAttempt) => {
+                if (activeResIdForCall) {
+                  const ft = firstAttempt?.tokenUsage;
+                  const hasFirstUsage =
+                    ft != null &&
+                    typeof ft.inputTokens === 'number' &&
+                    Number.isInteger(ft.inputTokens) &&
+                    typeof ft.outputTokens === 'number' &&
+                    Number.isInteger(ft.outputTokens);
+                  settleRunBudgetEvent(db, {
+                    runId,
+                    idempotencyKey: `${invocationBudgetKey}:resume_miss`,
+                    source: settledReassignUnits > 0 ? 'failover' : 'local_invocation',
+                    reservationId: activeResIdForCall,
+                    invocationId: invocationBudgetKey,
+                    attemptUnits: 1,
+                    reassignmentUnits: settledReassignUnits,
+                    usage: hasFirstUsage
+                      ? {
+                          inputTokens: ft.inputTokens!,
+                          outputTokens: ft.outputTokens!,
+                          costUsd: ft.costUsd ?? null,
+                          driver: activeDriver,
+                          model: activeModel,
+                        }
+                      : null,
+                    nowIso: nowIso(),
+                  });
+                  activeResIdForCall = null;
+                }
+                const fbAdmission = reserveRunBudgetSlot(db, {
+                  runId,
+                  kind: 'local_invocation',
+                  invocationId: `${invocationBudgetKey}:fallback`,
+                  attemptUnits: 1,
+                  fanoutSlots: 1,
+                  maxCallTokens: typeof adapterAny.maxCallTokens === 'number' ? adapterAny.maxCallTokens : null,
+                  maxCallCostUsd: typeof adapterAny.maxCallCostUsd === 'number' ? adapterAny.maxCallCostUsd : null,
+                  driver: activeDriver,
+                  model: activeModel,
+                });
+                if (!fbAdmission.allowed) {
+                  budgetTrippedOnResumeFallback = true;
+                  const activeCtrl = activeRuns.get(runId);
+                  if (activeCtrl) {
+                    activeCtrl.reason = 'budget_exceeded';
+                    activeCtrl.controller.abort('budget_exceeded');
+                  }
+                  await recordAudit(runId, 'workbench.budget.tripped', {
+                    nodeId: node.id,
+                    attemptId: activeAttemptId,
+                    ...fbAdmission.trip,
+                  });
+                  throw new Error(
+                    `RUN_BUDGET_EXCEEDED: 会话回退重放触发预算熔断 (${fbAdmission.trip.dimension}: ${fbAdmission.trip.reason})。`,
+                  );
+                }
+                fallbackReservationId = fbAdmission.reservationId;
+              },
+            });
           } catch (err) {
             const message = err instanceof Error ? err.message : String(err);
+            const caughtTokenUsage = extractTokenUsageFromError(err);
             result = {
               provider: 'custom' as const,
               exitCode: 1,
               durationMs: Date.now() - startMs,
               outputFiles: [],
+              ...(caughtTokenUsage ? { tokenUsage: caughtTokenUsage } : {}),
               diagnostic: { code: 'unclassified' as const, message },
             };
           }
@@ -3146,6 +3493,45 @@ export function createWorkbenchRuntime(
           const invCached = u?.cachedInputTokens ?? null;
           const invCacheWrite = u?.cacheWriteTokens ?? null;
           const invOutput = u?.outputTokens ?? null;
+
+          const settledBudget = budgetTrippedOnResumeFallback
+            ? { recorded: false, tripped: true, trip: null, usage: readRunBudgetUsage(db, runId) }
+            : settleRunBudgetEvent(db, {
+                runId,
+                idempotencyKey: invocationBudgetKey,
+                source: settledReassignUnits > 0 ? 'failover' : 'local_invocation',
+                reservationId: fallbackReservationId ?? activeResIdForCall,
+                invocationId: fallbackReservationId
+                  ? `${invocationBudgetKey}:fallback`
+                  : invocationBudgetKey,
+                attemptUnits: 1,
+                reassignmentUnits: activeResIdForCall ? settledReassignUnits : 0,
+                usage: u
+                  ? {
+                      inputTokens: invInput,
+                      outputTokens: invOutput,
+                      cachedTokens: invCached,
+                      cacheWriteTokens: invCacheWrite,
+                      costUsd: u.costUsd ?? null,
+                      driver: activeDriver,
+                      model: activeModel,
+                    }
+                  : null,
+                nowIso: finishedAt,
+              });
+          if (settledBudget.tripped && settledBudget.trip) {
+            const activeCtrl = activeRuns.get(runId);
+            if (activeCtrl) {
+              activeCtrl.reason = 'budget_exceeded';
+              activeCtrl.controller.abort('budget_exceeded');
+            }
+            await recordAudit(runId, 'workbench.budget.tripped', {
+              nodeId: node.id,
+              attemptId: activeAttemptId,
+              ...settledBudget.trip,
+            });
+          }
+
           const invTotalInput =
             u?.totalInputTokens ??
             (invCacheWrite != null
@@ -3196,7 +3582,28 @@ export function createWorkbenchRuntime(
             );
           });
 
-          // Distinguish Pause abort vs Cancel abort!
+          // Distinguish Budget-Trip abort vs Pause abort vs Cancel abort!
+          const budgetRowAfter = db
+            .prepare('select pause_reason from workflow_instances where id = ?')
+            .get(runId) as { pause_reason: string | null } | undefined;
+          const isBudgetTripped =
+            signal.reason === 'budget_exceeded' ||
+            activeRuns.get(runId)?.reason === 'budget_exceeded' ||
+            budgetRowAfter?.pause_reason === 'budget_exceeded';
+          if (isBudgetTripped) {
+            await writeQueue.enqueue(() => {
+              db.prepare(
+                `update nodes set status = 'paused', pause_reason = 'budget_exceeded', duration_ms = ?, updated_at = ? where id = ?`,
+              ).run(durationMs, finishedAt, node.id);
+              db.prepare(
+                `update role_runs set status = 'paused', interrupted_at = ? where id = ?`,
+              ).run(finishedAt, roleRunId);
+              db.prepare(
+                `update execution_attempts set status = 'paused', duration_ms = ?, completed_at = ? where id = ?`,
+              ).run(durationMs, finishedAt, activeAttemptId);
+            });
+            return 'budget_exceeded';
+          }
           if (signal.aborted || result.cancelled) {
             const isPause =
               signal.reason === JOB_ABORT_REASON_PAUSE ||
@@ -3216,7 +3623,7 @@ export function createWorkbenchRuntime(
               db.prepare(
                 `update workflow_instances
                  set status = ?, pause_reason = ?, paused_at = ?, updated_at = ?
-                 where id = ?`,
+                 where id = ? and coalesce(pause_reason, '') != 'budget_exceeded'`,
               ).run(
                 isPause ? 'paused' : 'cancelled',
                 isPause ? 'user_pause' : null,
@@ -3306,11 +3713,31 @@ export function createWorkbenchRuntime(
             }
             const waited = await sleepCancelable(waitMs, signal);
             if (!waited) {
-              // MF-14: Persist paused/cancelled state cleanly when aborted during backoff sleep!
+              const wfRowBackoff = db
+                .prepare('select pause_reason from workflow_instances where id = ?')
+                .get(runId) as { pause_reason: string | null } | undefined;
+              const isBudgetAbort =
+                signal.reason === 'budget_exceeded' ||
+                activeRuns.get(runId)?.reason === 'budget_exceeded' ||
+                wfRowBackoff?.pause_reason === 'budget_exceeded';
+              const abortedAt = nowIso();
+              if (isBudgetAbort) {
+                await writeQueue.enqueue(() => {
+                  db.prepare(
+                    `update nodes set status = 'paused', pause_reason = 'budget_exceeded', duration_ms = ?, updated_at = ? where id = ?`,
+                  ).run(Date.now() - startMs, abortedAt, node.id);
+                  db.prepare(
+                    `update role_runs set status = 'paused', interrupted_at = ? where id = ?`,
+                  ).run(abortedAt, roleRunId);
+                  db.prepare(
+                    `update execution_attempts set status = 'paused', duration_ms = ?, completed_at = ? where id = ?`,
+                  ).run(Date.now() - startMs, abortedAt, activeAttemptId);
+                });
+                return 'budget_exceeded';
+              }
               const isPause =
                 signal.reason === JOB_ABORT_REASON_PAUSE ||
                 activeRuns.get(runId)?.reason === 'pause';
-              const abortedAt = nowIso();
               await writeQueue.enqueue(() => {
                 db.prepare(
                   `update nodes set status = ?, duration_ms = ?, updated_at = ? where id = ?`,
@@ -3322,7 +3749,8 @@ export function createWorkbenchRuntime(
                   `update execution_attempts set status = ?, duration_ms = ?, completed_at = ? where id = ?`,
                 ).run(isPause ? 'paused' : 'cancelled', Date.now() - startMs, abortedAt, activeAttemptId);
                 db.prepare(
-                  `update workflow_instances set status = ?, pause_reason = ?, paused_at = ?, updated_at = ? where id = ?`,
+                  `update workflow_instances set status = ?, pause_reason = ?, paused_at = ?, updated_at = ?
+                   where id = ? and coalesce(pause_reason, '') != 'budget_exceeded'`,
                 ).run(
                   isPause ? 'paused' : 'cancelled',
                   isPause ? 'user_pause' : null,
@@ -3356,7 +3784,7 @@ export function createWorkbenchRuntime(
                  set status = 'paused', pause_reason = 'fallback_choice',
                      decision_version = decision_version + 1, current_node_id = ?,
                      paused_at = ?, updated_at = ?
-                 where id = ?`,
+                 where id = ? and status not in ('cancelled', 'passed', 'failed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
               ).run(node.id, pausedAt, pausedAt, runId);
             });
             await recordAudit(runId, 'workbench.failover.awaiting_choice', {
@@ -3422,7 +3850,7 @@ export function createWorkbenchRuntime(
               triedKeys.add(`${activeDriver}::${activeModel}`);
               activeAdapter = resolver.resolve(activeDriver).adapter;
               activeMountedMcps = resolveActiveMcps(activeDriver);
-              activeAttemptId = `att_${randomUUID()}`;
+              const nextAttemptId = `att_${randomUUID()}`;
               backoffAttempts = 0;
 
               const statelessReplayPrompt = fallbackPrompt ?? effectiveFrozenPrompt;
@@ -3447,69 +3875,19 @@ export function createWorkbenchRuntime(
                 costRatio: chosen.costRatio,
               });
 
-              await writeQueue.enqueue(() => {
-                db.prepare(
-                  `update execution_attempts
-                   set status = 'failed', diagnostic_code = ?, error_message = ?, completed_at = ?
-                   where id = ?`,
-                ).run(availCode, diagMsg || 'provider unavailable', finishedAt, prevAttemptId);
-                db.prepare(
-                  `insert into execution_attempts (
-                     id, run_id, node_id, kind, role_id, attempt_generation, status,
-                     driver, model, effort, prompt_path, prompt_sha256,
-                     context_manifest_path, context_manifest_sha256,
-                     source_commit, fallback_of_attempt_id, fallback_reason, started_at
-                   ) values (?, ?, ?, 'node', ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-                ).run(
-                  activeAttemptId,
-                  runId,
-                  node.id,
-                  node.role,
-                  attemptGen,
-                  activeDriver,
-                  activeModel,
-                  activeEffort,
-                  attemptArtifacts.promptPath,
-                  attemptArtifacts.promptSha256,
-                  attemptArtifacts.contextManifestPath,
-                  attemptArtifacts.contextManifestSha256,
-                  effectiveSourceCommit,
-                  prevAttemptId,
-                  availCode,
-                  nowIso(),
-                );
-                db.prepare(
-                  `update nodes
-                   set resolved_driver = ?, resolved_model = ?, resolved_effort = ?,
-                       fallback_state_json = ?, updated_at = ?
-                   where id = ?`,
-                ).run(
-                  activeDriver,
-                  activeModel,
-                  activeEffort,
-                  JSON.stringify({ history: failoverHistory, evaluations }),
-                  nowIso(),
-                  node.id,
-                );
-              });
-
-              await recordAudit(runId, 'workbench.failover.switched', {
-                nodeId: node.id,
-                fromAttemptId: prevAttemptId,
-                toAttemptId: activeAttemptId,
-                from: `${prevDriver}/${prevModel}`,
-                to: `${activeDriver}/${activeModel}`,
-                reason: availCode,
-                costRatio: chosen.costRatio,
-              });
-              await emitEvent(sessionId, 'node/status', {
-                runId,
-                nodeId: node.id,
-                status: 'running',
-                driver: activeDriver,
-                model: activeModel,
-                effort: activeEffort,
-              });
+              // Defer failover attempt row + resolved_driver persistence until budget admission passes!
+              pendingFailoverCommit = {
+                prevAttemptId,
+                prevDriver,
+                prevModel,
+                nextAttemptId,
+                availCode,
+                diagMsg,
+                finishedAt,
+                costRatio: chosen.costRatio ?? null,
+                evaluations,
+              };
+              isFailoverNextCall = true;
               continue;
             }
 
@@ -3635,7 +4013,7 @@ export function createWorkbenchRuntime(
               }
               await writeQueue.enqueue(() => {
                 db.prepare(
-                  `update nodes set branch_name = ?, commit_sha = ?, updated_at = ? where id = ?`,
+                  `update nodes set branch_name = ?, commit_sha = ?, remote_base_sha = null, updated_at = ? where id = ?`,
                 ).run(realLease!.branchName, currentHead, nowIso(), node.id);
                 if (shouldPromoteNow) {
                   db.prepare(
@@ -3883,18 +4261,23 @@ export function createWorkbenchRuntime(
           });
           return 'confirm_checkpoint';
         }
+        let pausedConfirm = false;
         await writeQueue.enqueue(() => {
-          db.prepare(
-            `update workflow_instances
-             set status = 'paused',
-                 pause_reason = 'confirm_checkpoint',
-                 decision_version = decision_version + 1,
-                 current_node_id = ?,
-                 paused_at = ?,
-                 updated_at = ?
-             where id = ?`,
-          ).run(node.id, finishedAt, finishedAt, runId);
+          const upd = db
+            .prepare(
+              `update workflow_instances
+               set status = 'paused',
+                   pause_reason = 'confirm_checkpoint',
+                   decision_version = decision_version + 1,
+                   current_node_id = ?,
+                   paused_at = ?,
+                   updated_at = ?
+               where id = ? and status = 'running' and coalesce(pause_reason, '') != 'budget_exceeded'`,
+            )
+            .run(node.id, finishedAt, finishedAt, runId);
+          pausedConfirm = upd.changes === 1;
         });
+        if (!pausedConfirm) return 'budget_exceeded';
         await recordAudit(runId, 'workbench.checkpoint.waiting', {
           nodeId: node.id,
           attemptId: activeAttemptId,
@@ -3935,7 +4318,7 @@ export function createWorkbenchRuntime(
           .prepare(
             `update workflow_instances
              set status = 'failed', blueprint_status = 'failed', blueprint_json = ?, updated_at = ?
-             where id = ? and status not in ('cancelled', 'passed')`,
+             where id = ? and status not in ('cancelled', 'passed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
           )
           .run(JSON.stringify(bp), nowIso(), runId);
         updated = info.changes === 1;
@@ -4020,23 +4403,30 @@ export function createWorkbenchRuntime(
         signal.reason === JOB_ABORT_REASON_PAUSE ||
         activeRuns.get(runId)?.reason === 'pause';
       const now = nowIso();
+      let updatedAbort = false;
       await writeQueue.enqueue(() => {
-        db.prepare(
-          `update workflow_instances
-           set status = ?, pause_reason = ?, paused_at = ?, updated_at = ?
-           where id = ?`,
-        ).run(
-          isPause ? 'paused' : 'cancelled',
-          isPause ? 'user_pause' : null,
-          isPause ? now : null,
-          now,
+        const upd = db
+          .prepare(
+            `update workflow_instances
+             set status = ?, pause_reason = ?, paused_at = ?, updated_at = ?
+             where id = ? and (? = 'cancelled' or coalesce(pause_reason, '') != 'budget_exceeded')`,
+          )
+          .run(
+            isPause ? 'paused' : 'cancelled',
+            isPause ? 'user_pause' : null,
+            isPause ? now : null,
+            now,
+            runId,
+            isPause ? 'paused' : 'cancelled',
+          );
+        updatedAbort = upd.changes === 1;
+      });
+      if (updatedAbort) {
+        await emitEvent(sessionId, 'workflow/status', {
           runId,
-        );
-      });
-      await emitEvent(sessionId, 'workflow/status', {
-        runId,
-        status: isPause ? 'paused' : 'cancelled',
-      });
+          status: isPause ? 'paused' : 'cancelled',
+        });
+      }
     };
 
     let lastError = '编排者未返回合法蓝图 JSON';
@@ -4045,59 +4435,84 @@ export function createWorkbenchRuntime(
         await handlePlanningAbort();
         return;
       }
+      // Enforce Run-level budget admission before dynamic planning invocation
+      const planAttemptId = `att_${randomUUID()}`;
+      const planInvocationId = `plan:${planAttemptId}`;
+      const planBudgetRes = reserveRunBudgetSlot(db, {
+        runId,
+        kind: 'planning',
+        invocationId: planInvocationId,
+        attemptUnits: 1,
+        fanoutSlots: 1,
+        maxCallTokens: resolved.snapshot.driver === 'mock' ? 100 : null,
+        maxCallCostUsd: resolved.snapshot.driver === 'mock' ? 0.0001 : null,
+        driver: resolved.snapshot.driver,
+        model: resolved.snapshot.model,
+      });
+      if (!planBudgetRes.allowed) {
+        await recordAudit(runId, 'workbench.budget.tripped', { ...planBudgetRes.trip });
+        await emitWorkbenchBudgetTripStatus(sessionId, runId);
+        return;
+      }
+      const planReservationId = planBudgetRes.reservationId;
       const attemptPrompt =
         attempt === 1
           ? basePrompt
           : `${basePrompt}\n\n# 上次输出校验失败（请修正并仅输出合法 JSON）\n${lastError}`;
 
       const planNodeId = `plan-attempt-${attempt}`;
-      const outputDir = resolveSafeTekonPath(
-        repoPath,
-        `.tekon/runs/${runId}/${planNodeId}`,
-      );
-      mkdirSync(outputDir, { recursive: true });
-
-      const planAttemptId = `att_${randomUUID()}`;
+      let outputDir: string;
       const planStartedAt = nowIso();
       const planStartMs = Date.now();
-      const planArtifacts = persistAttemptArtifacts({
-        runId,
-        attemptId: planAttemptId,
-        prompt: attemptPrompt,
-        contextManifest: {
-          runId,
-          kind: 'planning',
-          attempt,
-          roleId: orchRoleId,
-          driver: resolved.snapshot.driver,
-          model: resolved.snapshot.model,
-          effort: resolved.snapshot.effort,
-          attachmentIds: attachmentDocs.map((d) => d.id),
-          extraInstruction: extraInstruction ?? null,
-        },
-      });
-      await writeQueue.enqueue(() => {
-        db.prepare(
-          `insert into execution_attempts (
-             id, run_id, node_id, kind, role_id, attempt_generation, status,
-             driver, model, effort, prompt_path, prompt_sha256,
-             context_manifest_path, context_manifest_sha256, started_at
-           ) values (?, ?, null, 'planning', ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          planAttemptId,
-          runId,
-          orchRoleId,
-          attempt,
-          resolved.snapshot.driver,
-          resolved.snapshot.model,
-          resolved.snapshot.effort,
-          planArtifacts.promptPath,
-          planArtifacts.promptSha256,
-          planArtifacts.contextManifestPath,
-          planArtifacts.contextManifestSha256,
-          planStartedAt,
+      let planArtifacts: ReturnType<typeof persistAttemptArtifacts>;
+      try {
+        outputDir = resolveSafeTekonPath(
+          repoPath,
+          `.tekon/runs/${runId}/${planNodeId}`,
         );
-      });
+        mkdirSync(outputDir, { recursive: true });
+        planArtifacts = persistAttemptArtifacts({
+          runId,
+          attemptId: planAttemptId,
+          prompt: attemptPrompt,
+          contextManifest: {
+            runId,
+            kind: 'planning',
+            attempt,
+            roleId: orchRoleId,
+            driver: resolved.snapshot.driver,
+            model: resolved.snapshot.model,
+            effort: resolved.snapshot.effort,
+            attachmentIds: attachmentDocs.map((d) => d.id),
+            extraInstruction: extraInstruction ?? null,
+          },
+        });
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `insert into execution_attempts (
+               id, run_id, node_id, kind, role_id, attempt_generation, status,
+               driver, model, effort, prompt_path, prompt_sha256,
+               context_manifest_path, context_manifest_sha256, started_at
+             ) values (?, ?, null, 'planning', ?, ?, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            planAttemptId,
+            runId,
+            orchRoleId,
+            attempt,
+            resolved.snapshot.driver,
+            resolved.snapshot.model,
+            resolved.snapshot.effort,
+            planArtifacts.promptPath,
+            planArtifacts.promptSha256,
+            planArtifacts.contextManifestPath,
+            planArtifacts.contextManifestSha256,
+            planStartedAt,
+          );
+        });
+      } catch (prepErr) {
+        releaseRunBudgetReservation(db, planReservationId);
+        throw prepErr;
+      }
 
       const planOverrides = normalizeProviderOverrides(
         resolved.snapshot.model,
@@ -4134,6 +4549,26 @@ export function createWorkbenchRuntime(
           readOnlyWorkspace: true,
         });
       } catch (err) {
+        const caughtPlanUsage = extractTokenUsageFromError(err);
+        settleRunBudgetEvent(db, {
+          runId,
+          idempotencyKey: `planning:${planAttemptId}:failed`,
+          source: 'planning',
+          invocationId: planInvocationId,
+          reservationId: planReservationId,
+          attemptUnits: 1,
+          usage: caughtPlanUsage
+            ? {
+                inputTokens: caughtPlanUsage.inputTokens!,
+                outputTokens: caughtPlanUsage.outputTokens!,
+                cachedTokens: caughtPlanUsage.cachedInputTokens ?? null,
+                cacheWriteTokens: caughtPlanUsage.cacheWriteTokens ?? null,
+                costUsd: caughtPlanUsage.costUsd ?? null,
+                driver: resolved.snapshot.driver,
+                model: resolved.snapshot.model ?? null,
+              }
+            : null,
+        });
         const msg = err instanceof Error ? err.message : String(err);
         await writeQueue.enqueue(() => {
           db.prepare(
@@ -4151,6 +4586,33 @@ export function createWorkbenchRuntime(
       const planDurationMs = res.durationMs ?? Date.now() - planStartMs;
       const planFinishedAt = nowIso();
       const pu = res.tokenUsage;
+      const planSettled = settleRunBudgetEvent(db, {
+        runId,
+        idempotencyKey: `planning:${planAttemptId}:done`,
+        source: 'planning',
+        invocationId: planInvocationId,
+        reservationId: planReservationId,
+        attemptUnits: 1,
+        usage:
+          pu &&
+          typeof pu.inputTokens === 'number' &&
+          typeof pu.outputTokens === 'number'
+            ? {
+                inputTokens: pu.inputTokens,
+                cachedTokens: pu.cachedInputTokens,
+                cacheWriteTokens: pu.cacheWriteTokens,
+                outputTokens: pu.outputTokens,
+                costUsd: pu.costUsd ?? null,
+                driver: resolved.snapshot.driver,
+                model: resolved.snapshot.model,
+              }
+            : null,
+      });
+      if (planSettled.tripped && planSettled.trip) {
+        await recordAudit(runId, 'workbench.budget.tripped', { ...planSettled.trip });
+        await emitWorkbenchBudgetTripStatus(sessionId, runId);
+        return;
+      }
       await writeQueue.enqueue(() => {
         db.prepare(
           `insert into provider_invocations (
@@ -4275,7 +4737,7 @@ export function createWorkbenchRuntime(
                    blueprint_json = ?,
                    paused_at = ?,
                    updated_at = ?
-               where id = ? and status not in ('cancelled', 'passed')`,
+               where id = ? and status not in ('cancelled', 'passed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
             )
             .run(JSON.stringify(bp), nowIso(), nowIso(), runId);
           reviewUpdated = info.changes === 1;
@@ -4311,7 +4773,7 @@ export function createWorkbenchRuntime(
         .prepare(
           `update workflow_instances
            set status = 'failed', blueprint_status = 'failed', blueprint_json = ?, updated_at = ?
-           where id = ? and status not in ('cancelled', 'passed')`,
+           where id = ? and status not in ('cancelled', 'passed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
         )
         .run(JSON.stringify(failedBp), nowIso(), runId);
       failedUpdated = info.changes === 1;
@@ -4529,6 +4991,18 @@ export function createWorkbenchRuntime(
       if (targetIdx < 0) {
         throw new Error(`NODE_NOT_FOUND: 打回目标节点 '${targetNodeId}' 不存在。`);
       }
+      // Reject concurrent rework while a remote writeback landing holds project lock
+      const lockedWritebackNode = db
+        .prepare(
+          `select id, pending_writeback_job_id from nodes
+           where run_id = ? and pending_writeback_job_id is not null limit 1`,
+        )
+        .get(runId) as { id: string; pending_writeback_job_id: string } | undefined;
+      if (lockedWritebackNode) {
+        throw new Error(
+          `WRITEBACK_COMMIT_PENDING: 节点 '${lockedWritebackNode.id}' 正在执行远端代码回写提交 (${lockedWritebackNode.pending_writeback_job_id})，暂不可发起返工。`,
+        );
+      }
       // MF-17: Never allow reworkFromNode to bypass an active merge_conflict (protects human conflict resolution worktree!)
       if (task.status === 'paused' && task.pauseReason === 'merge_conflict') {
         throw new Error(
@@ -4564,14 +5038,8 @@ export function createWorkbenchRuntime(
         }
       }
 
-      await contextManager.appendGeneralEntry({
-        runId,
-        nodeId: targetNodeId,
-        kind: 'rework_feedback',
-        content: `打回目标「${task.nodes[targetIdx]!.name}」：${feedback}`,
-      });
-
       const now = new Date().toISOString();
+      const reworkFeedbackContent = `打回目标「${task.nodes[targetIdx]!.name}」：${feedback}`;
       const downstreamIds = new Set<string>([targetNodeId]);
       let grew = true;
       while (grew) {
@@ -4589,19 +5057,44 @@ export function createWorkbenchRuntime(
         task.nodes.some((n) => (n.dependencies?.length ?? 0) > 0)
           ? task.nodes.filter((n) => downstreamIds.has(n.id))
           : task.nodes.slice(targetIdx);
-      await handoffManager.cancelActiveOffers(runId);
-      // T12: Supersede stale handoffs from reworked/downstream nodes & reset their role sessions
-      const supersededCount = await contextManager.supersedeEntriesForNodes(
-        runId,
-        nodesToRework.map((n) => n.id),
-      );
-      const resetRoles = [...new Set(nodesToRework.map((n) => n.role))];
-      await contextManager.resetRoleSessions(runId, resetRoles);
 
       let applied = true;
+      let supersededCount = 0;
+      const resetRoles = [...new Set(nodesToRework.map((n) => n.role))];
       await writeQueue.enqueue(() => {
-        db.transaction(() => {
-          // MF-20: Conditionally claim THAT EXACT batch BEFORE mutating node generations or decision_version!
+        const tx = db.transaction(() => {
+          // Atomically verify writeback lock & budget_exceeded BEFORE mutating offers, nodes, context, sessions, or workflow!
+          const curWf = db
+            .prepare('select status, pause_reason from workflow_instances where id = ?')
+            .get(runId) as { status: string; pause_reason: string | null } | undefined;
+          if (!curWf || curWf.status === 'cancelled' || curWf.status === 'passed') {
+            throw new Error(
+              `TASK_TERMINAL: 任务处于终态 '${curWf?.status ?? 'missing'}'，不可发起返工。`,
+            );
+          }
+          if (curWf.pause_reason === 'budget_exceeded') {
+            throw new Error(
+              'RUN_BUDGET_EXCEEDED: 任务已触发预算熔断，请先调整预算并恢复后再发起返工。',
+            );
+          }
+          const lockedNodeInTx = db
+            .prepare(
+              `select id, pending_writeback_job_id from nodes
+               where run_id = ? and pending_writeback_job_id is not null limit 1`,
+            )
+            .get(runId) as { id: string; pending_writeback_job_id: string } | undefined;
+          const lockedExtInTx = db
+            .prepare(
+              `select id, pending_writeback_job_id from external_tasks
+               where run_id = ? and pending_writeback_job_id is not null limit 1`,
+            )
+            .get(runId) as { id: string; pending_writeback_job_id: string } | undefined;
+          if (lockedNodeInTx || lockedExtInTx) {
+            throw new Error(
+              `WRITEBACK_COMMIT_PENDING: 节点 '${lockedNodeInTx?.id ?? lockedExtInTx?.id}' 正在执行远端代码回写提交，暂不可发起返工。`,
+            );
+          }
+          // Conditionally claim THAT EXACT batch BEFORE mutating node generations or decision_version!
           if (reviewBatchId) {
             const curTargetRow = db
               .prepare(`select attempt_generation from nodes where id = ?`)
@@ -4613,6 +5106,16 @@ export function createWorkbenchRuntime(
               return;
             }
           }
+          db.prepare(
+            `update external_tasks
+             set status = 'cancelled', updated_at = ?
+             where run_id = ? and status = 'offered' and pending_writeback_job_id is null`,
+          ).run(now, runId);
+          const supStmt = db.prepare(
+            `update task_context_entries
+             set status = 'superseded'
+             where run_id = ? and node_id = ? and kind = 'handoff' and status = 'active'`,
+          );
           for (const n of nodesToRework) {
             const nextStatus: NodeStatus =
               n.status === 'pending' ? 'pending' : 'needs-revision';
@@ -4625,17 +5128,40 @@ export function createWorkbenchRuntime(
                    updated_at = ?
                where id = ?`,
             ).run(nextStatus, n.id === targetNodeId ? 1 : 0, now, n.id);
+            supersededCount += supStmt.run(runId, n.id).changes;
           }
-          db.prepare(
-            `update workflow_instances
-             set status = 'running',
-                 pause_reason = null,
-                 paused_at = null,
-                 decision_version = decision_version + 1,
+          const resetRoleStmt = db.prepare(
+            `update role_sessions
+             set provider_thread_id = null,
+                 invalidated = 1,
+                 window_tokens = 0,
                  updated_at = ?
-             where id = ?`,
-          ).run(now, runId);
-        })();
+             where run_id = ? and role_id = ?`,
+          );
+          for (const roleId of resetRoles) {
+            resetRoleStmt.run(now, runId, roleId);
+          }
+          const wfUpd = db
+            .prepare(
+              `update workflow_instances
+               set status = 'running',
+                   pause_reason = null,
+                   paused_at = null,
+                   decision_version = decision_version + 1,
+                   updated_at = ?
+               where id = ? and status not in ('cancelled', 'passed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
+            )
+            .run(now, runId);
+          if (wfUpd.changes !== 1) {
+            throw new Error('TASK_TERMINAL: 任务状态已变更为终态或预算熔断，返工被安全中止。');
+          }
+          // Persist rework feedback inside the exact same atomic IMMEDIATE tx (R4-05)!
+          db.prepare(
+            `insert into task_context_entries (id, run_id, node_id, kind, content, status, attempt_generation, created_at)
+             values (?, ?, ?, 'rework_feedback', ?, 'active', 1, ?)`,
+          ).run(`ctx_${randomUUID()}`, runId, targetNodeId, reworkFeedbackContent, now);
+        });
+        tx.immediate();
       });
 
       if (!applied) {
@@ -4679,7 +5205,7 @@ export function createWorkbenchRuntime(
     getAuditSummary,
     getActiveHandoff: (runId) => handoffManager.getActiveOffer(runId),
     listExternalTasks: (runId) => handoffManager.listTasks(runId),
-    listEvidenceItems: (runId) => handoffManager.evidenceStore.listEvidence(runId),
+    listEvidenceItems: (runId) => handoffManager.listConfirmedEvidence(runId),
     exportHandoffBundle: (runId, requestId, outDir) =>
       handoffManager.exportBundle(runId, requestId, outDir),
 
@@ -4925,40 +5451,136 @@ export function createWorkbenchRuntime(
       assertNotActivelyRunning(runId);
       const task = getTaskDetail(runId);
       assertWorkbenchOwnedTask(task);
-      const rejected = await handoffManager.rejectHandoff(runId, input);
+      const reason = input.reason.trim();
+      if (!reason) {
+        throw new Error('HANDOFF_REJECTION_REASON_REQUIRED: 请填写驳回原因。');
+      }
       const now = new Date().toISOString();
+      let rejectedInfo: { id: string; requestId: string; nodeId: string; attemptId: string } | null = null;
+      // Atomically validate Run budget/terminal state AND reject external_tasks + nodes + execution_attempts + workflow_instances
+      // inside ONE IMMEDIATE transaction so a concurrent budget trip NEVER leaves external_tasks orphaned as 'rejected'!
+      await writeQueue.enqueue(() => {
+        const tx = db.transaction(() => {
+          const curWf = db
+            .prepare('select status, pause_reason from workflow_instances where id = ?')
+            .get(runId) as { status: string; pause_reason: string | null } | undefined;
+          if (!curWf || curWf.status === 'cancelled' || curWf.status === 'passed') {
+            throw new Error(`TASK_TERMINAL: 任务处于终态 '${curWf?.status ?? 'missing'}'，不可驳回交接。`);
+          }
+          if (curWf.pause_reason === 'budget_exceeded') {
+            throw new Error('RUN_BUDGET_PAUSED: 任务当前因预算熔断暂停，请先调整预算或取消任务，禁止覆盖预算熔断状态。');
+          }
+          const target = input.requestId
+            ? (db
+                .prepare(
+                  `select id, request_id, node_id, attempt_id, status, pending_writeback_job_id
+                   from external_tasks where run_id = ? and request_id = ?`,
+                )
+                .get(runId, input.requestId) as
+                | {
+                    id: string;
+                    request_id: string;
+                    node_id: string;
+                    attempt_id: string;
+                    status: string;
+                    pending_writeback_job_id: string | null;
+                  }
+                | undefined)
+            : (db
+                .prepare(
+                  `select id, request_id, node_id, attempt_id, status, pending_writeback_job_id
+                   from external_tasks where run_id = ? and status = 'offered' order by created_at desc limit 1`,
+                )
+                .get(runId) as
+                | {
+                    id: string;
+                    request_id: string;
+                    node_id: string;
+                    attempt_id: string;
+                    status: string;
+                    pending_writeback_job_id: string | null;
+                  }
+                | undefined);
+          if (!target) {
+            throw new Error('HANDOFF_NOT_FOUND: 未找到可驳回的外部交接任务。');
+          }
+          if (target.status !== 'offered') {
+            throw new Error(
+              `HANDOFF_INVALID_STATE: 交接请求 '${target.request_id}' 当前状态为 '${target.status}'，不可驳回。`,
+            );
+          }
+          if (target.pending_writeback_job_id) {
+            throw new Error(
+              `WRITEBACK_COMMIT_PENDING: 交接请求 '${target.request_id}' 正在执行远端代码回写提交，无法驳回。`,
+            );
+          }
+          const lockedNodeRow = db
+            .prepare('select pending_writeback_job_id from nodes where id = ? and run_id = ?')
+            .get(target.node_id, runId) as { pending_writeback_job_id: string | null } | undefined;
+          if (lockedNodeRow?.pending_writeback_job_id) {
+            throw new Error(
+              `WRITEBACK_COMMIT_PENDING: 节点 '${target.node_id}' 正持有回写/WIP 锁 (${lockedNodeRow.pending_writeback_job_id})，无法驳回交接。`,
+            );
+          }
+          const extUpd = db
+            .prepare(
+              `update external_tasks
+               set status = 'rejected', rejection_reason = ?, updated_at = ?
+               where id = ? and status = 'offered' and pending_writeback_job_id is null`,
+            )
+            .run(reason, now, target.id);
+          if (extUpd.changes !== 1) {
+            throw new Error(
+              `WRITEBACK_COMMIT_PENDING: 交接请求 '${target.request_id}' 已锁定回写或状态已变化，无法驳回。`,
+            );
+          }
+          db.prepare(
+            `update nodes set status = 'failed', updated_at = ? where id = ? and run_id = ?`,
+          ).run(now, target.node_id, runId);
+          db.prepare(
+            `update execution_attempts
+             set status = 'failed', error_message = ?, completed_at = ?
+             where id = ?`,
+          ).run(reason, now, target.attempt_id);
+          const wfUpd = db
+            .prepare(
+              `update workflow_instances
+               set status = 'failed',
+                   pause_reason = null,
+                   decision_version = decision_version + 1,
+                   updated_at = ?
+               where id = ?
+                 and status not in ('cancelled', 'passed')
+                 and coalesce(pause_reason, '') != 'budget_exceeded'`,
+            )
+            .run(now, runId);
+          if (wfUpd.changes !== 1) {
+            throw new Error('RUN_BUDGET_PAUSED: 任务状态已变化或处于预算熔断暂停，拒绝覆盖。');
+          }
+          rejectedInfo = {
+            id: target.id,
+            requestId: target.request_id,
+            nodeId: target.node_id,
+            attemptId: target.attempt_id,
+          };
+        });
+        tx.immediate();
+      });
+      const rejected = rejectedInfo!;
       liveNodeErrors.set(
         `${runId}:${rejected.nodeId}`,
-        `外部交接已驳回：${rejected.rejectionReason ?? input.reason}`,
+        `外部交接已驳回：${reason}`,
       );
-      await writeQueue.enqueue(() => {
-        db.prepare(
-          `update nodes set status = 'failed', updated_at = ? where id = ?`,
-        ).run(now, rejected.nodeId);
-        db.prepare(
-          `update execution_attempts
-           set status = 'failed', error_message = ?, completed_at = ?
-           where id = ?`,
-        ).run(rejected.rejectionReason ?? input.reason, now, rejected.attemptId);
-        db.prepare(
-          `update workflow_instances
-           set status = 'failed',
-               pause_reason = null,
-               decision_version = decision_version + 1,
-               updated_at = ?
-           where id = ?`,
-        ).run(now, runId);
-      });
       await recordAudit(runId, 'workbench.handoff.rejected', {
         nodeId: rejected.nodeId,
         requestId: rejected.requestId,
-        reason: rejected.rejectionReason ?? input.reason,
+        reason,
       });
       await emitEvent(task.sessionId, 'node/status', {
         runId,
         nodeId: rejected.nodeId,
         status: 'failed',
-        error: rejected.rejectionReason ?? input.reason,
+        error: reason,
       });
       return getTaskDetail(runId);
     },
@@ -4971,6 +5593,17 @@ export function createWorkbenchRuntime(
       if (input.attachments?.length) {
         validateTaskAttachments(input.attachments);
       }
+      let validatedBudget: RunBudgetLimits | null = null;
+      if (input.budget !== undefined && input.budget !== null) {
+        const parsed = runBudgetLimitsSchema.parse(input.budget);
+        if (!hasAnyBudgetLimit(parsed)) {
+          throw new Error(
+            'INVALID_BUDGET_LIMITS: 预算对象至少需配置一项上限；若不限制请省略 budget 或传入 null。',
+          );
+        }
+        validatedBudget = parsed;
+      }
+      const budgetJson = validatedBudget ? JSON.stringify(validatedBudget) : null;
 
       const runId = `run_${randomUUID().slice(0, 12)}`;
       const demandId = `demand_${randomUUID().slice(0, 12)}`;
@@ -5035,8 +5668,8 @@ export function createWorkbenchRuntime(
           ).run(projectId, basename(repoPath), repoPath, now);
           db.prepare(
             `insert into workflow_instances (
-               id, project_id, demand_id, status, kind, mode, plan_snapshot, created_at, updated_at
-             ) values (?, ?, ?, 'pending', 'workflow', 'static', ?, ?, ?)`,
+               id, project_id, demand_id, status, kind, mode, plan_snapshot, budget_json, created_at, updated_at
+             ) values (?, ?, ?, 'pending', 'workflow', 'static', ?, ?, ?, ?)`,
           ).run(
             runId,
             projectId,
@@ -5045,10 +5678,12 @@ export function createWorkbenchRuntime(
               version: 4,
               templateId: wf.id,
               templateName: wf.name,
+              ...(validatedBudget ? { budget: validatedBudget } : {}),
               delivery: {
                 deliverable: true,
               },
             }),
+            budgetJson,
             now,
             now,
           );
@@ -5112,8 +5747,8 @@ export function createWorkbenchRuntime(
         ).run(projectId, basename(repoPath), repoPath, now);
         db.prepare(
           `insert into workflow_instances (
-             id, project_id, demand_id, status, kind, mode, blueprint_status, plan_snapshot, created_at, updated_at
-           ) values (?, ?, ?, 'running', 'workflow', 'dynamic', 'planning', ?, ?, ?)`,
+             id, project_id, demand_id, status, kind, mode, blueprint_status, plan_snapshot, budget_json, created_at, updated_at
+           ) values (?, ?, ?, 'running', 'workflow', 'dynamic', 'planning', ?, ?, ?, ?)`,
         ).run(
           runId,
           projectId,
@@ -5121,10 +5756,12 @@ export function createWorkbenchRuntime(
           JSON.stringify({
             version: 4,
             templateName: '动态编排',
+            ...(validatedBudget ? { budget: validatedBudget } : {}),
             delivery: {
               deliverable: true,
             },
           }),
+          budgetJson,
           now,
           now,
         );
@@ -5189,39 +5826,125 @@ export function createWorkbenchRuntime(
       return getTaskDetail(runId);
     },
 
-    async resumeTask(runId) {
+    async updateBudget(runId, budget, options) {
+      const task = getTaskDetail(runId);
+      assertWorkbenchOwnedTask(task);
+      if (options?.expectedDecisionVersion === undefined) {
+        throw new Error(
+          'DECISION_VERSION_REQUIRED: 修改运行预算必须显式传入 expectedDecisionVersion（包括初始版本 0）。',
+        );
+      }
+      const { trippedNow } = await writeQueue.enqueue(() => {
+        const tx = db.transaction(() => {
+          const curRow = db
+            .prepare('select status, pause_reason, decision_version from workflow_instances where id = ?')
+            .get(runId) as { status: string; pause_reason: string | null; decision_version: number } | undefined;
+          if (!curRow) {
+            throw new Error(`TASK_NOT_FOUND: 找不到运行 ${runId}。`);
+          }
+          if (curRow.status === 'cancelled' || curRow.status === 'passed') {
+            throw new Error(`TASK_TERMINAL: 任务处于终态 '${curRow.status}'，不可修改预算。`);
+          }
+          const wasBudgetPaused = curRow.pause_reason === 'budget_exceeded';
+          // Single atomic CAS + atomic audit inside ONE IMMEDIATE tx (R4-20)!
+          const snap = setRunBudgetLimits(db, runId, budget, {
+            expectedDecisionVersion: options.expectedDecisionVersion,
+            bumpDecisionVersion: true,
+            auditEventType: 'workbench.budget.updated',
+          });
+          const afterRow = db
+            .prepare('select pause_reason from workflow_instances where id = ?')
+            .get(runId) as { pause_reason: string | null } | undefined;
+          return {
+            snap,
+            trippedNow: !wasBudgetPaused && afterRow?.pause_reason === 'budget_exceeded',
+          };
+        });
+        return tx.immediate();
+      });
+      if (trippedNow) {
+        const sid = getSessionIdForRun(runId);
+        await emitWorkbenchBudgetTripStatus(sid, runId);
+      }
+      return getTaskDetail(runId);
+    },
+
+    async resumeTask(runId, options) {
       const task = getTaskDetail(runId);
       assertWorkbenchOwnedTask(task);
       if (task.status === 'cancelled' || task.status === 'passed') {
         throw new Error(`TASK_TERMINAL: 任务处于终态 '${task.status}'，无法继续。`);
       }
-      if (task.status !== 'paused' || task.pauseReason !== 'user_pause') {
-        throw new Error(
-          `TASK_NOT_RESUMABLE: 仅人工暂停的任务可通过继续恢复（当前状态：${task.status}/${task.pauseReason ?? 'none'}）。`,
-        );
-      }
       assertNotActivelyRunning(runId);
-      if (task.mode === 'dynamic' && task.blueprintStatus !== 'locked') {
-        await writeQueue.enqueue(() => {
-          db.prepare(
-            `update workflow_instances
-             set status = 'running', pause_reason = null, blueprint_status = 'planning', updated_at = ?
-             where id = ?`,
-          ).run(new Date().toISOString(), runId);
+      const isDynamicUnplanned = task.mode === 'dynamic' && task.blueprintStatus !== 'locked';
+      await writeQueue.enqueue(() => {
+        const tx = db.transaction(() => {
+          const cur = db
+            .prepare('select status, pause_reason, decision_version from workflow_instances where id = ?')
+            .get(runId) as
+            | { status: string; pause_reason: string | null; decision_version: number }
+            | undefined;
+          if (
+            !cur ||
+            cur.status !== 'paused' ||
+            (cur.pause_reason !== 'user_pause' && cur.pause_reason !== 'budget_exceeded')
+          ) {
+            throw new Error(
+              `TASK_NOT_RESUMABLE: 仅人工暂停或预算调整后的任务可通过继续恢复（当前状态：${cur?.status ?? 'missing'}/${cur?.pause_reason ?? 'none'}）。`,
+            );
+          }
+          if (
+            options?.expectedDecisionVersion !== undefined &&
+            options.expectedDecisionVersion !== cur.decision_version
+          ) {
+            throw new Error(
+              `CHECKPOINT_STALE: 决策版本已变更（期望 ${options.expectedDecisionVersion}，当前 ${cur.decision_version}），请刷新后重试。`,
+            );
+          }
+          if (cur.pause_reason === 'budget_exceeded') {
+            if (options?.expectedDecisionVersion === undefined) {
+              throw new Error(
+                'DECISION_VERSION_REQUIRED: 从预算熔断恢复必须显式传入 expectedDecisionVersion。',
+              );
+            }
+            const check = canResumeBudgetPausedRun(db, runId);
+            if (!check.ok) {
+              throw new Error(
+                `RUN_BUDGET_EXCEEDED: 维度 ${check.dimension} 当前用量 (${check.current}) 仍已达上限 (${check.limit})，请先调整预算后再恢复。`,
+              );
+            }
+          }
+          const nowTs = new Date().toISOString();
+          const upd = isDynamicUnplanned
+            ? db
+                .prepare(
+                  `update workflow_instances
+                   set status = 'running', pause_reason = null, budget_trip_json = null,
+                       blueprint_status = 'planning', decision_version = decision_version + 1, updated_at = ?
+                   where id = ? and status = 'paused' and decision_version = ?`,
+                )
+                .run(nowTs, runId, cur.decision_version)
+            : db
+                .prepare(
+                  `update workflow_instances
+                   set status = 'running', pause_reason = null, budget_trip_json = null,
+                       decision_version = decision_version + 1, updated_at = ?
+                   where id = ? and status = 'paused' and decision_version = ?`,
+                )
+                .run(nowTs, runId, cur.decision_version);
+          if (upd.changes !== 1) {
+            throw new Error('CHECKPOINT_STALE: 任务状态已并发变更，无法恢复执行。');
+          }
         });
+        tx.immediate();
+      });
+      if (isDynamicUnplanned) {
         launchBackground(runId, (sig) =>
           runDynamicPlanning(runId, task.prompt, undefined, sig),
         );
-        return getTaskDetail(runId);
+      } else {
+        launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
       }
-      await writeQueue.enqueue(() => {
-        db.prepare(
-          `update workflow_instances
-           set status = 'running', pause_reason = null, updated_at = ?
-           where id = ?`,
-        ).run(new Date().toISOString(), runId);
-      });
-      launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
       return getTaskDetail(runId);
     },
 
@@ -5239,6 +5962,47 @@ export function createWorkbenchRuntime(
         await legacyController.cancelRun(runId);
         return getTaskDetail(runId);
       }
+      const now = new Date().toISOString();
+      // Commit `cancelled` + cancel offers atomically inside ONE IMMEDIATE tx BEFORE aborting/killing
+      // any running executor so a concurrent writeback lock rejection NEVER leaves an aborted run!
+      await writeQueue.enqueue(() => {
+        const tx = db.transaction(() => {
+          const curWf = db
+            .prepare('select status from workflow_instances where id = ?')
+            .get(runId) as { status: string } | undefined;
+          if (curWf?.status === 'passed') {
+            throw new Error('TASK_TERMINAL: 已完成的任务不可终止。');
+          }
+          const lockedNode = db
+            .prepare(
+              `select id, pending_writeback_job_id from nodes
+               where run_id = ? and pending_writeback_job_id is not null limit 1`,
+            )
+            .get(runId) as { id: string; pending_writeback_job_id: string } | undefined;
+          const lockedExt = db
+            .prepare(
+              `select id, pending_writeback_job_id from external_tasks
+               where run_id = ? and pending_writeback_job_id is not null limit 1`,
+            )
+            .get(runId) as { id: string; pending_writeback_job_id: string } | undefined;
+          if (lockedNode || lockedExt) {
+            throw new Error(
+              `WRITEBACK_COMMIT_PENDING: 节点 '${lockedNode?.id ?? lockedExt?.id}' 正在执行远端代码回写提交，请待回写收敛后再终止任务。`,
+            );
+          }
+          db.prepare(
+            `update external_tasks
+             set status = 'cancelled', updated_at = ?
+             where run_id = ? and status = 'offered' and pending_writeback_job_id is null`,
+          ).run(now, runId);
+          db.prepare(
+            `update workflow_instances
+             set status = 'cancelled', pause_reason = null, updated_at = ?
+             where id = ? and status != 'passed'`,
+          ).run(now, runId);
+        });
+        tx.immediate();
+      });
       const active = activeRuns.get(runId);
       if (active) {
         active.reason = 'cancel';
@@ -5246,15 +6010,6 @@ export function createWorkbenchRuntime(
         subprocessRegistry.killAll(runId, 'SIGTERM');
         await active.promise;
       }
-      const now = new Date().toISOString();
-      await handoffManager.cancelActiveOffers(runId);
-      await writeQueue.enqueue(() => {
-        db.prepare(
-          `update workflow_instances
-           set status = 'cancelled', pause_reason = null, updated_at = ?
-           where id = ? and status != 'passed'`,
-        ).run(now, runId);
-      });
       return getTaskDetail(runId);
     },
 
@@ -5490,6 +6245,20 @@ export function createWorkbenchRuntime(
       if (!target) {
         throw new Error(`NODE_NOT_FOUND: 节点 '${nodeId}' 不存在。`);
       }
+      // Reject retryNode while a remote writeback landing holds project lock or Run is budget-paused
+      if (task.status === 'paused' && task.pauseReason === 'budget_exceeded') {
+        throw new Error(
+          'RUN_BUDGET_EXCEEDED: 任务已触发预算熔断，请先调整预算并恢复后再重试节点。',
+        );
+      }
+      const lockedNode = db
+        .prepare('select pending_writeback_job_id from nodes where id = ? and run_id = ?')
+        .get(nodeId, runId) as { pending_writeback_job_id: string | null } | undefined;
+      if (lockedNode?.pending_writeback_job_id) {
+        throw new Error(
+          `WRITEBACK_COMMIT_PENDING: 节点 '${nodeId}' 正在执行远端代码回写提交，暂不可重试。`,
+        );
+      }
       // MF-17: Never allow retryNode to bypass an active merge_conflict (protects human conflict worktree!)
       if (task.status === 'paused' && task.pauseReason === 'merge_conflict') {
         throw new Error(
@@ -5554,58 +6323,87 @@ export function createWorkbenchRuntime(
         }
       }
 
-      await handoffManager.cancelActiveOffers(runId);
-
       const now = new Date().toISOString();
       let retryUpdated = false;
       await writeQueue.enqueue(() => {
-        const row = db
-          .prepare(
-            `select resolved_driver, resolved_model, resolved_effort, frozen_role_json
-             from nodes where id = ?`,
-          )
-          .get(nodeId) as {
-          resolved_driver: string | null;
-          resolved_model: string | null;
-          resolved_effort: string | null;
-          frozen_role_json: string | null;
-        };
-        const wfInfo = db
-          .prepare(
-            `update workflow_instances set status = 'running', pause_reason = null, updated_at = ?
-             where id = ? and status not in ('cancelled', 'passed')`,
-          )
-          .run(now, runId);
-        if (wfInfo.changes !== 1) {
-          return;
-        }
-        const nextDriver = override?.driver || row.resolved_driver || target.driver;
-        const nextModel = override?.model || row.resolved_model || target.model;
-        const nextEffort = override?.effort || row.resolved_effort || target.effort;
-        let frozenJson = row.frozen_role_json;
-        if (frozenJson) {
-          try {
-            const parsed = JSON.parse(frozenJson) as FrozenRoleSnapshot;
-            parsed.driver = nextDriver;
-            parsed.model = nextModel;
-            parsed.effort = nextEffort;
-            frozenJson = JSON.stringify(parsed);
-          } catch {
-            // ignore
+        const tx = db.transaction(() => {
+          const curWf = db
+            .prepare('select status, pause_reason from workflow_instances where id = ?')
+            .get(runId) as { status: string; pause_reason: string | null } | undefined;
+          if (curWf?.pause_reason === 'budget_exceeded') {
+            throw new Error(
+              'RUN_BUDGET_EXCEEDED: 任务已触发预算熔断，请先调整预算并恢复后再重试节点。',
+            );
           }
-        }
-        db.prepare(
-          `update nodes
-           set status = 'running',
-               resolved_driver = ?,
-               resolved_model = ?,
-               resolved_effort = ?,
-               frozen_role_json = ?,
-               attempt_generation = attempt_generation + 1,
-               updated_at = ?
-           where id = ?`,
-        ).run(nextDriver, nextModel, nextEffort, frozenJson, now, nodeId);
-        retryUpdated = true;
+          const lockedNodeInTx = db
+            .prepare(
+              `select id from nodes where run_id = ? and pending_writeback_job_id is not null limit 1`,
+            )
+            .get(runId) as { id: string } | undefined;
+          const lockedExtInTx = db
+            .prepare(
+              `select id from external_tasks where run_id = ? and pending_writeback_job_id is not null limit 1`,
+            )
+            .get(runId) as { id: string } | undefined;
+          if (lockedNodeInTx || lockedExtInTx) {
+            throw new Error(
+              `WRITEBACK_COMMIT_PENDING: 节点 '${lockedNodeInTx?.id ?? lockedExtInTx?.id}' 正在执行远端代码回写提交，暂不可重试。`,
+            );
+          }
+          const row = db
+            .prepare(
+              `select resolved_driver, resolved_model, resolved_effort, frozen_role_json
+               from nodes where id = ?`,
+            )
+            .get(nodeId) as {
+            resolved_driver: string | null;
+            resolved_model: string | null;
+            resolved_effort: string | null;
+            frozen_role_json: string | null;
+          };
+          const wfInfo = db
+            .prepare(
+              `update workflow_instances set status = 'running', pause_reason = null, updated_at = ?
+               where id = ? and status not in ('cancelled', 'passed') and coalesce(pause_reason, '') != 'budget_exceeded'`,
+            )
+            .run(now, runId);
+          if (wfInfo.changes !== 1) {
+            return;
+          }
+          db.prepare(
+            `update external_tasks
+             set status = 'cancelled', updated_at = ?
+             where run_id = ? and status = 'offered' and pending_writeback_job_id is null`,
+          ).run(now, runId);
+          const nextDriver = override?.driver || row.resolved_driver || target.driver;
+          const nextModel = override?.model || row.resolved_model || target.model;
+          const nextEffort = override?.effort || row.resolved_effort || target.effort;
+          let frozenJson = row.frozen_role_json;
+          if (frozenJson) {
+            try {
+              const parsed = JSON.parse(frozenJson) as FrozenRoleSnapshot;
+              parsed.driver = nextDriver;
+              parsed.model = nextModel;
+              parsed.effort = nextEffort;
+              frozenJson = JSON.stringify(parsed);
+            } catch {
+              // ignore
+            }
+          }
+          db.prepare(
+            `update nodes
+             set status = 'running',
+                 resolved_driver = ?,
+                 resolved_model = ?,
+                 resolved_effort = ?,
+                 frozen_role_json = ?,
+                 attempt_generation = attempt_generation + 1,
+                 updated_at = ?
+             where id = ? and pending_writeback_job_id is null`,
+          ).run(nextDriver, nextModel, nextEffort, frozenJson, now, nodeId);
+          retryUpdated = true;
+        });
+        tx.immediate();
       });
       if (!retryUpdated) {
         throw new Error('TASK_TERMINAL: 任务已进入终态，无法重试节点。');
@@ -5702,51 +6500,79 @@ export function createWorkbenchRuntime(
       }
 
       const followNodeId = `followup-${Date.now()}`;
-      const outputDir = resolveSafeTekonPath(
-        repoPath,
-        `.tekon/runs/${runId}/${followNodeId}`,
-      );
-      mkdirSync(outputDir, { recursive: true });
-
       const attemptId = `att_${randomUUID()}`;
+      const followInv1Id = `followup:${attemptId}:inv1`;
+      const followInv2Id = `followup:${attemptId}:inv2`;
+      const followBudgetRes = reserveRunBudgetSlot(db, {
+        runId,
+        kind: 'followup',
+        invocationId: followInv1Id,
+        attemptUnits: 1,
+        fanoutSlots: 1,
+        maxCallTokens: resolved.snapshot.driver === 'mock' ? 100 : null,
+        maxCallCostUsd: resolved.snapshot.driver === 'mock' ? 0.0001 : null,
+        driver: resolved.snapshot.driver,
+        model: resolved.snapshot.model,
+      });
+      if (!followBudgetRes.allowed) {
+        await recordAudit(runId, 'workbench.budget.tripped', { ...followBudgetRes.trip });
+        throw new Error(
+          `RUN_BUDGET_EXCEEDED: 追问前触发预算上限 (${followBudgetRes.trip.dimension}: ${followBudgetRes.trip.reason})。`,
+        );
+      }
+      let followReservationId: string | null = followBudgetRes.reservationId;
+      let followFallbackResId: string | null = null;
+      let followFallbackTripped = false;
+
       const startedAt = new Date().toISOString();
       const startMs = Date.now();
-      const attemptArtifacts = persistAttemptArtifacts({
-        runId,
-        attemptId,
-        prompt: fullPrompt,
-        contextManifest: {
-          runId,
-          kind: 'followup',
-          roleId,
-          driver: resolved.snapshot.driver,
-          model: resolved.snapshot.model,
-          effort: resolved.snapshot.effort,
-          reusedThread: canReuseThread,
-          resumeThreadId: canReuseThread ? roleSession?.providerThreadId : null,
-        },
-      });
-      await writeQueue.enqueue(() => {
-        db.prepare(
-          `insert into execution_attempts (
-             id, run_id, node_id, kind, role_id, attempt_generation, status,
-             driver, model, effort, prompt_path, prompt_sha256,
-             context_manifest_path, context_manifest_sha256, started_at
-           ) values (?, ?, null, 'followup', ?, 1, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          attemptId,
-          runId,
-          roleId,
-          resolved.snapshot.driver,
-          resolved.snapshot.model,
-          resolved.snapshot.effort,
-          attemptArtifacts.promptPath,
-          attemptArtifacts.promptSha256,
-          attemptArtifacts.contextManifestPath,
-          attemptArtifacts.contextManifestSha256,
-          startedAt,
+      let outputDir: string;
+      try {
+        outputDir = resolveSafeTekonPath(
+          repoPath,
+          `.tekon/runs/${runId}/${followNodeId}`,
         );
-      });
+        mkdirSync(outputDir, { recursive: true });
+        const attemptArtifacts = persistAttemptArtifacts({
+          runId,
+          attemptId,
+          prompt: fullPrompt,
+          contextManifest: {
+            runId,
+            kind: 'followup',
+            roleId,
+            driver: resolved.snapshot.driver,
+            model: resolved.snapshot.model,
+            effort: resolved.snapshot.effort,
+            reusedThread: canReuseThread,
+            resumeThreadId: canReuseThread ? roleSession?.providerThreadId : null,
+          },
+        });
+        await writeQueue.enqueue(() => {
+          db.prepare(
+            `insert into execution_attempts (
+               id, run_id, node_id, kind, role_id, attempt_generation, status,
+               driver, model, effort, prompt_path, prompt_sha256,
+               context_manifest_path, context_manifest_sha256, started_at
+             ) values (?, ?, null, 'followup', ?, 1, 'running', ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            attemptId,
+            runId,
+            roleId,
+            resolved.snapshot.driver,
+            resolved.snapshot.model,
+            resolved.snapshot.effort,
+            attemptArtifacts.promptPath,
+            attemptArtifacts.promptSha256,
+            attemptArtifacts.contextManifestPath,
+            attemptArtifacts.contextManifestSha256,
+            startedAt,
+          );
+        });
+      } catch (prepErr) {
+        releaseRunBudgetReservation(db, followReservationId);
+        throw prepErr;
+      }
 
       const followOverrides = normalizeProviderOverrides(
         resolved.snapshot.model,
@@ -5784,10 +6610,82 @@ export function createWorkbenchRuntime(
                 fallbackPrompt: statelessFullPrompt,
               }
             : {}),
+          onBeforeFallbackInvocation: async (firstAttempt) => {
+            if (followReservationId) {
+              const ft = firstAttempt?.tokenUsage;
+              const hasFirstUsage =
+                ft != null &&
+                typeof ft.inputTokens === 'number' &&
+                Number.isInteger(ft.inputTokens) &&
+                typeof ft.outputTokens === 'number' &&
+                Number.isInteger(ft.outputTokens);
+              settleRunBudgetEvent(db, {
+                runId,
+                idempotencyKey: `followup:${attemptId}:resume_miss`,
+                source: 'followup',
+                invocationId: followInv1Id,
+                reservationId: followReservationId,
+                attemptUnits: 1,
+                usage: hasFirstUsage
+                  ? {
+                      inputTokens: ft.inputTokens!,
+                      cachedTokens: ft.cachedInputTokens,
+                      cacheWriteTokens: ft.cacheWriteTokens,
+                      outputTokens: ft.outputTokens!,
+                      costUsd: ft.costUsd ?? null,
+                      driver: resolved.snapshot.driver,
+                      model: resolved.snapshot.model,
+                    }
+                  : null,
+              });
+              followReservationId = null;
+            }
+            const fbRes = reserveRunBudgetSlot(db, {
+              runId,
+              kind: 'followup',
+              invocationId: followInv2Id,
+              attemptUnits: 1,
+              fanoutSlots: 1,
+              maxCallTokens: resolved.snapshot.driver === 'mock' ? 100 : null,
+              maxCallCostUsd: resolved.snapshot.driver === 'mock' ? 0.0001 : null,
+              driver: resolved.snapshot.driver,
+              model: resolved.snapshot.model,
+            });
+            if (!fbRes.allowed) {
+              followFallbackTripped = true;
+              await recordAudit(runId, 'workbench.budget.tripped', { ...fbRes.trip });
+              throw new Error(
+                `RUN_BUDGET_EXCEEDED: 追问会话回退重放触发预算上限 (${fbRes.trip.dimension}: ${fbRes.trip.reason})。`,
+              );
+            }
+            followFallbackResId = fbRes.reservationId;
+          },
           allowGeneralFallback: true,
           readOnlyWorkspace: true,
         });
       } catch (err) {
+        if (!followFallbackTripped) {
+          const caughtFollowUsage = extractTokenUsageFromError(err);
+          settleRunBudgetEvent(db, {
+            runId,
+            idempotencyKey: `followup:${attemptId}:failed`,
+            source: 'followup',
+            invocationId: followFallbackResId ? followInv2Id : followInv1Id,
+            reservationId: followFallbackResId ?? followReservationId,
+            attemptUnits: 1,
+            usage: caughtFollowUsage
+              ? {
+                  inputTokens: caughtFollowUsage.inputTokens!,
+                  outputTokens: caughtFollowUsage.outputTokens!,
+                  cachedTokens: caughtFollowUsage.cachedInputTokens ?? null,
+                  cacheWriteTokens: caughtFollowUsage.cacheWriteTokens ?? null,
+                  costUsd: caughtFollowUsage.costUsd ?? null,
+                  driver: resolved.snapshot.driver,
+                  model: resolved.snapshot.model ?? null,
+                }
+              : null,
+          });
+        }
         const msg = err instanceof Error ? err.message : String(err);
         await writeQueue.enqueue(() => {
           db.prepare(
@@ -5796,6 +6694,28 @@ export function createWorkbenchRuntime(
         });
         throw new Error(`FOLLOWUP_FAILED: 追问执行失败（${msg}）。`);
       }
+      settleRunBudgetEvent(db, {
+        runId,
+        idempotencyKey: `followup:${attemptId}:done`,
+        source: 'followup',
+        invocationId: followFallbackResId ? followInv2Id : followInv1Id,
+        reservationId: followFallbackResId ?? followReservationId,
+        attemptUnits: 1,
+        usage:
+          res.tokenUsage &&
+          typeof res.tokenUsage.inputTokens === 'number' &&
+          typeof res.tokenUsage.outputTokens === 'number'
+            ? {
+                inputTokens: res.tokenUsage.inputTokens,
+                cachedTokens: res.tokenUsage.cachedInputTokens,
+                cacheWriteTokens: res.tokenUsage.cacheWriteTokens,
+                outputTokens: res.tokenUsage.outputTokens,
+                costUsd: res.tokenUsage.costUsd ?? null,
+                driver: resolved.snapshot.driver,
+                model: resolved.snapshot.model,
+              }
+            : null,
+      });
 
       const durMs = res.durationMs ?? Date.now() - startMs;
       const finishedAt = new Date().toISOString();
@@ -6019,18 +6939,24 @@ export function createWorkbenchRuntime(
       if (task.status === 'cancelled' || task.status === 'passed') {
         throw new Error(`TASK_TERMINAL: 任务处于终态 '${task.status}'，不可重新规划。`);
       }
+      if (task.pauseReason === 'budget_exceeded') {
+        throw new Error('RUN_BUDGET_PAUSED: 任务当前因预算熔断暂停，请先调整预算后恢复，禁止直接重新规划覆盖熔断状态。');
+      }
       if (task.blueprintStatus === 'locked') {
         throw new Error('BLUEPRINT_NOT_EDITABLE: 计划已确认并锁定执行，无法重新规划。');
       }
       let replanUpdated = 0;
       await writeQueue.enqueue(() => {
-        // MF-B12/B14 (#8): Increment decision_version atomically on blueprint replan!
+        // MF-B12/B14 (#8): Increment decision_version atomically on blueprint replan while preserving budget_exceeded!
         const info = db
           .prepare(
             `update workflow_instances
              set status = 'running', pause_reason = null, blueprint_status = 'planning',
                  decision_version = decision_version + 1, updated_at = ?
-             where id = ? and status not in ('cancelled', 'passed') and coalesce(blueprint_status, '') != 'locked'`,
+             where id = ?
+               and status not in ('cancelled', 'passed')
+               and coalesce(pause_reason, '') != 'budget_exceeded'
+               and coalesce(blueprint_status, '') != 'locked'`,
           )
           .run(new Date().toISOString(), runId);
         replanUpdated = info.changes;
@@ -6481,13 +7407,20 @@ export function createWorkbenchRuntime(
         return getTaskDetail(runId);
       }
 
+      let resumedAfterMerge = false;
       await writeQueue.enqueue(() => {
-        db.prepare(
-          `update workflow_instances
-           set source_commit = ?, merge_conflict_json = null, status = 'running',
-               pause_reason = null, updated_at = ?
-           where id = ?`,
-        ).run(outcome.finalSha, now, runId);
+        const upd = db
+          .prepare(
+            `update workflow_instances
+             set source_commit = ?, merge_conflict_json = null, status = 'running',
+                 pause_reason = null, decision_version = decision_version + 1, updated_at = ?
+             where id = ?
+               and status = 'paused'
+               and pause_reason = 'merge_conflict'
+               and decision_version = ?`,
+          )
+          .run(outcome.finalSha, now, runId, targetVersion + 1);
+        resumedAfterMerge = upd.changes === 1;
       });
       await recordAudit(runId, 'dag.fanin.merged', {
         finalSha: outcome.finalSha,
@@ -6495,7 +7428,9 @@ export function createWorkbenchRuntime(
         branches: outcome.completedBranches.map((b) => b.branchName),
       });
       await worktreeManager.cleanupRun(runId, repoPath).catch(() => {});
-      launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
+      if (resumedAfterMerge) {
+        launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));
+      }
       return getTaskDetail(runId);
     },
 

@@ -20,23 +20,37 @@ import { fileURLToPath } from 'node:url';
 
 import {
   appendHubAuditEvent,
+  assertArtifactDescriptorMatches,
+  assertRegisteredProjectRepoIdentity,
   assertWorkerJobRunningLease,
+  assertWorkerWipUploadAuthorized,
   canAccessProject,
+  checkCompletionUsagePricingMismatch,
   claimNextWorkerJob,
   completeWorkerJob,
   consumeStepUpToken,
   createGitBundleForRef,
+  describeArtifactBytes,
+  enqueueWorkerBudgetSettlementInTx,
   findHubWorkerByPrincipalId,
   getHubProject,
+  getWorkerJob,
   hasScope,
   heartbeatWorker,
   isGitRepoDir,
   isOwnerPrincipal,
+  markWorkerJobDispatchAdmitted,
   markWorkerJobHandoffCommitPending,
+  prevalidateHandoffSubmission,
   readToolsLock,
   recordWorkerArtifact,
+  recordWorkerJobProgress,
+  recordWorkerWipArtifact,
+  redactSecrets,
   redeemPairingCode,
   redeemWorkerEnrollment,
+  releaseRunBudgetReservation,
+  releaseWorkerBudgetReservationChecked,
   renewWorkerJobLease,
   sanitizeToolsLockForTransport,
   startWorkerJobLease,
@@ -44,8 +58,10 @@ import {
   TEKON_CORE_VERSION,
   toPublicWorkerJobView,
   touchDeviceLastSeenByPrincipal,
+  transitionInFlightJob,
   verifyWorkerJobArtifactRefs,
   type AgentDiscoveryRegistry,
+  type ArtifactDescriptor,
   type DeviceSurface,
   type ProviderAdapterResolver,
   type WorkerCapabilities,
@@ -96,8 +112,16 @@ export interface CreateWebServerOptions {
   publicUrl?: string;
   /** Additional allowed Host header hostnames (e.g. Tailscale MagicDNS host). */
   allowedHosts?: string[];
+  /** Optional hook invoked right before opening a project SQLite DB (deterministic TOCTOU testing). */
+  onBeforeOpenProjectDb?: (dbPath: string) => void;
   /** Optional custom fetch injected for deterministic Web Push dispatch tests. */
   pushFetchFn?: typeof fetch;
+  /** Optional hook invoked inside Hub budget notification delivery for deterministic testing. */
+  onBudgetNotificationDelivered?: (info: {
+    projectId: string;
+    runId: string;
+    sessionEventSeq: number | null;
+  }) => Promise<void> | void;
 }
 
 export interface RunningWebServer {
@@ -146,6 +170,8 @@ export async function createWebServer(
     userHome: options.userHome,
     publicBaseUrl: options.publicUrl,
     pushFetchFn: options.pushFetchFn,
+    onBudgetNotificationDelivered: options.onBudgetNotificationDelivered,
+    onBeforeOpenProjectDb: options.onBeforeOpenProjectDb,
     workbenchDiscovery: options.workbenchDiscovery,
     workbenchResolver: options.workbenchResolver,
   });
@@ -698,6 +724,7 @@ async function handleRpc(input: {
       const sanitized = { ...(rpcInput as Record<string, unknown>) };
       delete sanitized._hubAuthorized;
       delete sanitized._approvedBy;
+      delete sanitized.writebackCommit;
       rpcInput = sanitized;
     }
     // MF-20: Inject server-authenticated principalId into Diff review mutations/reads
@@ -731,6 +758,23 @@ async function handleRpc(input: {
       };
     }
     const result = await dispatchApiCall(projectApi, body.path, rpcInput);
+
+    // Cascade Run cancellation from BOTH `task.cancel` and `project.cancel` to active remote Worker jobs
+    // ONLY when the authoritative project DB confirms the Run is actually `cancelled`!
+    if (body.path === 'task.cancel' || body.path === 'project.cancel') {
+      const cancelRes =
+        result && typeof result === 'object' ? (result as Record<string, unknown>) : null;
+      const cancelRunId =
+        (typeof cancelRes?.runId === 'string' && cancelRes.runId) || extractResourceId();
+      if (cancelRunId) {
+        const wfRow = projectApi.db
+          .prepare('select status from workflow_instances where id = ?')
+          .get(cancelRunId) as { status: string } | undefined;
+        if (wfRow?.status === 'cancelled') {
+          input.hub.onRunCancelled(requestedProjectId, cancelRunId, principal ?? undefined);
+        }
+      }
+    }
 
     // MF-B17 (#12 + R3-11): Record device & surface attributed Hub audit event for ALL real project mutations.
     // For `task.create`, NEVER trust client-supplied runId/sessionId — strictly use server-returned runId!
@@ -780,9 +824,11 @@ async function handleRpc(input: {
             ? 404
             : code === 'CONFLICT'
               ? 409
-              : code === 'INTERNAL_ERROR'
-                ? 500
-                : 400;
+              : code === 'UNPROCESSABLE_ENTITY'
+                ? 422
+                : code === 'INTERNAL_ERROR'
+                  ? 500
+                  : 400;
     writeJson(input.response, status, {
       error: {
         code,
@@ -1130,6 +1176,7 @@ const AUDITED_PROJECT_MUTATIONS = new Set<string>([
   'task.pause',
   'task.resume',
   'task.cancel',
+  'task.updateBudget',
   'task.approveCheckpoint',
   'task.confirmBlueprint',
   'task.updateBlueprint',
@@ -1584,7 +1631,10 @@ async function handleWorkerHttpRoute(input: {
 
     // Preliminary check before reading large body
     resolveActiveBoundWorker();
-    const maxBody = pathname === '/api/worker/job/artifact' ? 28 * 1024 * 1024 : 512 * 1024;
+    const maxBody =
+      pathname === '/api/worker/job/artifact' || pathname === '/api/worker/job/wip'
+        ? 28 * 1024 * 1024
+        : 512 * 1024;
     const body = (await readJson(request, maxBody)) as Record<string, unknown>;
     // P1-12: Re-verify active non-revoked Worker identity AFTER readJson finishes!
     const { principal, boundWorker } = resolveActiveBoundWorker();
@@ -1624,7 +1674,268 @@ async function handleWorkerHttpRoute(input: {
         principalId: principal.id,
         userHome: hub.userHome,
       });
+      if (claimed) {
+        const claimedJob = getWorkerJob(hub.hubDb, claimed.jobId);
+        if (!claimedJob) {
+          writeJson(response, 200, { claimed: null });
+          return;
+        }
+        try {
+          // Stamp durable reservation attempt marker before cross-DB project reservation so crash/revocation recovery can verify!
+          if (claimedJob.payload.standaloneManual !== true) {
+            hub.hubDb
+              .prepare(
+                `update hub_worker_jobs set budget_reservation_attempted = 1, updated_at = ?
+                 where id = ? and attempt = ? and lease_id = ?`,
+              )
+              .run(new Date().toISOString(), claimedJob.id, claimedJob.attempt, claimed.envelope.leaseId);
+          }
+          // Confirm Run/Node are active & enforce Run-level budget fail-closed BEFORE dispatching!
+          await hub.assertClaimAllowedByProjectAndBudget(claimedJob);
+          // Mark reservation as CONFIRMED persisted in project DB (`2`), distinguishing confirmed reservations
+          // from mid-flight crashes (`1`) for strict release verification (R4-14).
+          if (claimedJob.payload.standaloneManual !== true) {
+            hub.hubDb
+              .prepare(
+                `update hub_worker_jobs set budget_reservation_attempted = 2, updated_at = ?
+                 where id = ? and attempt = ? and lease_id = ?`,
+              )
+              .run(new Date().toISOString(), claimedJob.id, claimedJob.attempt, claimed.envelope.leaseId);
+          }
+        } catch (budgetErr) {
+          const msg = budgetErr instanceof Error ? budgetErr.message : String(budgetErr);
+          // Admission threw BEFORE creating any project reservation (budget exceeded, cancelled, stale, etc.):
+          // clear `budget_reservation_attempted` so `transitionInFlightJob` does NOT enqueue a phantom release outbox!
+          if (
+            msg.startsWith('RUN_BUDGET_EXCEEDED') ||
+            msg.startsWith('BUDGET_INVALID_IDENTITY') ||
+            msg.startsWith('RUN_CANCELLED') ||
+            msg.startsWith('RUN_TERMINAL') ||
+            msg.startsWith('RUN_NOT_FOUND') ||
+            msg.startsWith('NODE_NOT_FOUND') ||
+            msg.startsWith('NODE_TERMINAL') ||
+            msg.startsWith('WRITEBACK_') ||
+            msg.startsWith('HANDOFF_') ||
+            msg.startsWith('RUN_BUDGET_CORRUPTED')
+          ) {
+            hub.hubDb
+              .prepare(
+                `update hub_worker_jobs set budget_reservation_attempted = 0, updated_at = ?
+                 where id = ? and attempt = ? and lease_id = ?`,
+              )
+              .run(new Date().toISOString(), claimedJob.id, claimedJob.attempt, claimed.envelope.leaseId);
+          }
+          const isCancelled = msg.startsWith('RUN_CANCELLED');
+          const moved = transitionInFlightJob(hub.hubDb, {
+            jobId: claimedJob.id,
+            expectedAttempt: claimedJob.attempt,
+            expectedLeaseId: claimed.envelope.leaseId,
+            expectedWorkerId: boundWorker.id,
+            to: isCancelled ? 'cancelled' : 'needs_worker_attention',
+            attentionReason: isCancelled ? null : 'policy_denied',
+            errorMessage: msg,
+          });
+          const isWritebackReject = msg.startsWith('WRITEBACK_');
+          if (moved.transitioned) {
+            appendHubAuditEvent(hub.hubDb, {
+              type: isCancelled
+                ? 'hub.worker.job_cancelled'
+                : isWritebackReject
+                  ? 'hub.worker.writeback_rejected'
+                  : 'hub.worker.job_budget_blocked',
+              principalId: principal.id,
+              principalKind: 'worker',
+              projectId: claimedJob.projectId,
+              payload: {
+                jobId: claimedJob.id,
+                runId: claimedJob.runId,
+                nodeId: claimedJob.nodeId,
+                attempt: claimedJob.attempt,
+                ...(isWritebackReject ? { stage: 'poll_admission' } : {}),
+                reason: redactSecrets(msg).content.slice(0, 300),
+              },
+            });
+          }
+          writeJson(response, isWritebackReject ? 422 : 409, {
+            error: { code: isWritebackReject ? 'UNPROCESSABLE_ENTITY' : 'CONFLICT', message: msg },
+            claimed: null,
+          });
+          return;
+        }
+        // Atomically re-verify active unexpired lease & stamp `dispatch_admitted = 1` inside IMMEDIATE tx!
+        const stillValid = markWorkerJobDispatchAdmitted(hub.hubDb, {
+          jobId: claimedJob.id,
+          attempt: claimedJob.attempt,
+          leaseId: claimed.envelope.leaseId,
+          workerId: boundWorker.id,
+        });
+        if (!stillValid) {
+          // Release budget reservation WITH durable release proof in `run_budget_releases` so a concurrent
+          // revocation's `release_reservation` outbox sees the exact matching proof and settles idempotently!
+          const resId = `wres:${claimedJob.id}:a${claimedJob.attempt}:inv1`;
+          const relKey = `worker_release:${claimedJob.id}:${claimedJob.attempt}:inv1`;
+          try {
+            const pApi = await hub.getProjectApi(claimedJob.projectId);
+            releaseWorkerBudgetReservationChecked(pApi.db, {
+              idempotencyKey: relKey,
+              runId: claimedJob.runId,
+              reservationId: resId,
+              workerJobId: claimedJob.id,
+              workerAttempt: claimedJob.attempt,
+              invocationId: 'inv1',
+            });
+          } catch {
+            if (claimedJob.payload.standaloneManual !== true) {
+              const outboxTx = hub.hubDb.transaction(() => {
+                enqueueWorkerBudgetSettlementInTx(hub.hubDb, {
+                  idempotencyKey: relKey,
+                  projectId: claimedJob.projectId,
+                  runId: claimedJob.runId,
+                  jobId: claimedJob.id,
+                  attempt: claimedJob.attempt,
+                  invocationId: 'inv1',
+                  reservationId: resId,
+                  source: 'release_reservation',
+                  attemptUnits: 0,
+                  usage: null,
+                });
+              });
+              outboxTx.immediate();
+            }
+          }
+          writeJson(response, 200, { claimed: null });
+          return;
+        }
+      }
       writeJson(response, 200, { claimed });
+      return;
+    }
+
+    if (pathname === '/api/worker/job/progress') {
+      const eventsRaw = Array.isArray(body.events) ? body.events : [];
+      const normalizedEvents = eventsRaw.map((e) => {
+        const rec = e && typeof e === 'object' ? (e as Record<string, unknown>) : {};
+        return {
+          type:
+            typeof rec.type === 'string'
+              ? rec.type
+              : typeof rec.eventType === 'string'
+                ? rec.eventType
+                : '',
+          ts: typeof rec.ts === 'string' ? rec.ts : undefined,
+          payload:
+            rec.payload && typeof rec.payload === 'object' && !Array.isArray(rec.payload)
+              ? (rec.payload as Record<string, unknown>)
+              : undefined,
+        };
+      });
+      const recorded = recordWorkerJobProgress(hub.hubDb, {
+        jobId: String(body.jobId ?? ''),
+        workerId: boundWorker.id,
+        principalId: principal.id,
+        leaseId: String(body.leaseId ?? ''),
+        events: normalizedEvents,
+      });
+      writeJson(response, 200, recorded);
+      return;
+    }
+
+    if (pathname === '/api/worker/job/wip') {
+      const jobId = String(body.jobId ?? '');
+      const leaseId = String(body.leaseId ?? '');
+      const baseCommit = typeof body.baseCommit === 'string' ? body.baseCommit.trim() : '';
+      const headCommit = typeof body.headCommit === 'string' ? body.headCommit.trim() : '';
+      if (!/^[0-9a-f]{40}$/iu.test(baseCommit) || !/^[0-9a-f]{40}$/iu.test(headCommit)) {
+        writeJson(response, 400, {
+          error: {
+            code: 'BAD_REQUEST',
+            message: 'WORKER_WIP_INVALID: WIP 上传必须提供合法的 baseCommit 与 headCommit OID。',
+          },
+        });
+        return;
+      }
+      // Authorize principal, lease, write permission, frozen baseCommit, AND project repo/generation BEFORE writing bytes to disk!
+      let wipJob: ReturnType<typeof assertWorkerWipUploadAuthorized>;
+      try {
+        wipJob = assertWorkerWipUploadAuthorized(hub.hubDb, {
+          jobId,
+          workerId: boundWorker.id,
+          principalId: principal.id,
+          leaseId,
+          baseCommit,
+          headCommit,
+        });
+        if (wipJob.payload.standaloneManual !== true) {
+          assertRegisteredProjectRepoIdentity(hub.hubDb, wipJob.projectId, {
+            requireInitializedDb: true,
+          });
+          if (wipJob.writebackAttemptGeneration == null) {
+            throw new Error(
+              'WRITEBACK_STALE_GENERATION: 项目绑定任务缺少冻结节点代次，拒绝上传 WIP 快照。',
+            );
+          }
+          const wipProjApi = await hub.getProjectApi(wipJob.projectId);
+          const nodeRow = wipProjApi.db
+            .prepare('select attempt_generation from nodes where id = ? and run_id = ?')
+            .get(wipJob.nodeId, wipJob.runId) as { attempt_generation: number } | undefined;
+          if (!nodeRow || Number(nodeRow.attempt_generation) !== wipJob.writebackAttemptGeneration) {
+            throw new Error(
+              `WRITEBACK_STALE_GENERATION: 项目节点 '${wipJob.nodeId}' 代次已变化，拒绝上传过期 WIP 快照。`,
+            );
+          }
+        }
+      } catch (wipAuthErr) {
+        const msg = wipAuthErr instanceof Error ? wipAuthErr.message : String(wipAuthErr);
+        if (msg.startsWith('WRITEBACK_')) {
+          const auditJob = getWorkerJob(hub.hubDb, jobId);
+          appendHubAuditEvent(hub.hubDb, {
+            type: 'hub.worker.writeback_rejected',
+            principalId: principal.id,
+            principalKind: 'worker',
+            projectId: auditJob?.projectId ?? null,
+            surface: 'worker',
+            payload: {
+              jobId,
+              runId: auditJob?.runId ?? null,
+              nodeId: auditJob?.nodeId ?? null,
+              attempt: auditJob?.attempt ?? null,
+              stage: 'wip_upload',
+              reason: redactSecrets(msg).content.slice(0, 300),
+            },
+          });
+        }
+        throw wipAuthErr;
+      }
+      const b64 = typeof body.base64 === 'string' ? body.base64 : '';
+      const rawBuf = Buffer.from(b64, 'base64');
+      const stored = storeWorkerArtifactBytes({
+        userHome: hub.userHome,
+        jobId,
+        filename: String(body.filename ?? 'wip.bundle'),
+        content: rawBuf,
+      });
+      try {
+        const artifact = recordWorkerWipArtifact(hub.hubDb, {
+          jobId,
+          workerId: boundWorker.id,
+          principalId: principal.id,
+          leaseId,
+          filename: stored.filename,
+          sha256: stored.sha256,
+          sizeBytes: stored.sizeBytes,
+          storagePath: stored.storagePath,
+          baseCommit,
+          headCommit,
+        });
+        writeJson(response, 200, { artifact });
+      } catch (wipErr) {
+        try {
+          unlinkSync(stored.storagePath);
+        } catch {
+          // ignore
+        }
+        throw wipErr;
+      }
       return;
     }
 
@@ -1673,10 +1984,14 @@ async function handleWorkerHttpRoute(input: {
         });
         return;
       }
-      const proj = getHubProject(hub.hubDb, job.projectId);
-      if (!proj?.repoPath || !isGitRepoDir(proj.repoPath)) {
-        writeJson(response, 404, {
-          error: { code: 'NOT_FOUND', message: '该项目未绑定可用的 Git 仓库，无法生成 Bundle。' },
+      let verifiedRepoPath: string;
+      try {
+        verifiedRepoPath = assertRegisteredProjectRepoIdentity(hub.hubDb, job.projectId).repoPath;
+      } catch (repoErr) {
+        const msg = repoErr instanceof Error ? repoErr.message : String(repoErr);
+        const status = msg.startsWith('PROJECT_NOT_FOUND') ? 404 : 409;
+        writeJson(response, status, {
+          error: { code: status === 404 ? 'NOT_FOUND' : 'CONFLICT', message: msg },
         });
         return;
       }
@@ -1688,7 +2003,7 @@ async function handleWorkerHttpRoute(input: {
       try {
         const outBundle = join(tmpDir, 'context.bundle');
         const created = createGitBundleForRef({
-          repoPath: proj.repoPath,
+          repoPath: verifiedRepoPath,
           ref,
           outBundlePath: outBundle,
         });
@@ -1776,6 +2091,29 @@ async function handleWorkerHttpRoute(input: {
           : undefined;
       let handoffCommitted = false;
 
+      const safeSettleBudget = async (
+        targetJob: NonNullable<ReturnType<typeof getWorkerJob>>,
+        status: 'completed' | 'failed',
+      ) => {
+        try {
+          await hub.settleRemoteBudgetOnComplete(targetJob, resultObj, status);
+        } catch (settleErr) {
+          appendHubAuditEvent(hub.hubDb, {
+            type: 'hub.worker.budget_settlement_failed',
+            principalId: principal.id,
+            principalKind: 'worker',
+            projectId: targetJob.projectId,
+            payload: {
+              jobId: targetJob.id,
+              runId: targetJob.runId,
+              attempt: targetJob.attempt,
+              status,
+              error: settleErr instanceof Error ? settleErr.message : String(settleErr),
+            },
+          });
+        }
+      };
+
       if (body.status === 'completed') {
         // P1-03 + P1-10 + P1-11: Verify running lease, validate artifactIds for ALL job kinds
         // (both `node_exec` and `handoff_claim`!), and submit P1-A handoff BEFORE finalizing `completed`!
@@ -1791,12 +2129,80 @@ async function handleWorkerHttpRoute(input: {
           });
           return;
         }
+        // Validate explicit completion usage pricing identity (format AND reservation match!) BEFORE Fact 1 / handoff / complete!
+        if (resultObj.usage !== undefined) {
+          const usageCheck = checkCompletionUsagePricingMismatch(runningJob, resultObj.usage);
+          if (!usageCheck.ok) {
+            writeJson(response, 422, {
+              error: {
+                code: 'UNPROCESSABLE_ENTITY',
+                message: usageCheck.message,
+              },
+            });
+            return;
+          }
+        }
+        // If caller explicitly supplied `inlineDescriptor`, verify it strictly against final persisted `inline` UTF-8 bytes!
+        if (resultObj.inlineDescriptor !== undefined) {
+          if (
+            resultObj.inlineDescriptor === null ||
+            typeof resultObj.inlineDescriptor !== 'object' ||
+            Array.isArray(resultObj.inlineDescriptor)
+          ) {
+            throw new Error('ARTIFACT_DESCRIPTOR_MISMATCH: inlineDescriptor 必须为合法对象，已拒收。');
+          }
+          // Strictly distinguish explicit empty `documentContent: ''` from omitted `documentContent: undefined`!
+          const rawInlineText =
+            typeof resultObj.documentContent === 'string'
+              ? resultObj.documentContent
+              : resultObj.summary;
+          const redactedInlineText = redactSecrets(rawInlineText).content;
+          const actualInlineDesc = describeArtifactBytes(
+            'inline',
+            Buffer.from(redactedInlineText, 'utf8'),
+            { type: 'inline' },
+          );
+          assertArtifactDescriptorMatches(
+            resultObj.inlineDescriptor as Partial<ArtifactDescriptor>,
+            actualInlineDesc,
+          );
+        }
         // Validate artifactIds ownership, size, SHA-256 & limits for BOTH `node_exec` AND `handoff_claim`!
         verifyWorkerJobArtifactRefs(hub.hubDb, runningJob, resultObj.artifactIds);
 
+        // Unified Layer B writeback landing for writable jobs (both node_exec & handoff_claim)
+        // or reject forbidden writeback on read-only jobs!
+        if (runningJob.writebackRequired || resultObj.writeback !== undefined) {
+          const landedRes = await hub.landWorkerWritebackAndComplete({
+            job: runningJob,
+            workerId: boundWorker.id,
+            principalId: principal.id,
+            leaseId,
+            result: resultObj,
+          });
+          await safeSettleBudget(landedRes.job, 'completed');
+          writeJson(response, 200, {
+            job: toPublicWorkerJobView(landedRes.job),
+            ...(landedRes.reconciled ? { reconciled: true } : {}),
+          });
+          return;
+        }
+
         if (runningJob.jobKind === 'handoff_claim') {
-          // P1-10: Persist cross-DB commit intent (commitKey + pending state + redacted result) & extend lease
-          // atomically BEFORE calling P1-A so crashes mid-commit reconcile cleanly!
+          // Pre-validate summary, documentContent, and evidence sizes BEFORE persisting pending commit intent!
+          const preEv = verifyWorkerJobArtifactRefs(hub.hubDb, runningJob, resultObj.artifactIds)
+            .filter(({ record }) => record.kind !== 'git_bundle');
+          prevalidateHandoffSubmission({
+            summary: typeof resultObj.summary === 'string' ? resultObj.summary : '',
+            documentContent:
+              typeof resultObj.documentContent === 'string' ? resultObj.documentContent : undefined,
+            evidenceBuffers: preEv.map(({ record, bytes }) => ({
+              title: record.filename,
+              filename: record.filename,
+              buffer: bytes,
+            })),
+          });
+          // Persist cross-DB commit intent (commitKey + pending state + exact prevalidated result) & extend lease!
           const { job: pendingJob, commitKey } = markWorkerJobHandoffCommitPending(hub.hubDb, {
             jobId,
             workerId: boundWorker.id,
@@ -1806,13 +2212,19 @@ async function handleWorkerHttpRoute(input: {
             leaseTtlMs: 30_000,
           });
           try {
-            await hub.submitWorkerHandoffBeforeComplete(pendingJob, resultObj, commitKey);
+            // Submit ONLY the exact frozen normalized payload from `pendingJob.handoffCommitResultJson`
+            // (NEVER merge raw `resultObj`!) so initial submission and crash-recovery replay are 100% byte-identical!
+            const frozenHandoffRes: Record<string, unknown> = pendingJob.handoffCommitResultJson
+              ? (JSON.parse(pendingJob.handoffCommitResultJson) as Record<string, unknown>)
+              : {};
+            await hub.submitWorkerHandoffBeforeComplete(pendingJob, frozenHandoffRes, commitKey);
             handoffCommitted = true;
           } catch (handoffErr) {
             // Check if P1-A actually committed (status === 'completed' + matching idempotencyKey)
             // before a post-commit error occurred — if so, reconcile to `completed`!
             const rec = await hub.reconcileWorkerJobHandoff(pendingJob);
             if (rec.outcome === 'committed') {
+              await safeSettleBudget(rec.job, 'completed');
               writeJson(response, 200, { job: toPublicWorkerJobView(rec.job), reconciled: true });
               return;
             }
@@ -1831,6 +2243,7 @@ async function handleWorkerHttpRoute(input: {
               status: 'failed',
               errorMessage: `P1-A 交接校验拒绝: ${reason}`,
             });
+            await safeSettleBudget(failedJob, 'failed');
             writeJson(response, 422, {
               error: { code: 'HANDOFF_REJECTED', message: reason },
               job: toPublicWorkerJobView(failedJob),
@@ -1859,6 +2272,7 @@ async function handleWorkerHttpRoute(input: {
         errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage : undefined,
         allowHandoffCommitted: handoffCommitted,
       });
+      await safeSettleBudget(completed, body.status);
       writeJson(response, 200, { job: toPublicWorkerJobView(completed) });
       return;
     }
@@ -1875,16 +2289,42 @@ async function handleWorkerHttpRoute(input: {
               ? 404
               : err.code === 'CONFLICT'
                 ? 409
-                : 400;
+                : err.code === 'UNPROCESSABLE_ENTITY'
+                  ? 422
+                  : 400;
       writeJson(response, status, { error: { code: err.code, message: err.message } });
       return;
     }
     const msg = err instanceof Error ? err.message : String(err);
-    const status =
-      msg.startsWith('WORKER_LEASE_LOST') ||
-      msg.startsWith('WORKER_LEASE_ALREADY_STARTED') ||
-      msg.startsWith('WORKER_ENROLL_USED')
-        ? 409
+    if (msg.startsWith('WORKER_JOB_CANCELLED')) {
+      writeJson(response, 409, {
+        error: { code: 'CONFLICT', message: msg },
+        cancelRequested: true,
+      });
+      return;
+    }
+    const isUnprocessable =
+      msg.startsWith('WRITEBACK_') ||
+      msg.startsWith('BUDGET_INVALID_IDENTITY') ||
+      msg.startsWith('BUDGET_RESERVATION_MISMATCH') ||
+      msg.startsWith('HANDOFF_SECRET_DETECTED') ||
+      msg.startsWith('EVIDENCE_TOO_LARGE') ||
+      msg.startsWith('EVIDENCE_TOTAL_EXCEEDED') ||
+      msg.startsWith('ARTIFACT_INTEGRITY_FAILED') ||
+      msg.startsWith('ARTIFACT_DESCRIPTOR_MISMATCH');
+    const isConflict =
+      !isUnprocessable &&
+      (msg.startsWith('WORKER_LEASE_LOST') ||
+        msg.startsWith('WORKER_LEASE_ALREADY_STARTED') ||
+        msg.startsWith('WORKER_ENROLL_USED') ||
+        msg.startsWith('WORKER_JOB_COMMIT_PENDING') ||
+        msg.startsWith('WORKER_PIN_BLOCKED') ||
+        msg.startsWith('RUN_BUDGET_EXCEEDED') ||
+        msg.startsWith('PROJECT_REPO_MISMATCH'));
+    const status = isConflict
+      ? 409
+      : isUnprocessable
+        ? 422
         : msg.startsWith('FORBIDDEN:')
           ? 403
           : msg.startsWith('WORKER_')
@@ -1895,11 +2335,13 @@ async function handleWorkerHttpRoute(input: {
         code:
           status === 409
             ? 'CONFLICT'
-            : status === 403
-              ? 'FORBIDDEN'
-              : status === 400
-                ? 'BAD_REQUEST'
-                : 'INTERNAL_ERROR',
+            : status === 422
+              ? 'UNPROCESSABLE_ENTITY'
+              : status === 403
+                ? 'FORBIDDEN'
+                : status === 400
+                  ? 'BAD_REQUEST'
+                  : 'INTERNAL_ERROR',
         message: msg,
       },
     });

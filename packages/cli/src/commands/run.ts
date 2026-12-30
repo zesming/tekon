@@ -21,6 +21,8 @@ import {
   type RunAdmissionEnvelope,
   readTekonConfig,
   resolveDefaultAgent,
+  runBudgetLimitsSchema,
+  setRunBudgetLimits,
   DEFAULT_WORKFLOW_TEMPLATE_ID,
 } from '@tekon/core';
 
@@ -70,6 +72,11 @@ export async function commandRun(argv: string[], io: CliIO): Promise<number> {
       'timeout-ms': { type: 'string' },
       'no-progress-timeout-ms': { type: 'string' },
       'progress-heartbeat-ms': { type: 'string' },
+      'max-tokens': { type: 'string' },
+      'max-cost-usd': { type: 'string' },
+      'max-attempts': { type: 'string' },
+      'max-reassignments': { type: 'string' },
+      'max-parallel-fanout': { type: 'string' },
     },
     allowPositionals: true,
   });
@@ -164,6 +171,31 @@ export async function commandRun(argv: string[], io: CliIO): Promise<number> {
     ? 'goal'
     : (args.values.template ?? DEFAULT_WORKFLOW_TEMPLATE_ID);
   const runtime = providerRuntimeFromCliOptions(args.values);
+  const parseOptionalPositiveNumber = (raw: string | undefined, flag: string, integer: boolean) => {
+    if (raw === undefined) return undefined;
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0 || (integer && !Number.isInteger(n))) {
+      throw new Error(`INVALID_BUDGET_FLAG: ${flag} 必须为正${integer ? '整数' : '数'}。`);
+    }
+    return n;
+  };
+  const rawBudget = {
+    maxTokens: parseOptionalPositiveNumber(args.values['max-tokens'], '--max-tokens', true),
+    maxCostUsd: parseOptionalPositiveNumber(args.values['max-cost-usd'], '--max-cost-usd', false),
+    maxAttempts: parseOptionalPositiveNumber(args.values['max-attempts'], '--max-attempts', true),
+    maxReassignments: parseOptionalPositiveNumber(
+      args.values['max-reassignments'],
+      '--max-reassignments',
+      true,
+    ),
+    maxParallelFanout: parseOptionalPositiveNumber(
+      args.values['max-parallel-fanout'],
+      '--max-parallel-fanout',
+      true,
+    ),
+  };
+  const hasExplicitBudget = Object.values(rawBudget).some((v) => v !== undefined);
+  const cliBudget = hasExplicitBudget ? runBudgetLimitsSchema.parse(rawBudget) : undefined;
   const demandIntent = suppliedDemandFile
     ? {
         kind: 'draft-reference',
@@ -188,6 +220,7 @@ export async function commandRun(argv: string[], io: CliIO): Promise<number> {
       args.values['acknowledge-unrestricted-network'],
     ),
     runtime,
+    ...(cliBudget ? { budget: cliBudget } : {}),
   };
 
   return withCliSessionContext(repoPath, io, async (ctx) => {
@@ -234,6 +267,7 @@ export async function commandRun(argv: string[], io: CliIO): Promise<number> {
           agent,
           profile: 'cli',
           allowDirtyBase,
+          ...(cliBudget ? { budget: cliBudget as Record<string, number> } : {}),
           timeoutMs: runtime?.timeoutMs,
           noProgressTimeoutMs: runtime?.noProgressTimeoutMs,
           progressHeartbeatMs: runtime?.progressHeartbeatMs,
@@ -249,6 +283,7 @@ export async function commandRun(argv: string[], io: CliIO): Promise<number> {
           templateName: effectiveTemplateName,
           ...(isGoal ? {} : { workflowSpec: template }),
           planDigest: runPlan.digest,
+          ...(cliBudget ? { budgetJson: JSON.stringify(cliBudget) } : {}),
           engine: {
             agent,
             allowDirtyBase,

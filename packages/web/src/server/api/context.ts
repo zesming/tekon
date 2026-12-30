@@ -612,5 +612,7 @@ export interface ApiCaller {
    */
   sessions: SessionEventStore;
   bus: SessionEventBus;
+  db: TekonDatabase;
+  projectRoot: string;
   close(): Promise<void>;
 }

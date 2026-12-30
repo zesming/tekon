@@ -340,6 +340,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
       hasGui: true,
       computerUse: true,
       labels: ['ios'],
+      protocolFeatures: ['writeback_v1', 'progress_v1', 'wip_v1'],
     };
     const creds = await enrollWorkerWithHub({
       hubUrl: server.url,
@@ -471,9 +472,9 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
 
     // Verify BOTH Worker job completed AND real Tekon workflow run progressed to `passed`!
     const completedAutoJob = server.hub.hubDb
-      .prepare('select status from hub_worker_jobs where id = ?')
-      .get(String(autoJob!.id)) as { status: string };
-    expect(completedAutoJob.status).toBe('completed');
+      .prepare('select status, error_message from hub_worker_jobs where id = ?')
+      .get(String(autoJob!.id)) as { status: string; error_message: string | null };
+    expect(completedAutoJob.status, completedAutoJob.error_message ?? '').toBe('completed');
 
     let extTaskStatus = '';
     for (let i = 0; i < 30; i += 1) {

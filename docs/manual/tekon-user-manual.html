@@ -1,74 +1,74 @@
 <!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="source-md" content="tekon-user-manual.md"/><meta name="source-sha256" content="cd2112c3388ce95bff8e91b42612278faa56678383ed31a79bd8527730b705bb"/><title>天工（Tekon）用户使用手册</title><style>body{margin:0;background:#f5f4ef;color:#202b33;font:17px/1.8 system-ui,-apple-system,"PingFang SC","Noto Sans CJK SC",sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px 80px}h1,h2,h3,h4{line-height:1.35}h1{border-bottom:3px solid #26756d;padding-bottom:18px}h2{margin-top:2.2em}a{color:#17635c;overflow-wrap:anywhere}code{background:#e8eae4;padding:2px 5px;border-radius:4px;font-size:.88em;overflow-wrap:anywhere}pre{overflow:auto;padding:16px;background:#e8eae4;border-radius:8px;line-height:1.55}pre code{background:none;padding:0}table{border-collapse:collapse;display:block;overflow:auto;margin:16px 0;font-size:15px;line-height:1.65}td,th{border:1px solid #bdc9c4;padding:10px 12px;text-align:left;vertical-align:top;min-width:100px}th{background:#e9f1ee}blockquote{border-left:4px solid #26756d;margin:20px 0;padding:4px 20px;color:#465b57}hr{border:0;border-top:1px solid #bdc9c4;margin:28px 0}ul,ol{padding-left:24px}li{margin:6px 0}footer{margin-top:48px;padding-top:16px;border-top:1px solid #bdc9c4;font-size:13px;color:#5c6b70;overflow-wrap:anywhere}@media(max-width:480px){main{padding:24px 16px}body{font-size:16px}}@media print{body{background:white}main{max-width:none;padding:0}}</style></head><body><main><h1 id="天工tekon用户使用手册">天工（Tekon）用户使用手册</h1>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="source-md" content="tekon-user-manual.md"/><meta name="source-sha256" content="bbd9287e209fe6d68fa9ac31d6db4d6d0dc15c926d4994a4da6020977348d89e"/><title>天工（Tekon）用户使用手册</title><style>body{margin:0;background:#f5f4ef;color:#202b33;font:17px/1.8 system-ui,-apple-system,"Noto Sans CJK SC",sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px 80px}h1,h2,h3{line-height:1.35}h1{border-bottom:3px solid #26756d;padding-bottom:20px}h2{margin-top:2.4em}a{color:#17635c;overflow-wrap:anywhere}code{background:#e8eae4;padding:2px 5px;border-radius:4px;font-size:.88em;overflow-wrap:anywhere}pre{overflow:auto;padding:16px;background:#e8eae4;border-radius:8px}pre code{background:none;padding:0}table{border-collapse:collapse;display:block;overflow:auto;margin:16px 0}td,th{border:1px solid #bdc9c4;padding:10px;text-align:left;min-width:100px}th{background:#e9f1ee}blockquote{border-left:4px solid #26756d;margin:24px 0;padding:0 20px;color:#465b57}footer{margin-top:48px;padding-top:16px;border-top:1px solid #bdc9c4;font-size:13px;color:#5c6b70;overflow-wrap:anywhere}@media(max-width:480px){main{padding:24px 16px}body{font-size:16px}}@media print{body{background:white}main{max-width:none;padding:0}}</style></head><body><main><h1>天工（Tekon）用户使用手册</h1>
 <p>适用版本：<strong>v0.43.0</strong>（当前版本以根 <code>package.json</code> 为准）。固定入口：<a href="../README.md">文档总索引</a> · <a href="../product/tekon-current-product-scope.md">产品范围</a> · <a href="../technical/tekon-runtime-contract.md">运行时合同</a> · <a href="../design/tekon-run-control-design.md">运行控制设计</a> · <a href="#13-多-agent-工作台与部署指南">部署指南</a>。在目标项目根目录执行示例命令；跨仓库操作时追加 <code>--repo /path/to/project</code>。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。</p>
-<h2 id="1-天工是什么">1. 天工是什么</h2>
+<h2>1. 天工是什么</h2>
 <p>天工（Tekon）是本地 Agent workflow 框架。它把研发需求拆成角色任务，在隔离 worktree 中执行，运行验证关卡（Gate），并集中保存产物、日志、审批和交付证据。</p>
 <p>你可以通过 CLI 或 Web 发起任务、查看进展、处理审批，最后准备可人工审阅的 PR 材料。push 和创建 PR 需要当次人工批准；合入、上线、权限扩大及生产变更仍由人控制。</p>
 <p>当前支持 <code>codex</code>、<code>claude-code</code>、<code>agy</code>（Antigravity Desktop CLI）、<code>mock</code>，以及 experimental 的 <code>dsh-headless</code>。DSH 必须显式选用，仅支持 Goal，联网不受限；使用前见 §5.7。</p>
-<h2 id="2-天工解决什么问题">2. 天工解决什么问题</h2>
-<h3 id="21-需求进入研发前不清楚">2.1 需求进入研发前不清楚</h3>
+<h2>2. 天工解决什么问题</h2>
+<h3>2.1 需求进入研发前不清楚</h3>
 <p><code>draft shape</code> 把一句需求整理成需求卡：标题、正文、推荐模板、风险、非目标、开放问题和验收标准。先审阅并批准需求卡，再执行；需要终端交互澄清时使用 <code>draft new &quot;需求文本&quot;</code>。</p>
-<h3 id="22-不知道该选什么-workflow">2.2 不知道该选什么 workflow</h3>
+<h3>2.2 不知道该选什么 workflow</h3>
 <p><code>workflow select</code> 推荐模板并给出理由，<code>eval workflow-selection</code> 评估选择是否合适。</p>
 <table><thead><tr><th>模板</th><th>用途</th></tr></thead><tbody><tr><td><code>lightweight-delivery</code></td><td><strong>运行缺省默认</strong>。轻量 plan→实现→人工确认三步：PM 出需求卡、RD 实现、Reviewer 人工把关，驳回回到 RD 返工。适合大多数小改动，不内置 QA/PMO 全链路</td></tr><tr><td><code>standard-feature</code></td><td>标准功能</td></tr><tr><td><code>bugfix</code></td><td>缺陷修复</td></tr><tr><td><code>test-improvement</code></td><td>补充测试</td></tr><tr><td><code>docs-update</code></td><td>更新文档</td></tr><tr><td><code>plan-only</code></td><td>只做方案</td></tr><tr><td><code>standard-delivery</code></td><td>完整交付治理：PM、RD、QA、Reviewer、PMO，含独立评审、验收证据和 QA 签署。需要完整评审/QA 全链路时显式选择</td></tr></tbody></table>
 <p>不传 <code>--template</code> 时，<code>run</code> 使用轻量默认 <code>lightweight-delivery</code>；<code>standard-delivery</code> 改为在模板列表中显式选择。模板生效优先级为：显式 <code>--template</code> &gt; 已塑形需求卡的 <code>recommendedTemplate</code> &gt; 缺省默认 <code>lightweight-delivery</code>。注意 <code>workflow select</code> 只给出推荐与理由，本身不改变运行默认值。</p>
-<h3 id="23-agent-输出不可审阅">2.3 Agent 输出不可审阅</h3>
+<h3>2.3 Agent 输出不可审阅</h3>
 <p><code>review</code> 和 Web 把失败检查、影响文件、diff、产物正文、Gate 日志、审批及 PR 包集中展示。先看失败原因，再沿证据入口核对实际结果。</p>
-<h3 id="24-远端副作用需要人控制">2.4 远端副作用需要人控制</h3>
+<h3>2.4 远端副作用需要人控制</h3>
 <table><thead><tr><th>命令</th><th>实际作用</th></tr></thead><tbody><tr><td><code>delivery dry-run</code></td><td>查看交付计划</td></tr><tr><td><code>delivery prepare</code></td><td>生成本地 PR 包</td></tr><tr><td><code>delivery create-pr --approve-human</code></td><td>人工批准后 push 分支并创建 PR</td></tr><tr><td><code>delivery ci-status</code> / <code>ci-watch</code></td><td>只读查询远端 checks，写回本地证据</td></tr></tbody></table>
 <p>查询 CI 不会重跑 CI、合入或上线。</p>
-<h3 id="25-需要判断一次-run-是否真的可交付">2.5 需要判断一次 run 是否真的可交付</h3>
+<h3>2.5 需要判断一次 run 是否真的可交付</h3>
 <p><code>eval readiness</code> 检查单次运行的交付证据；<code>eval work-usability</code> 检查真实工作样本集。</p>
 <p>完整 readiness 要求本地 PR 包、真实 PR 和远端 CI 均有证据。因此，本地 workflow 通过后仍可能 <code>ready=false</code>。mock 通过也不能证明真实 Provider 可用。</p>
-<h2 id="3-核心用户场景">3. 核心用户场景</h2>
+<h2>3. 核心用户场景</h2>
 <p>以下是推荐路径。查看状态和证据不会推进远端交付；审批前应先完成审阅。</p>
-<h3 id="场景-a我有一个小功能希望推进到可审-pr">场景 A：我有一个小功能，希望推进到可审 PR</h3>
+<h3>场景 A：我有一个小功能，希望推进到可审 PR</h3>
 <p>适合可回滚、影响范围明确的小功能。</p>
 <ol><li><code>tekon init</code>，然后运行 <code>tekon workflow preflight</code>。</li><li><code>tekon draft shape &quot;需求文本&quot;</code>，人工核对需求卡。</li><li><code>tekon draft approve</code>，再 <code>tekon run</code>。</li><li><code>tekon status</code>、<code>tekon review</code>，处理失败和待审批项。</li><li><code>tekon delivery prepare</code>，人工审阅 PR 包与 diff。</li><li>明确批准后执行 <code>tekon delivery create-pr --approve-human</code>。</li><li><code>tekon delivery ci-status</code>，再用 <code>tekon eval readiness</code> 检查交付证据。</li></ol>
-<h3 id="场景-b我只想修一个-bug但需要人工确认风险">场景 B：我只想修一个 bug，但需要人工确认风险</h3>
+<h3>场景 B：我只想修一个 bug，但需要人工确认风险</h3>
 <p>使用 <code>tekon run &quot;缺陷与复现步骤&quot; --template bugfix</code>。遇到 human gate：</p>
 <ol><li><code>tekon approval summary</code> 查看风险、命令和证据。</li><li><code>tekon eval approval-summary</code> 检查摘要完整性。</li><li>人工决定后执行 <code>tekon resume --approve-human</code> 或 <code>tekon approval reject</code>。</li></ol>
 <p><code>bugfix</code> 不等于完整交付治理：它在模板里声明的交付要求只含 build/lint/test、安全扫描与 QA 签署，不含独立评审等治理门禁。运行通过、证据满足自身声明后即可 <code>delivery prepare</code>；裁决依据是冻结计划中的模板声明，而不是模板名称。</p>
-<h3 id="场景-c我只想补测试">场景 C：我只想补测试</h3>
+<h3>场景 C：我只想补测试</h3>
 <pre><code>tekon workflow select &quot;补齐 CLI 失败路径的测试&quot;
 tekon run &quot;补齐 CLI 失败路径的测试&quot; --template test-improvement
 tekon review</code></pre>
 <p>核对新增断言、实际测试日志和覆盖缺口，不只看测试数量。</p>
-<h3 id="场景-d我只想写文档或方案">场景 D：我只想写文档或方案</h3>
+<h3>场景 D：我只想写文档或方案</h3>
 <p>选择 <code>docs-update</code> 更新文档，或 <code>plan-only</code> 生成方案。需要完整角色链路及交付证据时才选 <code>standard-delivery</code>。</p>
 <p>当前完整治理适合 Tekon 自身 dogfooding 和低风险种子任务，不能据此承诺生产级治理。</p>
-<h3 id="场景-e我要判断天工是否已经能用于真实工作">场景 E：我要判断天工是否已经能用于真实工作</h3>
+<h3>场景 E：我要判断天工是否已经能用于真实工作</h3>
 <p>选择 2–3 个低风险真实仓库，准备约 10 个真实或历史需求。每次运行后用 <code>eval work-usability record</code> 记录样本，再用 <code>eval work-usability --samples</code> 汇总评估。</p>
 <p>正式验收时，把 Markdown/HTML 报告保存到 <code>docs/reviews/</code>，注明真实 Provider、失败与恢复、人工介入和未覆盖范围。</p>
-<h2 id="4-quick-start">4. Quick Start</h2>
+<h2>4. Quick Start</h2>
 <p>先安装，再进入目标 Git 仓库。首次试用建议选范围明确、可回滚的任务。</p>
-<h3 id="41-安装">4.1 安装</h3>
+<h3>4.1 安装</h3>
 <p>前置依赖：<code>git</code>、<code>npm</code>，以及 Node <code>^20.19.0 || &gt;=22.12.0</code>。</p>
 <pre><code>curl -fsSL https://raw.githubusercontent.com/zesming/tekon/main/scripts/install.sh | bash</code></pre>
 <p>脚本会克隆仓库、安装依赖并构建。按完成提示设置 PATH，再重新加载对应 shell 配置。</p>
 <p>自定义安装目录或分支时，环境变量应传给执行脚本的 <code>bash</code>：</p>
 <pre><code>curl -fsSL https://raw.githubusercontent.com/zesming/tekon/main/scripts/install.sh | TEKON_HOME=/opt/tekon TEKON_VERSION=main bash</code></pre>
 <p>CI 验证 Node <code>20.19.0</code>、<code>22.12.0</code>，并跟踪 <code>24.x</code>；此验证范围不代表其他或未来 major 已获生产验证。DSH 另有更高 Node 要求，见 §5.7。</p>
-<h3 id="411-更新">4.1.1 更新</h3>
+<h3>4.1.1 更新</h3>
 <pre><code>tekon update</code></pre>
 <p>拉取代码、安装依赖并重新构建；完成后显示版本结果。</p>
-<h3 id="42-初始化目标仓库">4.2 初始化目标仓库</h3>
+<h3>4.2 初始化目标仓库</h3>
 <pre><code>tekon init</code></pre>
 <p>生成 <code>.tekon/</code> 配置、仓库检查配置、运行目录和 Web 会话令牌。在 git 仓库里，<code>init</code> 会把 <code>.tekon/</code> 写入本仓库的 <code>.git/info/exclude</code>（已被忽略时不写），不改你的 <code>.gitignore</code>，避免误提交令牌和数据库。</p>
 <p><code>init</code> 把 PATH 里第一个找到的 Provider 写成默认值，按 <code>claude</code>、<code>codex</code> 的顺序；两个都没有时写 <code>claude-code</code>，并提示运行 <code>tekon doctor</code>。随后检查运行前提：</p>
 <pre><code>tekon doctor</code></pre>
 <p>它列出每个 Provider 是否安装、以什么方式认证，以及默认 workflow 的检查命令是否齐全，只报告不修改，详见 §6.1.1。</p>
-<h3 id="43-检查目标仓库命令画像">4.3 检查目标仓库命令画像</h3>
+<h3>4.3 检查目标仓库命令画像</h3>
 <pre><code>tekon workflow preflight</code></pre>
 <table><thead><tr><th>状态</th><th>含义</th></tr></thead><tbody><tr><td><code>resolved</code></td><td>已解析检查命令且通过命令策略裁决，预检与运行期使用同一判定</td></tr><tr><td><code>rejected</code></td><td>命令已解析但被命令策略拒绝（如 shell 元字符、网络命令、危险删除），原因见 <code>rejection=</code> 字段</td></tr><tr><td><code>missing</code></td><td>命令执行型 Gate（build/test/lint/e2e-pass）缺少命令，需补充仓库配置；新运行受理时此状态会直接阻断并给出修改示例</td></tr><tr><td><code>not-applicable</code></td><td>已显式声明不适用</td></tr><tr><td><code>not-command-gate</code></td><td>语义 Gate（human/schema/independent-review 等），运行期不执行外部命令；即使携带 <code>commandRef</code> 或内联命令也按此状态显示，引用是惰性的，不会报 missing 或被命令策略拒绝</td></tr></tbody></table>
 <p>检查 <code>suggestedCommand</code>，确认后写入 <code>.tekon/repo-profile.yaml</code>，再运行预检。</p>
-<h3 id="44-塑形需求">4.4 塑形需求</h3>
+<h3>4.4 塑形需求</h3>
 <pre><code>tekon draft shape &quot;给 Web dashboard 增加审批摘要展示，要求 e2e 通过&quot;</code></pre>
 <p>读取输出的 <code>reviewPath</code> 审阅稿，核对范围和验收标准后批准：</p>
 <pre><code>tekon draft approve
 tekon eval demand-shape</code></pre>
 <p>评估可以辅助审阅，但不会代替人工批准。</p>
-<h3 id="45-发起运行">4.5 发起运行</h3>
+<h3>4.5 发起运行</h3>
 <pre><code>tekon run</code></pre>
 <p>没有需求文本时读取最近一张需求卡；该卡未批准会报错，不会自动改用更早的卡片。默认模板为轻量 <code>lightweight-delivery</code>（plan→实现→人工确认）；若需求卡带 <code>recommendedTemplate</code> 则采用它，显式 <code>--template</code> 优先级最高，需要完整 QA/PMO 治理时显式 <code>--template standard-delivery</code>。Provider 优先取 <code>--agent</code>，其次是项目 <code>defaultAgent</code>，未配置时为 <code>claude-code</code>。</p>
 <p>启动前会检查 Provider：命令不在 PATH 里时直接拒绝，不创建运行，并说明下一步；没检测到登录只在 stderr 提示，运行照常开始。stderr 还会写出认证方式和透传的环境变量名。只检查流程时可显式使用 mock：</p>
@@ -76,44 +76,44 @@ tekon eval demand-shape</code></pre>
 <p>保存启动时 stderr 打印的 <code>Request ID</code> 和受理后返回的 <code>runId</code>。超时或结果丢失时，保持原需求与参数，追加原 <code>--request-id</code> 重试，避免重复任务。受理与目录未就绪的处理见 §6.6。</p>
 <p>真实 Provider 默认总超时 1 小时、无输出或产物进展超时 15 分钟。长任务可调整：</p>
 <pre><code>tekon run --timeout-ms 7200000 --no-progress-timeout-ms 1200000 --progress-heartbeat-ms 30000</code></pre>
-<h3 id="46-查看结果">4.6 查看结果</h3>
+<h3>4.6 查看结果</h3>
 <pre><code>tekon status
 tekon review</code></pre>
 <p>核对 Gate、产物、diff 和待审批项。完整 PR/CI 证据写回前，readiness 保持 <code>ready=false</code> 可能是预期结果。</p>
-<h3 id="47-准备-pr-材料">4.7 准备 PR 材料</h3>
+<h3>4.7 准备 PR 材料</h3>
 <pre><code>tekon delivery prepare</code></pre>
 <p>能否 prepare 由<strong>冻结计划快照里的模板交付声明</strong>（<code>delivery:</code> 块）裁决，与模板名称解耦：</p>
 <ul><li>可交付模板（内置 5 个产代码模板）：<code>standard-delivery</code>、<code>standard-feature</code>、<code>bugfix</code>、<code>test-improvement</code>、<code>docs-update</code>。各模板按自身声明要求证据，例如 <code>bugfix</code> 只要求 build/lint/test 三道命令门禁（另有安全扫描与 QA 签署要求），<code>test-improvement</code> 的命令门禁额外包含 e2e，<code>docs-update</code> 的命令门禁只有 build/lint（同样另有安全扫描与 QA 签署要求）。</li><li>不可交付模板：<code>goal</code>、<code>plan-only</code>、<code>lightweight-delivery</code> 没有交付声明，即使运行完全通过也结构性不可交付，prepare 会被 <code>delivery-not-declared</code> 检查拦截；Web 的 Prepare 按钮同步禁用并显示原因。需要 PR 交付请换用可交付模板重新发起运行。</li><li>升级到声明式交付（v0.40.0）之前创建的旧运行没有带声明的冻结快照，同样按不可交付处理，需重新发起运行才能交付。</li></ul>
 <p>prepare 要求 workflow 通过、无待审批 Gate，且模板声明的命令门禁、治理门禁、安全扫描、验收证据与 QA 签署全部满足。不满足前置检查时不会生成 PR 包：Web Dry-Run 会逐项列出失败检查和中文原因，Prepare 按钮同步禁用；CLI 直接执行 prepare 被拦截时输出中文阻断原因与补救路径，也可在 <code>tekon run</code> 结束的交付指引中查看。</p>
 <p>prepare 完成后，CLI 输出与 Web Run 详情的「交付落点与下一步」卡片都会给出交付分支、基线、worktree、diff 概览、PR 包/body 文件路径与下一步命令；其中本地 <code>git merge tekon-delivery/&lt;runId&gt;</code> 合入提示仅在 CLI 输出（且交付分支真实存在时给出），Web 卡片只展示 tekon 命令与落点路径。</p>
-<h3 id="48-创建远端-pr">4.8 创建远端 PR</h3>
+<h3>4.8 创建远端 PR</h3>
 <p>审阅 PR 包、diff 和验证证据后，由人明确批准：</p>
 <pre><code>tekon delivery create-pr --approve-human</code></pre>
 <p>命令重新生成并校验 PR 包，然后 push 分支并调用 GitHub CLI 创建 PR。需要 <code>gh</code> 已认证、远端权限有效、主工作区除 <code>.tekon</code> 外无未提交改动。</p>
-<h3 id="49-查询远端-ci">4.9 查询远端 CI</h3>
+<h3>4.9 查询远端 CI</h3>
 <pre><code>tekon delivery ci-status</code></pre>
 <p>需要等待 checks 结束时：</p>
 <pre><code>tekon delivery ci-watch --max-attempts 20 --interval-ms 15000
 tekon eval readiness</code></pre>
-<h3 id="410-默认上下文规则">4.10 默认上下文规则</h3>
+<h3>4.10 默认上下文规则</h3>
 <table><thead><tr><th>对象</th><th>省略参数时的选择</th></tr></thead><tbody><tr><td>Repo</td><td>从当前目录向上找 <code>.tekon/config.yaml</code>，否则取当前 Git 根目录；<code>--repo</code> 优先</td></tr><tr><td>需求卡</td><td><code>draft shape</code> 写入 <code>.tekon/demands/</code>；批准、查看与评估默认取最近卡片</td></tr><tr><td>Run</td><td><code>run</code> 无文本和文件时要求最近卡片已批准；普通查看与交付命令默认取最近 Run</td></tr><tr><td>人工决策</td><td>审批相关命令定位待审批项；同一 Run 有多个 pending decision 时必须传 <code>--decision-id</code></td></tr></tbody></table>
 <p>最近需求卡已批准时，<code>draft approve</code> 不会自动找更早的未批准卡片；请用 <code>--shape</code> 指定。</p>
 <p>跨仓库或历史对象使用 <code>--repo</code>、<code>--run-id</code>、<code>--shape</code>、<code>--demand-file</code>、<code>--decision-id</code>。显式定位时，<code>review</code> 和 <code>approval summary</code> 会提供带身份的后续命令，复制前仍应核对目标。</p>
-<h2 id="5-核心概念">5. 核心概念</h2>
-<h3 id="51-repo">5.1 Repo</h3>
+<h2>5. 核心概念</h2>
+<h3>5.1 Repo</h3>
 <p>希望 Tekon 处理的目标仓库。它可以是 Tekon 自身，也可以是其他项目。</p>
-<h3 id="52-tekon">5.2 <code>.tekon/</code></h3>
+<h3>5.2 <code>.tekon/</code></h3>
 <p>目标仓库的运行态目录，保存配置、SQLite 数据库、worktree、需求卡、产物、日志和 Web 令牌。</p>
 <p>通常不提交。正式验收或发布依据应另存到可提交文档中，并排除凭证。</p>
-<h3 id="53-run">5.3 Run</h3>
+<h3>5.3 Run</h3>
 <p>一次 workflow 或 Goal 执行，以唯一 <code>runId</code> 标识。查看、审批、恢复和交付均围绕原 Run 进行。</p>
-<h3 id="54-workflow">5.4 Workflow</h3>
+<h3>5.4 Workflow</h3>
 <p>有顺序和依赖关系的角色节点集合。常用模板见 §2.2；<code>tekon workflow list</code> 查看目录，<code>tekon workflow show &lt;name&gt;</code> 查看模板。运行缺省默认是 <code>lightweight-delivery</code>（plan→实现→人工确认三阶段，人工门禁驳回经 <code>reworkTargetNodeId</code> 回到 RD 节点返工）；<code>standard-delivery</code> 等重治理模板需显式选择。</p>
-<h4 id="节点工作区模式workspace">节点工作区模式（workspace）</h4>
+<h4>节点工作区模式（workspace）</h4>
 <p>每个节点可声明 <code>workspace</code>，决定它在哪里执行、能否改源码：</p>
 <table><thead><tr><th>模式</th><th>执行位置</th><th>能否改源码</th><th>Git 要求</th></tr></thead><tbody><tr><td><code>worktree</code>（默认）</td><td>独立 git worktree</td><td>可以，改动经 commit/promote 进入交付分支</td><td>必须 Git 仓库</td></tr><tr><td><code>in-place</code></td><td>直接在仓库主工作区</td><td>可以，改动直接留在工作区</td><td>支持非 Git 目录</td></tr><tr><td><code>none</code></td><td>worktree（Git）或主工作区（非 Git）</td><td>禁止</td><td>两种目录均可</td></tr></tbody></table>
 <ul><li>默认 <code>worktree</code> 与历史行为完全一致；旧模板和旧运行数据自动按此模式处理。内置 Goal 模板显式声明 <code>workspace: none</code>，保留其只读语义。</li><li><code>none</code> 节点若改了源码，finalize 会报可恢复错误（<code>RECOVERABLE_LEASE_FAILURE</code>，审计事件 <code>worktree.lease.finalize.failed</code> 带改动路径与恢复指引），运行进入 <code>interrupted</code> 而非终态失败。回滚改动（或从提示的工作树路径取回后回滚）再 <code>tekon resume</code>，系统直接重试 finalize，不会重跑 agent。</li><li>非 Git 目录下 <code>none</code> 节点用文件快照判定源码改动：递归记录相对路径、内容 sha256、文件大小与权限位（chmod 可检测），忽略 <code>.git</code>、<code>.tekon</code>、<code>node_modules</code>。检测边界：空目录的增删、文件时间戳（mtime）变化不计为修改；租约创建与 finalize 各做一次全量哈希，大仓库会有额外 IO 成本。</li><li><code>in-place</code> 运行不产生 <code>tekon-delivery/&lt;runId&gt;</code> 交付分支，不能创建 PR；PR 交付会以 <code>DELIVERY_WORKSPACE_UNSUPPORTED</code> 前置拦截，请改用 <code>worktree</code> 模式。非 Git 目录下 autoFix repair、QA 交付 ref 同样不可用，需要这些能力请在 Git 仓库用 <code>worktree</code> 节点（误用会得到 <code>WORKSPACE_GIT_REQUIRED</code> 可读错误而非原始 git 报错）。</li><li>并发限制：<code>in-place</code> 节点直接改主工作区，作业锁按 run 隔离而非按目录，不要对同一仓库并行运行多个含 <code>in-place</code> 节点的 run，否则会相互覆盖文件。</li></ul>
-<h4 id="交付声明delivery-块">交付声明（delivery 块）</h4>
+<h4>交付声明（delivery 块）</h4>
 <p>模板作者通过顶层 <code>delivery:</code> 块声明该模板能否走向 PR 交付及所需证据；没有该块、或 <code>deliverable</code> 不为 <code>true</code> 的模板（含全部旧版自定义模板）结构性不可交付，需显式补声明后重新发起运行：</p>
 <pre><code>delivery:
   deliverable: true
@@ -127,18 +127,18 @@ tekon eval readiness</code></pre>
     acceptanceEvidence: true    # 可选</code></pre>
 <p>约束：声明的门禁类型必须在模板节点中实际配置，<code>tekon workflow validate</code> 与运行时归一化两条路径都会拒绝不存在的门；数组内类型不可重复；<code>deliverable: false</code> 不允许携带 <code>requirements</code>。三个布尔标志同样做静态交叉校验：<code>qaReleaseSignoff: true</code> 要求节点存在 <code>qa-signoff</code> 门、<code>securityScan: true</code> 要求存在 <code>security-scan</code> 门、<code>acceptanceEvidence: true</code> 要求存在 <code>ac-evidence</code> 门，否则 validate 期即以 <code>INVALID_WORKFLOW_TEMPLATE</code> 拒绝（避免写出校验通过但 readiness 永红的不可满足声明）。裁决只读取运行受理时冻结的快照，改 YAML 不影响在途运行。内置模板的声明示例可参考 <code>workflows/</code> 下五个产代码模板。</p>
 <p><strong>未来条目</strong>：自动化的 git 回送命令（把交付分支改动送回主工作区，需覆盖脏工作区、in-place、非 Git 目录等场景）尚在 backlog，当前本地合入仅支持手动 <code>git merge tekon-delivery/&lt;runId&gt;</code>；任何指引都不会承诺尚不存在的命令。</p>
-<h3 id="55-role">5.5 Role</h3>
+<h3>5.5 Role</h3>
 <p>节点承担的角色，如 PM、RD、QA、Reviewer、PMO。角色规定任务提示、知识和工具策略。</p>
 <p>角色目录 <code>.tekon/roles/&lt;role&gt;/</code> 的 <code>agent.yaml</code> 支持可选的 Provider 覆盖字段（PD-10），均为厂商中立的开放字符串，不写时沿用运行级 Provider 默认值、行为零变化：</p>
 <table><thead><tr><th>字段</th><th>含义</th><th>生效方式</th></tr></thead><tbody><tr><td><code>model</code></td><td>该角色节点使用的模型名</td><td>claude-code 翻译为 <code>--model</code>；codex 翻译为受控 <code>--model</code></td></tr><tr><td><code>effort</code></td><td>推理投入档位</td><td>codex 翻译为受控 <code>model_reasoning_effort</code>；claude-code 无稳定对应边界，声明即报 <code>ROLE_OVERRIDE_UNSUPPORTED</code></td></tr><tr><td><code>driver</code></td><td>角色期望的 Provider</td><td>与运行级 Provider 不符时节点启动前报 <code>ROLE_DRIVER_MISMATCH</code>；同一运行不能按节点切换 harness</td></tr></tbody></table>
 <p>覆盖按节点在执行期读取角色文件（与 <code>system.md</code> 热更同语义，不进冻结计划），实际生效值写入审计事件 <code>role.provider-overrides</code> 可追溯。三个字段在进入任何子进程 argv 前都经同一字符白名单校验：只允许字母（含大小写）、数字、连字符、点和下划线且须以字母或数字开头，长度 ≤64，拒绝选项前缀、空白、路径分隔与 Shell 元字符，杜绝选项注入；校验不通过报 <code>ROLE_OVERRIDE_INVALID</code>。<code>mock</code> 适配器忽略所有覆盖。</p>
 <p>角色目录的 <code>tools.yaml</code> 声明 <code>network</code>、<code>allow</code>、<code>deny</code>、<code>requiresHumanApproval</code> 工具策略（10a-2 起为运行时强制，不再只是提示文本）：</p>
 <ul><li>节点执行门禁命令时，角色策略与门禁授权合并裁决——<code>deny</code> 与 <code>requiresHumanApproval</code> 取并集且角色 <code>deny</code> 不可被门禁手写授权覆盖，<code>network</code> 取最严（<code>disabled</code>&gt;<code>restricted</code>&gt;<code>enabled</code>），工作目录约束取语义交集；危险删除、force push、Shell 元字符等固定拒绝规则始终最先生效。</li><li>适配器侧把合并后的策略逐节点送入 Provider 命令权限；<code>requiresHumanApproval</code> 在 claude-code 转原生 ask，网关层的人工审批拦截对三个 Provider 一致。</li><li>返工的门禁恒在「拥有该 gate 的节点」角色下裁决（即返工目标节点，不是评审节点）。</li><li><code>tools.yaml</code> 缺失时回落到安全默认（<code>network: disabled</code>、允许/拒绝/审批列表均空）；文件损坏或无法解析时节点 fail-closed，不会静默回退继续执行。每次生效写审计事件 <code>role.tool-policy.applied</code>（含角色来源与约束规模）。</li><li>边界：codex/dsh 没有会话内工具域/审批的原生强制（claude-code 经 ask 设置落地），但网关层的 deny、网络与人工审批拦截对三者一致；角色文件运行时读盘、不进冻结计划，恢复运行时的策略一致性依赖文件未被修改。</li></ul>
-<p>角色按 <strong>内置 → 用户（<code>~/.tekon/roles</code>）→ 项目（<code>.tekon/roles</code>）</strong> 三级解析，取最后一个存在的整目录生效（仅 skills 跨级合并），因此项目覆盖必须是含 <code>agent.yaml</code> 的完整角色目录，不能只放一个 <code>system.md</code>。两种物化方式：CLI 用 <code>tekon role create &lt;id&gt;</code>（内置角色整目录复制、自定义 id 生成最小脚手架）；Web 在「高级 → Config → Roles」打开角色面板编辑 prompt 并保存——内置角色会自动物化整目录覆盖，安装目录保持只读不被修改，项目角色则直接改写其 <code>system.md</code>。Web 角色列表展示内置与项目角色并集及来源，新项目不再误显示「No roles configured」；写入需会话令牌，路径经软链与 realpath 锚定闸门校验，非法角色 ID 与超长 prompt（&gt;64 KiB）会被拒绝并给中文提示。新建/删除角色仍只走 CLI，Web 不承担角色创建。</p>
-<h3 id="56-gate">5.6 Gate</h3>
+<p>角色按 **内置 → 用户（<code>~/.tekon/roles</code>）→ 项目（<code>.tekon/roles</code>）** 三级解析，取最后一个存在的整目录生效（仅 skills 跨级合并），因此项目覆盖必须是含 <code>agent.yaml</code> 的完整角色目录，不能只放一个 <code>system.md</code>。两种物化方式：CLI 用 <code>tekon role create &lt;id&gt;</code>（内置角色整目录复制、自定义 id 生成最小脚手架）；Web 在「高级 → Config → Roles」打开角色面板编辑 prompt 并保存——内置角色会自动物化整目录覆盖，安装目录保持只读不被修改，项目角色则直接改写其 <code>system.md</code>。Web 角色列表展示内置与项目角色并集及来源，新项目不再误显示「No roles configured」；写入需会话令牌，路径经软链与 realpath 锚定闸门校验，非法角色 ID 与超长 prompt（&gt;64 KiB）会被拒绝并给中文提示。新建/删除角色仍只走 CLI，Web 不承担角色创建。</p>
+<h3>5.6 Gate</h3>
 <p>验证关卡，包括 build、lint、test、schema、security-scan、human，以及独立评审、角色范围、验收证据、QA 签署和流程完整性检查。</p>
 <p>Gate 通过说明该项检查满足规则；是否可交付还需结合其他证据。human gate 必须由人处理。</p>
-<h3 id="57-provider">5.7 Provider</h3>
+<h3>5.7 Provider</h3>
 <table><thead><tr><th>Provider</th><th>适用范围与前提</th></tr></thead><tbody><tr><td><code>claude-code</code></td><td>CLI 与 Web 在未配置 <code>defaultAgent</code> 时的默认后端（两者读取同一份 <code>.tekon/config.yaml</code>）；本机安装并登录 Claude Code</td></tr><tr><td><code>codex</code></td><td>本机安装并登录 Codex CLI；需要 profile 时在仓库配置里写明</td></tr><tr><td><code>mock</code></td><td>确定性流程演示与回归；不能证明真实 Agent 能力</td></tr><tr><td><code>dsh-headless</code></td><td>experimental；显式选用，仅支持 Goal，网络出口不受限</td></tr></tbody></table>
 <p>真实 workflow 节点通过 artifact manifest 交回声明的产物。Run 保存 Provider 配置快照，恢复沿用原快照，避免意外切换后端。</p>
 <p><strong>Claude Code 的登录与环境</strong>：Tekon 不做认证配置，Claude 节点沿用你在当前 shell 里的 Claude 登录。节点除 <code>PATH</code>、<code>HOME</code> 等基础变量外，还会收到登录用户（<code>USER</code>、<code>LOGNAME</code>）、代理变量、<code>NODE_EXTRA_CA_CERTS</code> 以及全部 <code>ANTHROPIC_*</code>、<code>CLAUDE_*</code> 变量；<code>GITHUB_TOKEN</code>、<code>OPENAI_API_KEY</code>、<code>AWS_*</code> 等其他变量默认不会传给 Claude，需要时写进下面的 <code>passthroughEnv</code>。</p>
@@ -162,63 +162,63 @@ providers:
 <ul><li><strong>仅支持 Goal</strong>：CLI/Web 会在受理前拒绝 DSH workflow，包括无 outputs 的自定义 workflow。DSH 只有单一可写工作区，无法写入 worktree 外的交付产物目录。</li><li><strong>Goal 默认不接受源码改动</strong>：内置 Goal 不声明 <code>code-changes</code>；节点完成时若发现仓库文件或 HEAD 改变，会拒绝提升结果。它不等于操作系统只读沙箱，不适合交付代码修改。需要在非隔离工作区直接产出文件时，可在自定义模板节点声明 <code>workspace: in-place</code>（见 §5.4 工作区模式）。</li><li><strong>网络出口不受限</strong>：DSH 文件沙箱无法关闭联网；确认参数只记录知情，不会提供网络隔离。需要禁网时由 OS、容器或网络策略实现。</li><li><strong>一次性执行</strong>：当前 adapter 收集日志，不向 Session UI 投影执行期流，也不支持后续追问；取消依靠受管理子进程终止。</li><li><strong>预检隔离有限</strong>：metadata probe 使用临时工作区、隔离 DSH home 和最小环境，并关闭内置 session telemetry；这不是 OS 沙箱，不能阻止同 UID 恶意二进制主动读取宿主文件。正式 Run 的 worktree <code>.env</code>、代理及凭据回退仍需自行核查。</li></ul>
 <p>版本或宿主 Node 不兼容时，优先按预检提示安装/升级。<code>TEKON_DSH_ALLOW_VERSION=&lt;实际版本&gt;</code> 和 <code>TEKON_DSH_ALLOW_HOST_NODE=&lt;当前版本&gt;</code> 是精确匹配的人工旁路，会给出警告，不代表该组合已验证。</p>
 <p>外部依据：<a href="https://github.com/deepseek-ai/deepseek-harness/blob/dsh-v0.1.2-alpha.3/apps/cli/reference/README.md">DSH alpha.3 CLI Reference</a> 描述 headless 参数、输出和遥测合同；<a href="https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.1.2-rc.1">rc.1 发布页</a> 对应后续版本。Tekon 对 rc.1 的无凭据 metadata 检查不能替代真实模型调用，tested pin 仍为 alpha.3。</p>
-<h3 id="58-artifact">5.8 Artifact</h3>
+<h3>5.8 Artifact</h3>
 <p>可存储、审阅和评估的结构化产物，如需求卡、变更说明、测试报告、审阅报告、PR 包及 CI 状态。产物存在不等于内容正确，应核对正文与日志。</p>
-<h3 id="59-review-surface">5.9 Review Surface</h3>
+<h3>5.9 Review Surface</h3>
 <p>聚合审阅面，供 CLI <code>review</code> 与 Web 共用，集中显示检查结果、证据和后续操作。</p>
-<h3 id="510-readiness">5.10 Readiness</h3>
+<h3>5.10 Readiness</h3>
 <p>单次运行的交付证据完整性评估，覆盖 workflow、Gate、产物、本地 PR 包、真实 PR 与远端 CI。Pre-PR readiness 的裁决依据是运行受理时冻结的计划快照（<code>plan_snapshot</code>，带 sha256 摘要）中的模板交付声明，运行途中修改模板 YAML 不影响在途运行的裁决。</p>
 <p><strong>声明式交付边界（v0.40.0 起）</strong>：模板通过 <code>delivery:</code> 块声明是否可交付及证据要求。<code>goal</code>、<code>plan-only</code>、<code>lightweight-delivery</code> 没有该声明，readiness 直接短路为单一失败检查 <code>delivery-not-declared</code>、<code>ready=false</code>，不再逐项亮灯；快照缺失、旧版格式或摘要校验失败同样 fail-closed 归入该检查，不会让运行详情页报错或误判可交付。</p>
 <p>可交付模板按声明逐项裁决（共 9 项检查），模板未要求的维度以「模板未要求」通过而非标红：</p>
 <table><thead><tr><th>检查 id</th><th>含义</th></tr></thead><tbody><tr><td><code>delivery-declared</code></td><td>冻结计划中的模板已声明交付要求（历史 id <code>standard-delivery-template</code>，旧事件中仍可能出现）</td></tr><tr><td><code>workflow-passed</code></td><td>工作流已成功完成</td></tr><tr><td><code>audit-valid</code></td><td>审计哈希链完整未被篡改</td></tr><tr><td><code>no-pending-human-gates</code></td><td>无待处理人工审批</td></tr><tr><td><code>validation-gates-passed</code></td><td>声明的 build/test/lint/e2e 命令门禁均通过（skipped 且分类为 not-applicable 视为满足）</td></tr><tr><td><code>governance-gates-satisfied</code></td><td>声明的独立评审、角色范围、验收证据、QA 签署、流程完整性门禁满足（历史 id <code>standard-governance-gates-passed</code>）</td></tr><tr><td><code>acceptance-criteria-evidenced</code></td><td>验收准则证据齐全（仅声明 <code>acceptanceEvidence</code> 的模板要求）</td></tr><tr><td><code>qa-release-signoff-passed</code></td><td>QA release signoff 通过且覆盖全部验收准则</td></tr><tr><td><code>security-scans-passed</code></td><td>安全扫描证据满足（仅声明 <code>securityScan</code> 的模板要求）</td></tr></tbody></table>
 <p>因此 <code>lightweight-delivery</code> 等不可交付运行的 <code>ready</code> 恒为 <code>false</code>，<code>delivery prepare</code>/<code>create-pr</code> 会以前置检查拦截，<strong>默认模板不会、也无法自动产出 PR 交付</strong>。需要走到可审 PR 时，发起运行显式选择五个可交付模板之一（或在自定义模板中显式编写 <code>delivery:</code> 声明，见 §5.4）。升级前创建的旧运行需重新发起才能交付。这是产品边界而非缺陷：轻量模板定位是「快速实现 + 人工把关」，把是否升级为可交付运行留给人决定。</p>
-<h3 id="511-work-usability">5.11 Work Usability</h3>
+<h3>5.11 Work Usability</h3>
 <p>样本集评估，用真实任务、Provider 和交付结果判断是否达到受控试用门槛。</p>
-<h2 id="6-命令详解">6. 命令详解</h2>
-<h3 id="61-init">6.1 <code>init</code></h3>
+<h2>6. 命令详解</h2>
+<h3>6.1 <code>init</code></h3>
 <pre><code>tekon init
 tekon init --repo /path/to/project</code></pre>
 <p>创建 <code>.tekon/config.yaml</code>、<code>repo-profile.yaml</code>、<code>web-session.json</code> 和运行目录。默认 <code>worktree</code> 模式要求目标是 Git 仓库；非 Git 目录可运行只含 <code>workspace: in-place</code> 或 <code>workspace: none</code> 节点的工作流（不建工作树，见 §5.4），但 worktree 隔离、diff 与 PR 交付功能不可用。</p>
 <p>在 git 仓库里会把 <code>.tekon/</code> 写入 <code>.git/info/exclude</code>（已被忽略或已有这一行时不写；写不进去时只打印警告）。已初始化过的旧项目可在仓库根目录执行 <code>echo '.tekon/' &gt;&gt; &quot;$(git rev-parse --git-path info/exclude)&quot;</code> 补上，也可以重新执行 <code>init</code>。</p>
 <p><code>config.yaml</code> 只在不存在时生成，内容是 <code>defaultAgent</code>：PATH 里先找 <code>claude</code>，再找 <code>codex</code>，都没有时写 <code>claude-code</code>。这里只看是否安装，不检查登录。已有的 <code>config.yaml</code> 保持不变，旧版本写入的 <code>project</code>、<code>storage</code> 字段会被忽略。</p>
 <p>Web 令牌文件丢失时可重新初始化；不要将令牌提交到仓库。</p>
-<h3 id="611-doctor">6.1.1 <code>doctor</code></h3>
+<h3>6.1.1 <code>doctor</code></h3>
 <pre><code>tekon doctor
 tekon doctor --workflow bugfix</code></pre>
 <p>运行前检查，只报告不修改：</p>
 <ul><li>配置：<code>.tekon/config.yaml</code> 能否读取，默认 agent 是哪个。</li><li>Provider：<code>claude-code</code>、<code>codex</code> 是否安装、版本，以及认证方式（API key、auth token、OAuth token、订阅登录、已保存的登录、未检测到、无法确定）。Claude 通过 <code>claude auth status --json</code> 判断，只读取是否登录和认证方式，不显示账号信息；Codex 只看 <code>OPENAI_API_KEY</code> 和 <code>CODEX_HOME/auth.json</code> 是否存在，不读取文件内容。也会列出配置的透传变量名。</li><li>工作流：默认 <code>lightweight-delivery</code>（可用 <code>--workflow</code> 指定）的检查命令是否都能解析；缺少时提示运行 <code>workflow preflight</code>。</li></ul>
 <p>最后一行给出结论。默认 Provider 未安装或未登录、检查命令缺失或配置有误时退出码为 1。旧版本 <code>init</code> 写入的 <code>defaultAgent: codex</code> 在 Codex 未安装时会被指出，按提示修改配置或运行时加 <code>--agent</code>。DSH 的检查仍用 <code>tekon provider preflight dsh-headless</code>。</p>
-<h3 id="62-workflow-preflight">6.2 <code>workflow preflight</code></h3>
+<h3>6.2 <code>workflow preflight</code></h3>
 <pre><code>tekon workflow preflight
 tekon workflow preflight bugfix</code></pre>
 <p>模板名是位置参数，默认 <code>lightweight-delivery</code>。输出状态含义见 §4.3。<code>resolved</code> 仅说明命令已解析，仍需实际运行验证。</p>
 <p>缺命令时确认候选并更新 <code>.tekon/repo-profile.yaml</code>。<code>notApplicable</code> 必须有实际理由；不能用它绕过 <code>security-scan</code>，无外部安全命令时仍可能执行内置扫描。</p>
-<h3 id="63-workflow-select">6.3 <code>workflow select</code></h3>
+<h3>6.3 <code>workflow select</code></h3>
 <pre><code>tekon workflow select &quot;补齐 CLI 单元测试&quot;</code></pre>
 <p>返回推荐、候选和理由。可用 <code>--shape &lt;path&gt;</code> 指定需求卡、<code>--template &lt;name&gt;</code> 评估人工选择、<code>--json</code> 输出结构化结果。</p>
 <p>推荐不会保存 workflow，也不会改变 <code>run</code> 的默认模板。</p>
-<h3 id="631-模板查看校验与脚手架pd-07">6.3.1 模板查看、校验与脚手架（PD-07）</h3>
+<h3>6.3.1 模板查看、校验与脚手架（PD-07）</h3>
 <pre><code>tekon workflow list
 tekon workflow show &lt;name&gt;
 tekon workflow validate &lt;name&gt;
 tekon workflow create &lt;name&gt; --minimal</code></pre>
 <ul><li><code>list</code> 逐行输出 <code>id [builtin|project]</code>，每个模板严格占一行；解析失败的模板不被丢弃，而是附 <code>invalid: &lt;原因&gt;</code>（错误里的换行已折叠，完整诊断用 <code>validate</code> 查看），让写错的模板在浏览阶段就暴露，不必等到 <code>run</code>。<code>.tekon/workflows/</code> 下的符号链接模板同样被扫描，可用于共享同一份模板。<strong>软链信任边界对所有命令一致</strong>：链接目标必须位于该模板目录内，指向目录外或断开的链接会被拒绝读取（<code>list</code> 标记无效，<code>show</code>/<code>validate</code>/<code>run</code> 等显式命令直接报错），避免仓库外文件内容经错误信息外泄；目录内的合法软链正常可用。</li><li><code>show &lt;name&gt;</code> 展示完整结构：每个阶段下的节点、角色、工作区模式、内联提示词、产物类型与门禁（命令型门禁带 <code>commandRef</code>），无需读模板 YAML 源码就能学写法；模板结构非法时给中文原因（含字段路径），不输出裸校验器 JSON。</li><li><code>validate &lt;name&gt;</code> 独立校验模板，成功退出 0 并给阶段/节点数，失败退出 1 并给中文可读原因与修复指路（不输出裸校验器 JSON）；名称不存在时提示用 <code>workflow list</code> 查看可用名称，不回显工具安装路径。</li><li><code>create &lt;name&gt; --minimal</code> 生成单阶段、单实现节点加人工门禁的最小脚手架（默认不带 <code>--minimal</code> 仍按 <code>--from</code> 复制既有模板；同传 <code>--minimal</code> 与 <code>--from</code> 时后者被忽略并给出提示）。目标文件已存在时拒绝创建，需先手动删除或换名；<code>--from</code> 来源模板不存在时同样给 <code>workflow list</code> 指路且不产生空目录。结构非法时 <code>validate</code>/<code>show</code>/<code>run</code> 都会明确报错。</li></ul>
-<h3 id="64-draft-shape">6.4 <code>draft shape</code></h3>
+<h3>6.4 <code>draft shape</code></h3>
 <pre><code>tekon draft shape &quot;需求文本&quot;</code></pre>
 <p>生成需求卡 JSON 和 Markdown 审阅稿。<code>--no-write</code> 仅预览，<code>--format json</code> 输出 JSON。</p>
 <p>先补齐 <code>openQuestions</code>，再确认非目标、风险和验收标准；需要交互澄清时使用 §6.22 的 <code>draft new</code>。</p>
-<h3 id="65-draft-approve">6.5 <code>draft approve</code></h3>
+<h3>6.5 <code>draft approve</code></h3>
 <pre><code>tekon draft approve
 tekon draft approve --shape /path/to/demand.json --actor your-name</code></pre>
 <p>批准指定或最近需求卡，记录操作者和时间。路径也可作为位置参数。</p>
 <p>需求批准不等于计划批准、Gate 批准或 PR 创建批准。</p>
-<h3 id="651-draft-plan-draft-plan-approve可选计划审批">6.5.1 <code>draft plan</code> / <code>draft plan-approve</code>（可选计划审批）</h3>
+<h3>6.5.1 <code>draft plan</code> / <code>draft plan-approve</code>（可选计划审批）</h3>
 <pre><code>tekon draft plan
 tekon draft plan-approve</code></pre>
 <p><code>plan</code> 生成验收标准、推荐模板和非目标的结构化计划快照，并标记 <code>hasPlan=true</code>、<code>planApproved=false</code>；<code>plan-approve</code> 记录计划批准。</p>
 <p>两个命令均可用 <code>--shape &lt;path&gt;</code> 或位置参数选择需求卡；批准可用 <code>--actor &lt;name&gt;</code>。</p>
 <p>未生成计划的需求卡只需需求批准。生成计划后必须再批准计划才能运行；重新生成会使旧计划批准失效。计划批准不绕过后续 Gate 或 PR 人工批准。</p>
-<h3 id="66-run">6.6 <code>run</code></h3>
+<h3>6.6 <code>run</code></h3>
 <pre><code>tekon run &quot;需求文本&quot; --template standard-delivery
 tekon run --demand-file /path/to/approved-demand.json
 tekon run &quot;梳理模块职责，不修改文件&quot; --goal
@@ -237,19 +237,19 @@ tekon run --dynamic --dry-run &quot;需求文本&quot; --agent mock</code></pre>
 <p><strong>执行检查绑定</strong>：新受理计划为 v3，记录模板实际使用的命令、来源、缺失与不适用决定；执行、恢复、修复重试和返工沿用原记录。内联命令优先，无命令引用的模板不依赖仓库命令配置。</p>
 <p>绑定不冻结 <code>package.json</code> 脚本正文、测试代码、PATH 二进制、依赖或宿主环境。希望让本运行采用新的 repo-profile 命令或 Provider 配置时，用 <code>tekon resume --rebind</code> 显式重绑定（见 §6.10）；要改变模板结构（节点、门禁、角色定义）则必须发起新任务。历史绑定含义见 §6.7。</p>
 <p><strong>动态预览</strong>：<code>--dynamic</code> 必须配 <code>--dry-run</code>，不受理 Run，也不支持 <code>--request-id</code>；可能初始化本地目录，<code>--save-as &lt;name&gt;</code> 会保存预览。普通 workflow/Goal 的 <code>--dry-run</code> 会在初始化前报 <code>DRY_RUN_UNSUPPORTED</code>。</p>
-<h3 id="67-status">6.7 <code>status</code></h3>
+<h3>6.7 <code>status</code></h3>
 <pre><code>tekon status
 tekon status --run-id &lt;runId&gt;</code></pre>
 <p>查看整体 <code>status</code>、当前节点、产物与 Gate 数量、待人工决策，以及新运行的 <code>requestId</code>、<code>admission</code>、<code>filesState</code>。已有 Run ID 不代表任务已经执行。运行处于 <code>interrupted</code>、<code>blocked</code> 或 <code>failed</code> 时，下面再写原因和下一步，规则同 §6.6。</p>
 <table><thead><tr><th><code>executionBinding</code></th><th>含义</th></tr></thead><tbody><tr><td><code>frozen</code></td><td>已记录命令和适用性；不代表环境冻结，执行前仍校验完整性</td></tr><tr><td><code>legacy-unbound</code></td><td>历史 v1/v2/无快照计划未绑定仓库命令，<code>commandRef</code> 按当前配置解析；原 v2 内联命令保留</td></tr><tr><td><code>invalid</code></td><td>计划记录无效，不能据此执行或恢复；保留原运行并核查</td></tr><tr><td><code>unknown</code></td><td>信息缺失或无法识别，刷新核对，不能当成已绑定</td></tr></tbody></table>
-<h3 id="68-approval-summary">6.8 <code>approval summary</code></h3>
+<h3>6.8 <code>approval summary</code></h3>
 <pre><code>tekon approval summary</code></pre>
 <p>输出决策、Run、节点、风险、准确命令、影响文件、readiness 失败项、证据，以及批准/拒绝入口。它是审批材料，不会发送通知。</p>
 <table><thead><tr><th>参数</th><th>用途</th></tr></thead><tbody><tr><td><code>--run-id &lt;id&gt;</code></td><td>定位 Run</td></tr><tr><td><code>--decision-id &lt;id&gt;</code></td><td>精确定位决策；同一 Run 多个待审批项时必填</td></tr><tr><td><code>--max-chars &lt;n&gt;</code></td><td>产物和日志预览长度，默认 1200</td></tr><tr><td><code>--json</code></td><td>输出结构化结果</td></tr></tbody></table>
-<h3 id="69-eval-approval-summary">6.9 <code>eval approval-summary</code></h3>
+<h3>6.9 <code>eval approval-summary</code></h3>
 <pre><code>tekon eval approval-summary</code></pre>
 <p>检查 pending decision、风险、准确命令、影响、证据和可复制的批准/拒绝入口。<code>ready=false</code> 时先补材料；<code>ready=true</code> 仅表示摘要基本完整，仍需人判断风险。</p>
-<h3 id="610-resume-approve-human">6.10 <code>resume --approve-human</code></h3>
+<h3>6.10 <code>resume --approve-human</code></h3>
 <p>审阅待审批 Gate 后：</p>
 <pre><code>tekon resume --approve-human</code></pre>
 <p>多个 pending decision 时加 <code>--decision-id &lt;id&gt;</code>，只批准该条。恢复使用原 Provider 快照；快照缺失或不可重放时拒绝继续。</p>
@@ -263,7 +263,7 @@ tekon resume --run-id &lt;runId&gt;</code></pre>
 <p>CLI 的 <code>run</code> / <code>resume</code> 按工作流终态返回退出码：<code>0</code> 为 passed；<code>1</code> 为 failed、interrupted 或 cancelled；<code>2</code> 为 blocked（节点被确定性问题卡住，需先修复配置或环境再恢复）；<code>3</code> 为 paused（等待人工确认）。后台 Job 失败、中断或取消时还会显示 Job ID 和日志指引；即使 Run 仍显示 running，也不能将其视为执行成功。脚本或 IM 集成必须把 <code>2</code>/<code>3</code> 当作“未完成”处理，不能再按成功上报。阻塞节点重跑会复用仍有效的原工作树，保留修改；租约冲突或身份不符时明确报错，先核查工作树与日志。</p>
 <p>恢复 blocked 节点时，Tekon 先做确定性失败判定：最近一次门禁失败属于 <code>missing-command</code>（检查命令仍未配置）、<code>rejected</code>（命令仍被授权策略拒绝）或 <code>unsupported-gate</code>（门禁类型仍不受支持），且失败条件在当前配置下仍然成立时，不会重跑 Agent，直接保持 blocked 并在审计事件 <code>node.resume-skipped-deterministic</code> 与输出里给出原因和下一步——这类失败在配置修复前重跑结果不会改变。条件已经消失（例如补全了 repo-profile 命令）或失败分类不在白名单（如 <code>exit-code</code>、<code>invalid-artifact</code>、<code>timeout</code>）时照常重跑 Agent，且重跑提示词会注入最近一次门禁失败的类型与分类，便于 Agent 针对性修复。</p>
 <p>如果已经手工修好工作树或环境、只想让门禁重新判定而不重跑 Agent，使用 <code>tekon resume --run-id &lt;runId&gt; --gates-only</code>。该选项只对已有完成 Agent 执行的节点生效；节点从未完成 Agent 时会被拒绝（<code>GATES_ONLY_NO_AGENT_RUN</code>），避免在没有产物的情况下空跑门禁。该选项同样适用于 Web 的 <code>project.resume</code> 入参 <code>gatesOnly</code>。</p>
-<p><strong>配置变更与 <code>--rebind</code>（PD-05）</strong>：运行默认按受理时冻结的绑定恢复——即使你修改了 <code>.tekon/repo-profile.yaml</code>、<code>package.json</code> 检测或 Provider 配置，裸 <code>tekon resume</code> 与 <code>tekon status</code> 仍按冻结计划执行，但会在 stderr 只读提示当前配置与冻结绑定的分项差异（agent、provider、repo-profile 命令），不改变任何绑定。确认要让本运行采用当前配置时，显式执行：</p>
+<p>**配置变更与 <code>--rebind</code>（PD-05）**：运行默认按受理时冻结的绑定恢复——即使你修改了 <code>.tekon/repo-profile.yaml</code>、<code>package.json</code> 检测或 Provider 配置，裸 <code>tekon resume</code> 与 <code>tekon status</code> 仍按冻结计划执行，但会在 stderr 只读提示当前配置与冻结绑定的分项差异（agent、provider、repo-profile 命令），不改变任何绑定。确认要让本运行采用当前配置时，显式执行：</p>
 <pre><code># 采用当前 repo-profile / package.json 命令绑定（agent 不变）
 tekon resume --run-id &lt;runId&gt; --rebind
 # 同时切换 Provider/agent
@@ -271,48 +271,48 @@ tekon resume --run-id &lt;runId&gt; --rebind --agent codex</code></pre>
 <p><code>--rebind</code> 用冻结模板原字节与当前仓库事实重新捕获一份自洽的执行计划（新 digest），在一个事务内替换 <code>plan_snapshot</code>/<code>plan_digest</code> 与 Provider 快照，并重写尚未终态节点（含历史返工节点）的物化门禁；已通过节点的历史门禁结果与审计链保持不变。重绑定记录在审计事件 <code>run.rebound</code>（含新旧 digest 与脱敏分项差异）。它只重绑定 agent、Provider 与门禁命令，不改变模板结构（节点/门禁/角色定义）；结构变更仍需发起新运行。终态运行（<code>passed</code>/<code>failed</code>/<code>cancelled</code>）与存在活跃 Job 的运行拒绝重绑定。角色指令（<code>.tekon/roles/&lt;role&gt;/system.md</code> 等）不在冻结范围内，修改后普通 resume 即生效，无需 <code>--rebind</code>。</p>
 <p>历史租约冲突不会因 <code>--confirm-stopped</code> 消失：该参数只确认旧执行退出，不裁决工作树身份。保留原 Run 的日志、工作树与未提交/未跟踪文件，核对租约创建事件、节点、角色和 baseHead；当前没有自动 reconcile 命令，不要直接改库或强制删除工作树。若决定放弃原 Run，先确认执行已退出并另行保全所需修改，再用 <code>tekon cancel --run-id &lt;runId&gt;</code> 终结；取消不会修复或清理租约，原 Run 随后不可恢复。</p>
 <p>审批后若竞争导致恢复失败，会显示“审批已记录，运行尚未恢复”。保留审批事实，处理原运行恢复，不重复批准。Web 操作与正常关闭后的检查恢复见 §7.1。</p>
-<h3 id="6101-retry重试终态-failed-运行">6.10.1 <code>retry</code>：重试终态 failed 运行</h3>
+<h3>6.10.1 <code>retry</code>：重试终态 failed 运行</h3>
 <p>运行收敛为终态 <code>failed</code>（典型场景：门禁重试耗尽且模板声明 <code>onExhausted: fail</code>）后，裸 <code>tekon resume</code> 仍按终态拒绝。确认失败原因已经排除时，用显式重试只重跑失败节点：</p>
 <pre><code>tekon retry --run-id &lt;runId&gt;</code></pre>
 <p>省略 <code>--run-id</code> 时作用于最近一次运行。重试在一个 CAS 事务里把运行与失败节点从 <code>failed</code> 置回 <code>running</code>，审计事件 <code>run.retried</code> 记录 <code>fromStatus</code>/<code>toStatus</code>；随后按受理时冻结的执行计划继续调度：已 <code>passed</code>/<code>skipped</code> 的节点直接复用、不重复调用 Agent，只有失败节点及其后继重新执行（新建角色执行记录；节点仍活动的工作树租约会被复用以保留现场，租约已不存在时才新建）。退出码与 <code>run</code>/<code>resume</code> 同一合同：重试后 <code>passed</code> 为 <code>0</code>，仍 <code>failed</code> 为 <code>1</code>。</p>
 <p>边界与限制：</p>
 <ul><li>只接受 <code>failed</code> 运行。<code>passed</code>/<code>cancelled</code> 按终态拒绝；<code>blocked</code>/<code>interrupted</code>/<code>paused</code> 报错 <code>RETRY_NOT_FAILED</code>——这些状态各有恢复语义，应使用 <code>tekon resume</code>，不能用 retry 绕过。</li><li>运行存在执行中的 Job（running/paused/cancelling）时拒绝入队，等待其结束后再重试；CLI 入队后、认领前崩溃留下的 queued 作业会在下一次 retry 时自动交接复用，不形成死结。</li><li>重试沿用冻结计划与 Provider 快照，不重新读取 repo-profile 或 Provider 配置（重绑定 <code>--rebind</code> 同样拒绝终态运行）。若失败根因是命令或 Provider 配置本身，修正后需发起新的 <code>tekon run</code>；角色指令不在冻结范围内，但其变更只影响重新执行的失败节点。</li><li>重试不改变模板结构（节点、门禁、角色定义）；需要结构调整时发起新运行。</li></ul>
-<h3 id="611-approval-reject">6.11 <code>approval reject</code></h3>
+<h3>6.11 <code>approval reject</code></h3>
 <pre><code>tekon approval reject --note &quot;证据不足，需要补充风险说明&quot;</code></pre>
 <p>可用 <code>--run-id</code>、<code>--decision-id</code>、<code>--actor</code> 精确记录。决策变为 rejected，workflow 阻断，Gate 分类为 <code>human-rejected</code>。</p>
 <p>驳回备注与门禁发起时的请求上下文分别存放在决策的 <code>note</code> 与 <code>requestNote</code>，决策备注不再覆盖审批摘要所需的命令/风险信息。当该 human gate 在模板里声明了 <code>reworkTargetNodeId</code>（内置 bugfix、plan-only 模板已声明）时，随后执行 <code>tekon resume</code> 不会盲目重跑被驳回的评审节点，而是按声明对上游目标节点发起返工：驳回备注作为反馈注入返工 Agent 的提示词，返工完成后自动重跑评审节点并产生一条新的 pending 决策等待再次确认；同一驳回决策只触发一次返工。未声明返工目标的 human gate 驳回后仍按常规 blocked 恢复处理。</p>
 <p>每一次驳回都是一轮新的决策循环：再次驳回会生成新的门禁结果并再触发一次针对同一目标节点的返工，返工次数不受 human gate 的 <code>maxRetries</code> 限制（该参数只约束自动门禁重试）；是否继续返工由人工审批决定，批准或取消运行即可结束循环。返工过程中 Agent 或评审重跑失败会把运行收敛为 interrupted 并保留真实错误，修复后 <code>tekon resume</code> 可从断点恢复，不会留下 running 状态的孤儿记录。</p>
 <p>终态 Run 拒绝此操作，不会被改回 blocked。</p>
-<h3 id="612-review">6.12 <code>review</code></h3>
+<h3>6.12 <code>review</code></h3>
 <pre><code>tekon review</code></pre>
 <p>运行未完成时，开头会先写明“运行未完成”：这时大多数未通过的检查只是因为后面的节点还没执行。<code>Nodes</code> 列出每个节点的状态，没执行到的显示“未执行”。</p>
 <p>建议按以下顺序阅读：</p>
 <ol><li><code>Readiness Failed Checks</code>：哪些检查缺失或失败。</li><li><code>Evidence Navigation</code>、<code>Gate Failure Triage</code>：证据在哪、失败如何处理。</li><li><code>Changed Files</code>、<code>Artifacts</code>、<code>Gate Logs</code>：实际改动与验证。</li><li><code>PR Body</code>、<code>PR Package</code>、<code>Delivery</code>：交付材料。</li><li><code>Next Commands</code>：核对目标身份后执行后续命令。</li></ol>
-<h3 id="613-delivery-dry-run">6.13 <code>delivery dry-run</code></h3>
+<h3>6.13 <code>delivery dry-run</code></h3>
 <pre><code>tekon delivery dry-run</code></pre>
 <p>查看交付证据和命令计划，不产生远端副作用。适合首次接入或在准备 PR 前核对流程。</p>
-<h3 id="614-delivery-prepare">6.14 <code>delivery prepare</code></h3>
+<h3>6.14 <code>delivery prepare</code></h3>
 <pre><code>tekon delivery prepare</code></pre>
 <p>支持所有带 <code>delivery:</code> 声明的可交付模板（五个内置产代码模板，及显式声明的自定义模板）；满足 §4.7 前置检查后生成：</p>
 <ul><li><code>.tekon/runs/&lt;runId&gt;/delivery/pr-package.md</code></li><li><code>.tekon/runs/&lt;runId&gt;/delivery/pr-body.md</code></li><li><code>delivery-package</code> 产物及 <code>delivery.pr-prepared</code> 审计事件。</li></ul>
 <p><strong>审批记录限制</strong>：重新准备可能保留旧 <code>approvedBy/approvedAt</code>，这些记录未绑定当前 HEAD、PR body 或证据包的内容指纹。应重新审阅当前材料；<code>create-pr</code> 每次仍要求当次人工批准。</p>
-<h3 id="615-delivery-create-pr">6.15 <code>delivery create-pr</code></h3>
+<h3>6.15 <code>delivery create-pr</code></h3>
 <pre><code>tekon delivery create-pr --approve-human</code></pre>
 <p>会重新校验交付前置条件，并产生 push/PR 远端副作用。要求 <code>gh</code> 已认证、远端有权限、主工作区干净、QA tested ref 与签署相符。</p>
 <p>受控 <code>git/gh</code> 和前置只读探测默认总超时 1 小时、无进展超时 15 分钟，写入 progress JSON。不安全分支 ref 会被拒绝。</p>
 <p>失败后先看 <code>review</code> 和 <code>.tekon/runs/&lt;runId&gt;/delivery/</code>，修复认证、权限、工作区或证据问题。远端已有同分支 PR 时会尝试恢复 URL；不要在结果未明时盲目重复创建。</p>
-<h3 id="616-delivery-ci-status">6.16 <code>delivery ci-status</code></h3>
+<h3>6.16 <code>delivery ci-status</code></h3>
 <pre><code>tekon delivery ci-status
 tekon delivery ci-status --selector &quot;&lt;PR URL 或分支&gt;&quot;</code></pre>
 <p>只读查询 PR checks，写入 <code>ci-status</code> 产物和 <code>delivery.ci.checked</code> 审计事件，供 PR 包与 readiness 使用。</p>
-<h3 id="617-delivery-ci-watch">6.17 <code>delivery ci-watch</code></h3>
+<h3>6.17 <code>delivery ci-watch</code></h3>
 <pre><code>tekon delivery ci-watch --max-attempts 20 --interval-ms 15000</code></pre>
 <p>轮询到 checks 终态或次数上限。支持 <code>--selector</code>、<code>--max-attempts</code>、<code>--interval-ms</code>、<code>--backoff</code>；不会重跑 CI、合入或上线。</p>
-<h3 id="618-eval-readiness">6.18 <code>eval readiness</code></h3>
+<h3>6.18 <code>eval readiness</code></h3>
 <pre><code>tekon eval readiness</code></pre>
 <p>检查 workflow、审计哈希、Gate、待审批项、验收证据、安全扫描和交付证据。</p>
 <p><code>pr-prepared</code>、<code>pr-created</code>、<code>remote-ci-passed</code> 均为 required。缺少本地 PR 包、真实 PR 或已通过的远端 CI 证据时，<code>ready=false</code> 不必然表示本地 workflow 失败。通过 <code>review</code> 查看具体失败项。</p>
-<h3 id="619-eval-work-usability">6.19 <code>eval work-usability</code></h3>
+<h3>6.19 <code>eval work-usability</code></h3>
 <p>记录并评估样本：</p>
 <pre><code>tekon eval work-usability record --samples /path/to/work-usability-samples.yaml
 tekon eval work-usability --samples /path/to/work-usability-samples.yaml</code></pre>
@@ -320,17 +320,17 @@ tekon eval work-usability --samples /path/to/work-usability-samples.yaml</code><
 <pre><code>tekon eval work-usability --samples /path/to/work-usability-samples.yaml --report-md docs/reviews/work-usability.md --report-html docs/reviews/work-usability.html</code></pre>
 <p>记录真实 Codex 与 PR 要求：</p>
 <pre><code>tekon eval work-usability record --id tekon-codex-sample --expected-provider codex --require-real-provider --require-pr --samples docs/reviews/tekon-codex-samples.yaml</code></pre>
-<h3 id="620-ui">6.20 <code>ui</code></h3>
+<h3>6.20 <code>ui</code></h3>
 <pre><code>tekon ui
 tekon ui --repo /path/to/project --port 3001</code></pre>
 <p>默认端口 3000。先 <code>init</code>，再打开终端输出的完整 URL：<code>http://127.0.0.1:3000/#token=&lt;会话令牌&gt;</code>。</p>
 <p>服务只响应以 <code>localhost</code>、<code>127.0.0.1</code>、<code>::1</code> 主机名访问的请求；通过局域网 IP、反向代理域名或云 IDE 端口转发访问会返回 403 <code>Host not allowed</code>，请在本机用上面的地址打开（SSH 等转发到本机 localhost 的方式不受影响）。</p>
 <p>前端读取片段令牌后写入当前标签页的 sessionStorage，并从地址栏清除；刷新后仍可使用。片段不会随初次 URL 请求发送，后续 API 使用令牌鉴权。<code>Ctrl+C</code> 停止本地服务。</p>
 <p>顶栏分开显示凭据和 Provider 状态；凭据有效不代表 Provider 可执行。可在连接面板重新应用令牌或单独重试 Provider 检查。完整页面流程见 §7。</p>
-<h3 id="621-update">6.21 <code>update</code></h3>
+<h3>6.21 <code>update</code></h3>
 <pre><code>tekon update</code></pre>
 <p>更新安装目录的代码、依赖与构建产物，输出版本结果。自定义安装目录时保留 <code>TEKON_HOME</code> 配置。</p>
-<h3 id="622-draft">6.22 <code>draft</code></h3>
+<h3>6.22 <code>draft</code></h3>
 <pre><code>tekon draft new &quot;新增列表筛选，保留原有排序行为&quot;
 tekon draft show
 tekon draft approve</code></pre>
@@ -340,7 +340,7 @@ tekon draft approve</code></pre>
 <p>Claude workflow 将 <code>commandPolicy</code> 与 Provider <code>permissionProfile.tools</code> 相交，Tekon 仅为双方允许的以下精确命令新增免审批规则：<code>npm test</code>、<code>npm run test/build/lint/typecheck</code>，对应的 pnpm 直接命令与 run 形式，以及 <code>git status/diff/log</code>。这里斜线表示分别列出的命令，不是通配授权；这些规则不自动涵盖额外参数。Claude 内置只读规则与宿主权限配置仍可能独立批准其他命令。显式 deny 继续拒绝，<code>requiresHumanApproval</code> 转为 Claude 原生 ask；当前没有将原生 ask 接到 Web 人工决定的桥，遇到未获准命令可能失败或等待至超时。自定义 args 不得覆盖权限模式、工具规则或额外目录。获准脚本仍能执行仓库代码；该配置不提供 OS、网络或子进程隔离。角色 <code>tools.yaml</code> 的 deny/审批/网络/工作目录约束自 10a-2 起为运行时强制（见 §5.5），与此处 Provider 免审批规则叠加生效：角色 deny 优先，免审批不覆盖角色拒绝。</p>
 <p>资料事实：Claude 的 <code>acceptEdits</code> 不自动批准普通 shell 命令，headless 支持显式工具授权；内置工具与 MCP 分别配置。参见 <a href="https://code.claude.com/docs/en/headless">程序化执行</a>、<a href="https://code.claude.com/docs/en/permissions">权限规则</a>和 <a href="https://code.claude.com/docs/en/cli-reference">CLI 参数</a>。上述有限候选交集是 Tekon 的实现选择，不是 Claude 提供的完整沙箱。</p>
 <p>需求卡仍需人工批准；可选计划审批见 §6.5.1。</p>
-<h3 id="623-clean">6.23 <code>clean</code></h3>
+<h3>6.23 <code>clean</code></h3>
 <pre><code>tekon clean                              # 列出可以清理的运行，不做改动
 tekon clean --yes                        # 清理列出的全部运行
 tekon clean --run-id &lt;runId&gt;             # 清理指定的运行
@@ -348,14 +348,14 @@ tekon clean --run-id &lt;runId&gt; --dry-run   # 只预览</code></pre>
 <p>只处理已结束（passed、failed、cancelled）且没有未结束任务的运行：移除仍被占用的 worktree，删除运行租约记录的节点分支 <code>tekon/&lt;runId&gt;/…</code>；worktree 没能移除时，保留它检出的分支。保留 <code>tekon-delivery/&lt;runId&gt;</code> 交付分支、<code>.tekon/runs/&lt;runId&gt;/</code> 下的证据、审计记录，以及不属于任何运行租约的目录。运行结束时不会自动清理。</p>
 <p>指定的运行未结束（包括 paused、interrupted）或还有未结束的任务时，报错退出且不做改动：暂停或中断的运行恢复时还要用这些 worktree。已经不存在的目录或分支记为“已不存在”，继续下一步。个别项目没清理掉时退出码为 1，运行状态不变，原因见 <code>tekon log --run-id &lt;runId&gt;</code> 里的 <code>run.cleanup</code>。只处理在当前仓库路径下创建的 worktree：仓库移动过的话，旧路径下的不会列出。</p>
 <p>Web 的 <code>project.clean</code> 规则相同：传 <code>confirm: 'clean-terminal-runs'</code>，加 <code>dryRun: true</code> 只预览，返回移除的 worktree、删除的分支、已不存在和没清理掉的数量。</p>
-<h3 id="624-help">6.24 <code>help</code></h3>
+<h3>6.24 <code>help</code></h3>
 <pre><code>tekon help
 tekon help draft
 tekon help workflow
 tekon --version</code></pre>
 <p><code>tekon</code>、<code>tekon --help</code>、<code>tekon -h</code> 显示命令概览；<code>tekon help &lt;command&gt;</code> 显示该命令的摘要、用法或子命令列表，不保证列出全部参数。</p>
 <p><code>tekon --version</code> 或 <code>tekon -v</code> 输出版本号，本版为 <code>v0.36.0</code>。</p>
-<h2 id="7-web-dashboard">7. Web Dashboard</h2>
+<h2>7. Web Dashboard</h2>
 <p><code>tekon ui</code> 启动本地界面，打开带 <code>#token=</code> 的完整 URL。令牌丢失时可从 <code>.tekon/web-session.json</code> 读取并填入顶栏连接面板；不要提交或共享令牌。</p>
 <p>默认 <strong>Session UI</strong> 按会话展示用户消息、步骤、工具调用、产物、Gate 和审批。运行列表与历史 Run、diff、日志、PR 包和交付操作收在侧栏 <strong>高级 Advanced</strong>（<code>/advanced/runs</code>，旧仪表盘入口已重定向到这里）。</p>
 <p><strong>发起任务</strong>：首页 Composer 提供运行模式、工作流模板、执行代理三个下拉框。运行模式在「受控交付（Workflow）」与「一次性任务（Goal）」间切换；模板留空时由服务端回落轻量默认 <code>lightweight-delivery</code>，需要完整评审/QA 全链路时在下拉中显式选 <code>standard-delivery</code>；执行代理默认取 <code>.tekon/config.yaml</code> 的 <code>defaultAgent</code>（未配置时为 <code>claude-code</code>）。三个选择都参与执行计划查询，切换任一项都会按全量入参刷新「执行前计划」预览，缓存按入参区分、不会串用旧选择的计划。Goal 模式下模板下拉禁用且请求不带模板；<code>dsh-headless</code> 仅能在 Goal 下运行，选中后自动切到 Goal 并清空模板。高级 Advanced → 新建运行表单共用同一套代理常量与 Goal/DSH 互斥规则。Composer 用于新建运行，当前不能在原会话继续追问或中途转向。Goal 是一次性轻量任务，不进入交付链路；DSH 要求勾选联网不受限确认。</p>
@@ -380,7 +380,7 @@ tekon --version</code></pre>
 <p>Tekon 进程被强制结束后，它启动的 agent 等子进程可能还在运行。另一个 Tekon 进程在租约过期后把这个任务标为中断时，会核对这些进程组的首进程启动时间，一致才先发 SIGTERM，5 秒宽限期结束、发 SIGKILL 前再核对一次启动时间，确认进程组没有被系统回收复用后才发 SIGKILL；结果写入运行审计 <code>job.process-group</code>（<code>signalled</code>、<code>killed</code>、<code>escalation-skipped</code>、<code>start-time-mismatch</code> 或 <code>leader-gone</code>）。限制：进程启动后不到一个心跳（默认 10 秒）Tekon 就被结束的，来不及记录；首进程已经退出的进程组不处理；没有 <code>ps</code> 命令的平台（如 Windows）无法核对启动时间，遗留进程不会被自动结束。这几种情况下请手动结束剩下的进程。</p>
 <p>高级 Dashboard 在控制后读取一次状态，后续进展可能需要刷新。集成方可用带 <code>x-session-token</code> 的 <code>GET /api/sessions/:sessionId/events</code> 订阅 SSE，并通过 <code>sinceSeq</code>/<code>Last-Event-ID</code> 回放；该事件流不是完整权威运行日志。</p>
 <p><strong>角色与模板配置（Config）</strong>：侧栏「高级 Advanced → Config」分 Roles 与 Workflows 两个页签。Roles 列出内置与项目角色并集并标注来源；点开角色可查看当前生效的系统提示词，点「编辑 prompt」保存即写入项目级覆盖（内置角色先整目录物化到 <code>.tekon/roles/&lt;id&gt;/</code>，不改安装文件），保存需要会话令牌，无令牌时按钮提示先设置令牌。Workflows 页签浏览内置与项目工作流模板。旧版的 Constraints 页签已移除——它展示的是与真实配置不一致的静态参考内容。</p>
-<h3 id="71-暂停取消与恢复">7.1 暂停、取消与恢复</h3>
+<h3>7.1 暂停、取消与恢复</h3>
 <p>先核对原 Run 和当前状态。按钮反馈说明请求处理结果，后续仍需观察状态与退出证据。</p>
 <table><thead><tr><th>目的</th><th>操作与判断</th></tr></thead><tbody><tr><td>暂时停下</td><td>点“暂停”；请求记录后，活动 Agent/Gate 可继续到检查边界</td></tr><tr><td>继续原任务</td><td>点“恢复”；已受理不代表模型已启动，观察原 Run</td></tr><tr><td>结束任务</td><td>点“取消”，3 秒内再确认；检查实际终态和退出证据</td></tr><tr><td>补发取消</td><td>出现“重试取消”时在原运行处理投递或观察更新，不新建 Run</td></tr></tbody></table>
 <p>暂停的初始排队 Job 可先排空而不执行；恢复复用未排空的 Job，或由服务端安排恢复 Job，Run 身份不变。提示已有活跃任务时等待原任务处理。</p>
@@ -388,7 +388,7 @@ tekon --version</code></pre>
 <p><code>passed</code>、<code>cancelled</code> 终态不可恢复；<code>failed</code> 仅可经 §6.10.1 的 <code>tekon retry</code> 显式重试，裸恢复仍拒绝。取消回执不代表所有进程已退出；先通过或失败的 Run 保留原终态。CLI 可用 <code>tekon cancel --run-id &lt;runId&gt;</code> 结束指定运行。</p>
 <p>审批已记录但尚未恢复时，处理原 Run 的恢复，不再次批准。不要凭通知消失、按钮变化或 feed 缺新事件判断进程状态。</p>
 <p>正常关闭服务打断构建/测试检查时，已完成 Agent 或自动修复产物及对应 worktree 会保留；显式恢复继续未完成检查。修复本身未完成时可能重跑 Agent。若提示 worktree 关联或恢复证据缺失，先核查原产物和工作树，不新建任务绕过。主动取消仍不可恢复。</p>
-<h3 id="71-pause-cancel-and-resume">7.1 Pause, cancel and resume</h3>
+<h3>7.1 Pause, cancel and resume</h3>
 <p>Check the original Run and its current state. A control response describes request handling; inspect subsequent state and exit evidence.</p>
 <table><thead><tr><th>Intent</th><th>Action and result</th></tr></thead><tbody><tr><td>Pause</td><td>Choose Pause; the active Agent/Gate may continue to its next control boundary</td></tr><tr><td>Resume</td><td>Choose Resume; acceptance does not mean the model has started. Observe the original Run</td></tr><tr><td>Cancel</td><td>Choose Cancel and confirm within 3 seconds; check the actual terminal state and exit evidence</td></tr><tr><td>Retry cancellation</td><td>Repair pending delivery or observation on the original Run; no new Run is created</td></tr></tbody></table>
 <p>A paused initial queued Job may drain without execution. Resume reuses the pending Job or schedules recovery after it drains, keeping the original Run. If an active Job is reported, wait for it to settle.</p>
@@ -396,57 +396,57 @@ tekon --version</code></pre>
 <p>Terminal <code>passed</code>, <code>failed</code> and <code>cancelled</code> runs cannot resume. A cancellation receipt does not prove all processes exited; an earlier success or failure retains its result.</p>
 <p>If approval was recorded but recovery was not accepted, resume the original Run instead of approving again. Missing feed events, dismissed notices or changed controls do not prove process state.</p>
 <p>When normal service shutdown interrupts build/test checks, completed Agent or repair outputs and their worktree are retained. Explicit resume continues unfinished checks; an incomplete repair may run the Agent again. Inspect missing worktree association or recovery evidence on the original Run instead of bypassing the error with a new task. Explicit cancellation remains non-resumable.</p>
-<h2 id="8-如何判断结果是否可信">8. 如何判断结果是否可信</h2>
+<h2>8. 如何判断结果是否可信</h2>
 <p>按以下顺序核对，不能只看命令退出码：</p>
 <ol><li><strong>状态</strong>：workflow 是否 passed，是否仍有待审批项。</li><li><strong>范围</strong>：Changed Files 和 diff 是否符合需求与非目标。</li><li><strong>证据</strong>：需求、变更、测试、审阅产物能否对应验收标准。</li><li><strong>验证</strong>：Gate Logs 是否显示实际执行、结果与测试对象。</li><li><strong>交付</strong>：PR 包是否准确，远端 checks 是否已记录。</li><li><strong>评估</strong>：<code>eval readiness</code> 的失败项是否已解释或补齐。</li></ol>
 <p>证据不清时先补证据，再决定是否创建 PR 或批准高风险动作。</p>
-<h2 id="9-常见问题处理">9. 常见问题处理</h2>
-<h3 id="91-workflow-preflight-显示-missing-command">9.1 <code>workflow preflight</code> 显示 missing command</h3>
+<h2>9. 常见问题处理</h2>
+<h3>9.1 <code>workflow preflight</code> 显示 missing command</h3>
 <p>确认 <code>suggestedCommand</code> 的语义，写入 <code>.tekon/repo-profile.yaml</code> 后重跑预检。只有确实不适用且说明原因时才配置跳过；安全扫描不能借此绕过。</p>
-<h3 id="92-run-拒绝-dirty-base">9.2 run 拒绝 dirty base</h3>
+<h3>9.2 run 拒绝 dirty base</h3>
 <p>目标仓库有未提交业务改动。先提交、stash 或整理无关改动；明确需要带入当前改动时加 <code>--allow-dirty-base</code>。该参数只记录确认，不证明改动安全。</p>
-<h3 id="93-pending-human-gate">9.3 pending human gate</h3>
+<h3>9.3 pending human gate</h3>
 <p>运行 <code>approval summary</code> 和 <code>eval approval-summary</code>，通过 <code>review</code> 补齐证据。人工决定后用 <code>resume --approve-human</code> 批准，或 <code>approval reject</code> 拒绝。多个 pending decision 必须指定 <code>--decision-id</code>。</p>
-<h3 id="94-readiness-不通过">9.4 readiness 不通过</h3>
+<h3>9.4 readiness 不通过</h3>
 <p>先看 <code>review</code> 的失败检查，再沿证据入口查看日志和产物。常见原因包括 workflow/Gate 失败、待审批项、验收证据缺失、安全扫描失败，以及尚未准备 PR、创建 PR 或写回通过的远端 CI。</p>
-<h3 id="95-delivery-create-pr-失败">9.5 <code>delivery create-pr</code> 失败</h3>
+<h3>9.5 <code>delivery create-pr</code> 失败</h3>
 <p>检查 <code>gh auth status</code>、远端权限、主工作区、pre-PR readiness 和 delivery 日志。已有同分支 PR 时先确认是否已恢复 URL。结果不明时不要重复高风险命令。</p>
-<h3 id="96-ci-status-查询失败">9.6 <code>ci-status</code> 查询失败</h3>
+<h3>9.6 <code>ci-status</code> 查询失败</h3>
 <p>确认 Run 有 PR URL、<code>gh pr checks</code> 可用且权限足够；必要时用 <code>--selector &quot;&lt;PR URL 或分支&gt;&quot;</code> 指定。远端可能尚无 checks；非 GitHub host 仍需相应 adapter 支持。</p>
-<h3 id="97-artifact-被拒绝入库">9.7 Artifact 被拒绝入库</h3>
+<h3>9.7 Artifact 被拒绝入库</h3>
 <p>先查看 <code>tekon log --run-id &lt;runId&gt;</code> 中的节点失败原因和本次产物目录。常见原因是 manifest 缺失、声明文件不存在、JSON 未正确转义、schema 字段/类型不符或缺少必需产物；子进程退出 0 也不代表产物已通过导入。使用 JSON 序列化生成结构化内容，不把命令字符串填入枚举字段；按诊断修正生成方式，再通过原 Run 的合法恢复路径重试，不能跳过 schema 或把失败标记改成通过。</p>
 <p>产物也可能命中密钥或 token 模式。移除凭证，改用脱敏摘要；终态失败 Run 不能直接 resume。基础扫描不等于完整 DLP，诊断摘要也不能替代对原文件的本地检查。</p>
-<h3 id="98-web-写操作被拒绝">9.8 Web 写操作被拒绝</h3>
+<h3>9.8 Web 写操作被拒绝</h3>
 <p>核对会话令牌、<code>.tekon/web-session.json</code> 和目标项目范围。令牌文件缺失可重新 <code>init</code>，再用 <code>tekon ui --repo /path/to/project</code> 启动并打开完整 URL。手动启动 Web 时检查 <code>TEKON_PROJECT_ROOT</code>。</p>
-<h3 id="99-provider-运行失败">9.9 Provider 运行失败</h3>
+<h3>9.9 Provider 运行失败</h3>
 <p>先看 <code>run</code>、<code>status</code> 输出的原因和下一步（§6.6），再运行 <code>tekon doctor</code> 核对安装和认证方式。Codex 配置了 profile 时，可核对 profile 是否存在：</p>
 <pre><code>codex --version
 codex --profile &lt;profile&gt; --sandbox workspace-write --ask-for-approval on-request exec --help</code></pre>
 <p>这些命令仅核对 CLI 参数入口，不验证真实模型调用或认证成功。认证方式“未检测到”只是提示，凭据也可能来自 Tekon 看不到的位置；以实际运行结果为准。真实 workflow 节点会受控追加 <code>--add-dir &lt;TEKON_OUTPUT_DIR&gt;</code> 开放本节点产物目录。</p>
 <p>查看 <code>.tekon/runs/&lt;runId&gt;/&lt;nodeId&gt;/</code> 的 stdout/stderr、manifest 和产物；确认声明的文件存在且符合 schema，结构化 JSON 的 <code>title</code>、<code>body</code> 非空。不要通过参数覆盖 sandbox、approval 或危险 bypass，也不要把真实失败换成 mock 通过作为验收。</p>
 <p><a href="../reviews/2026-06-10-tekon-codex-self-bootstrap-report.md">历史 Codex 自举验证记录</a> 可供参考，不能替代当前任务的真实验证。</p>
-<h2 id="10-参数速查">10. 参数速查</h2>
-<h3 id="全局常见参数">全局常见参数</h3>
+<h2>10. 参数速查</h2>
+<h3>全局常见参数</h3>
 <p>以下是多个命令常用的参数，并非所有子命令都接受。</p>
 <table><thead><tr><th>参数</th><th>用途</th></tr></thead><tbody><tr><td><code>--help</code> / <code>-h</code></td><td>顶层命令概览；子命令摘要用 <code>tekon help &lt;command&gt;</code></td></tr><tr><td><code>--version</code> / <code>-v</code></td><td>版本号</td></tr><tr><td><code>--repo &lt;path&gt;</code></td><td>指定目标仓库</td></tr><tr><td><code>--run-id &lt;id&gt;</code></td><td>指定历史或非最近 Run</td></tr><tr><td><code>--approve-human</code></td><td>当次明确批准人工 Gate 或远端交付</td></tr><tr><td><code>--allow-dirty-base</code></td><td>允许基于未提交改动运行</td></tr><tr><td><code>--shape &lt;path&gt;</code></td><td>指定需求卡</td></tr><tr><td><code>--decision-id &lt;id&gt;</code></td><td>指定人工决策</td></tr></tbody></table>
-<h3 id="run-参数"><code>run</code> 参数</h3>
+<h3><code>run</code> 参数</h3>
 <table><thead><tr><th>参数</th><th>用途</th></tr></thead><tbody><tr><td><code>--template &lt;name&gt;</code></td><td>指定模板，默认 <code>lightweight-delivery</code>（已塑形需求卡的推荐模板优先于缺省默认）</td></tr><tr><td><code>--goal</code></td><td>一次性轻量目标；与 <code>--template</code> 互斥，默认不接受源码修改</td></tr><tr><td><code>--agent &lt;name&gt;</code></td><td><code>claude-code</code>、<code>codex</code>、<code>mock</code> 或仅 Goal 可用的 <code>dsh-headless</code>；默认取 <code>defaultAgent</code>，未配置时为 <code>claude-code</code></td></tr><tr><td><code>--demand-file &lt;path&gt;</code></td><td>指定已批准需求卡；<code>--draft-file</code> 也受支持</td></tr><tr><td><code>--acknowledge-unrestricted-network</code></td><td>显式确认 DSH 等所用后端的联网不受限边界</td></tr><tr><td><code>--dynamic --dry-run</code></td><td>动态预览；普通 workflow/Goal 不支持 <code>--dry-run</code></td></tr><tr><td><code>--request-id &lt;id&gt;</code></td><td>原意图重试标识；8–128 个 ASCII 字母、数字、下划线或连字符</td></tr><tr><td><code>--save-as &lt;name&gt;</code></td><td>保存动态预览模板</td></tr><tr><td><code>--timeout-ms &lt;ms&gt;</code></td><td>真实 Provider 外层总超时</td></tr><tr><td><code>--no-progress-timeout-ms &lt;ms&gt;</code></td><td>无 stdout/stderr 或受控产物文件进展超时</td></tr><tr><td><code>--progress-heartbeat-ms &lt;ms&gt;</code></td><td>progress JSON 心跳间隔</td></tr></tbody></table>
-<h3 id="draft-shape-参数"><code>draft shape</code> 参数</h3>
+<h3><code>draft shape</code> 参数</h3>
 <table><thead><tr><th>参数</th><th>用途</th></tr></thead><tbody><tr><td><code>--no-write</code></td><td>预览需求卡，不写入需求卡文件</td></tr><tr><td><code>--format json</code></td><td>输出 JSON</td></tr></tbody></table>
-<h3 id="delivery-ci-watch-参数"><code>delivery ci-watch</code> 参数</h3>
+<h3><code>delivery ci-watch</code> 参数</h3>
 <table><thead><tr><th>参数</th><th>用途</th></tr></thead><tbody><tr><td><code>--selector &lt;值&gt;</code></td><td>指定 PR URL 或分支</td></tr><tr><td><code>--max-attempts &lt;n&gt;</code></td><td>最大查询次数</td></tr><tr><td><code>--interval-ms &lt;ms&gt;</code></td><td>初始轮询间隔</td></tr><tr><td><code>--backoff &lt;n&gt;</code></td><td>退避倍率</td></tr></tbody></table>
-<h2 id="11-使用说明">11. 使用说明</h2>
+<h2>11. 使用说明</h2>
 <p>优先用于内部工具、测试与文档补齐、低风险缺陷，以及可回滚、可人工审阅的中小需求。</p>
 <p>交付质量取决于需求、仓库检查、真实 Provider 和人工审阅。保留失败证据与恢复记录；合入、上线、权限扩大等决策始终由人控制。</p>
-<h2 id="12-每次迭代后的手册更新规则">12. 每次迭代后的手册更新规则</h2>
+<h2>12. 每次迭代后的手册更新规则</h2>
 <p>CLI/Web 入口、参数、Gate、评估、产物目录、Provider、安全边界或故障处理变化后，应核对本手册，并同步 HTML 人审版。</p>
 <p>更新时说明当前行为和限制，核对示例与源码；仅文档变更检查结构、链接和中英对应，不据此宣称运行行为已验收。无需更新时，在交付说明中注明理由。</p>
 <p>主稿：<code>docs/manual/tekon-user-manual.md</code>；人审版：<code>docs/manual/tekon-user-manual.html</code>。</p>
-<h2 id="13-多-agent-工作台与部署指南">13. 多 Agent 工作台与部署指南</h2>
+<h2>13. 多 Agent 工作台与部署指南</h2>
 <p>v0.41.0 起，Tekon Web 升级为统一的双栏桌面工作台（Semi Design 浅色/深色双主题），面向「静态模板编排 + 动态编排 + 双层上下文传递（通用上下文 + 固化文档）」的多 Agent 协作流程，同时保持 CLI 与全部历史后端 RPC 兼容。</p>
-<h3 id="131-环境前置条件">13.1 环境前置条件</h3>
+<h3>13.1 环境前置条件</h3>
 <table><thead><tr><th>依赖</th><th>要求</th><th>检查命令</th></tr></thead><tbody><tr><td>Node.js</td><td><code>^20.19.0</code> 或 <code>&gt;=22.12.0</code>（已测 20.19 / 22.12 / 24.x）</td><td><code>node -v</code></td></tr><tr><td>Git</td><td>任意现行版本（worktree 隔离需 Git 仓库；<code>workspace: none</code> 模板可在任意目录运行）</td><td><code>git --version</code></td></tr><tr><td>pnpm</td><td><code>10.12.1</code>（源码部署时由 Corepack 或 <code>npm exec</code> 提供）</td><td><code>pnpm -v</code></td></tr><tr><td>本机 Agent CLI</td><td>至少安装并登录其一：<code>claude</code>（Claude Code）或 <code>codex</code>（Codex CLI）</td><td><code>tekon doctor</code></td></tr></tbody></table>
-<h3 id="132-方式-a本机一键安装与升级推荐">13.2 方式 A：本机一键安装与升级（推荐）</h3>
+<h3>13.2 方式 A：本机一键安装与升级（推荐）</h3>
 <pre><code># 1. 安装（自动克隆仓库、安装依赖、构建全量包并配置 tekon 命令）
 curl -fsSL https://raw.githubusercontent.com/zesming/tekon/main/scripts/install.sh | bash
 
@@ -461,7 +461,7 @@ tekon update</code></pre>
 tekon init
 tekon ui</code></pre>
 <p>终端会输出带会话鉴权片段的本地地址（默认端口为 3000，如 <code>http://127.0.0.1:3000/#token=&lt;session-token&gt;</code>，可通过 <code>--port 4173</code> 自定义端口），直接在浏览器打开即可；令牌仅通过 URL Fragment 在本地捕获并写入当前标签页 <code>sessionStorage</code>，不会随 HTTP 请求或 <code>Referer</code> 泄露到服务端。</p>
-<h3 id="133-方式-b从源码构建与生产模式启动">13.3 方式 B：从源码构建与生产模式启动</h3>
+<h3>13.3 方式 B：从源码构建与生产模式启动</h3>
 <p>适用于离线内网、二次开发或自定义端口部署：</p>
 <pre><code>git clone https://github.com/zesming/tekon.git
 cd tekon
@@ -472,7 +472,7 @@ pnpm build
 # 在目标工作区以生产静态产物模式启动（默认仅监听 127.0.0.1）
 node packages/cli/dist/index.js ui --repo /path/to/your-workspace --port 4173</code></pre>
 <p>构建产物位置：<code>packages/core/dist</code>、<code>packages/cli/dist</code> 与 <code>packages/web/dist</code>（严格 CSP <code>script-src 'self'</code>，零内联脚本）。</p>
-<h3 id="134-本机-agent-探测与自定义-agent-配置">13.4 本机 Agent 探测与自定义 Agent 配置</h3>
+<h3>13.4 本机 Agent 探测与自定义 Agent 配置</h3>
 <p>打开 Web 左下角 <strong>设置 → Agent 与上下文</strong> 可查看实时探测结果并随时点击 <strong>重新探测</strong>（默认 60 秒缓存，单次探测严格钳制在 5 秒内）。</p>
 <ul><li><strong>内置自动探测</strong>：自动检测 <code>claude-code</code>、<code>codex</code>（及本机配置的模型清单与登录状态）。</li><li><strong>扩展自定义本地 Agent</strong>：仅从当前用户主目录 <code>~/.tekon/agents.yaml</code> 读取（出于安全边界，项目仓库内的 <code>.tekon/config.yaml</code> 禁止注入可执行命令或自定义 Agent）：</li></ul>
 <pre><code># ~/.tekon/agents.yaml
@@ -487,8 +487,8 @@ agents:
       - medium
       - high</code></pre>
 <p>在 <strong>设置 → 角色管理</strong> 中为每个角色通过级联选择器绑定「Agent（带品牌图标）→ 模型 → Effort」，保存后即可在静态模板或动态编排中跨 Provider 混排（例如节点 1 用 Codex、节点 2 用 Claude Code、节点 3 独立隔离评审、节点 4 续接节点 2 会话）。</p>
-<h3 id="135-后台常驻部署macos-launchd-linux-systemd">13.5 后台常驻部署（macOS launchd / Linux systemd）</h3>
-<h4 id="macoslibrarylaunchagentsdevtekonuiplist">macOS（<code>~/Library/LaunchAgents/dev.tekon.ui.plist</code>）</h4>
+<h3>13.5 后台常驻部署（macOS launchd / Linux systemd）</h3>
+<h4>macOS（<code>~/Library/LaunchAgents/dev.tekon.ui.plist</code>）</h4>
 <p>以下路径按 <code>scripts/install.sh</code> 默认目录 <code>TEKON_HOME=$HOME/.tekon</code> 编写；如安装时自定义了 <code>TEKON_HOME</code>，请替换为对应路径：</p>
 <pre><code>&lt;?xml version=&quot;1.0&quot; encoding=&quot;UTF-8&quot;?&gt;
 &lt;!DOCTYPE plist PUBLIC &quot;-//Apple//DTD PLIST 1.0//EN&quot; &quot;http://www.apple.com/DTDs/PropertyList-1.0.dtd&quot;&gt;
@@ -516,7 +516,7 @@ agents:
 &lt;/dict&gt;
 &lt;/plist&gt;</code></pre>
 <p>加载服务：<code>launchctl load -w ~/Library/LaunchAgents/dev.tekon.ui.plist</code>，查看启动链接：<code>head -n 20 /tmp/tekon-ui.out.log</code>（注意妥善保护日志与 <code>.tekon/web-session.json</code> 的 600 权限）。</p>
-<h4 id="linuxconfigsystemdusertekon-uiservice">Linux（<code>~/.config/systemd/user/tekon-ui.service</code>）</h4>
+<h4>Linux（<code>~/.config/systemd/user/tekon-ui.service</code>）</h4>
 <pre><code>[Unit]
 Description=Tekon Multi-Agent Workbench UI
 After=network.target
@@ -532,70 +532,141 @@ RestartSec=3
 [Install]
 WantedBy=default.target</code></pre>
 <p>启用服务：<code>systemctl --user daemon-reload &amp;&amp; systemctl --user enable --now tekon-ui.service</code>。</p>
-<h3 id="136-安全边界与远程访问建议">13.6 安全边界与远程访问建议</h3>
-<ol><li><strong>默认仅绑定回环地址（<code>127.0.0.1</code>）</strong>：Tekon UI 可驱动本机 Agent 执行工作流，严禁直接绑定 <code>0.0.0.0</code> 暴露在不可信网络。如需在远程开发机上使用，请通过 <strong>SSH 本地端口转发</strong>安全访问： <pre><code>ssh -N -L 4173:127.0.0.1:4173 user@remote-host</code></pre></li><li><strong>会话鉴权与 CSRF 防护</strong>：全部工作台写操作与上下文/配置读取接口强制 <code>x-session-token</code> 校验、本地 Host 白名单及 Origin/<code>Sec-Fetch-Site</code> 校验。</li><li><strong>凭据与文件安全</strong>：参考附件、通用交接摘要与固化文档均经过敏感凭据扫描/脱敏；节点输出目录严格拒绝符号链接与目录逃逸。</li><li><strong>常用工作台快捷键与视图调节</strong>： <ul><li>顶栏 <code>[↔]</code> 切换内容宽度（<strong>正常 760px / 宽 1080px / 全宽 100%</strong>），窗口小于设定宽度时自动收窄并保证零横向滚动条，切换不丢失表单草稿；</li><li>侧栏底部一键切换 <strong>浅色 / 深色模式</strong> 并持久化；</li><li>流程进度默认以 <strong>顶部点线</strong> 收起展示，可一键展开或切换为 <strong>右侧竖向进度轨</strong>（窄屏 ≤900px 自动回落顶部点线）；</li><li><code>Esc</code> 按层级关闭弹窗与抽屉（宽度菜单 → 终止确认条 → 右侧文档/上下文抽屉 → 窄屏左侧栏）。</li></ul></li></ol>
-<h3 id="137-跨-agent-能力交接执行回溯与只读沙箱v0420">13.7 跨 Agent 能力交接、执行回溯与只读沙箱（v0.42.0+）</h3>
-<ol><li><strong>跨 Agent 能力交接（<code>tekon handoff</code> 与 Web 交接卡片）</strong>： <ul><li>当模板节点声明 <code>executionTarget: external</code> 或 <code>requires: [computer_use]</code> 等本机 Agent 未具备的能力时，Tekon 按「本机确定性模拟器 CLI（<code>xcrun</code>/<code>idb</code>/<code>adb</code>/<code>hdc</code>） &gt; 本机 Agent 能力 &gt; 外部任务交接」路由；缺少本地能力时自动在 <code>.tekon/runs/&lt;runId&gt;/handoffs/&lt;requestId&gt;/</code> 生成交接包（<code>task.md</code>、<code>handoff-request.json</code>、<code>context-manifest.json</code>）并暂停在 <code>awaiting_external</code>。</li><li>可在 Web 节点卡片一键复制 <code>task.md</code> 粘贴至 ChatGPT Desktop 等外部端执行，或通过 CLI 管理： <pre><code>tekon handoff show &lt;runId&gt;
-tekon handoff export &lt;runId&gt; --out ./handoff-bundle
-tekon handoff submit &lt;runId&gt; --request &lt;reqId&gt; --token &lt;handoffToken&gt; \
-  --executor &quot;chatgpt-desktop&quot; --summary &quot;实测通过&quot; \
-  --doc ./report.md --evidence ./screenshot.png
-tekon handoff reject &lt;runId&gt; --request &lt;reqId&gt; --reason &quot;环境不可用&quot;</code></pre></li><li>回传结果强制校验 <code>handoffToken</code>、有效期、输入指纹/代码提交绑定、幂等键与敏感凭据扫描；二进制证据按 SHA-256 归档在 <code>.tekon/runs/&lt;runId&gt;/evidence/</code>（单文件 ≤20MB、单次 ≤50MB、拒绝软链与越界），入库后自动续跑下游节点。</li></ul></li><li><strong>上下文效率与只读沙箱</strong>： <ul><li>同角色复用默认无状态（<code>auto</code> 走稳定前缀以利用 Provider Prompt Cache）；仅显式 <code>contextMode: reuse</code> 且满足匹配键一致、非 <code>worktree</code>、5 分钟 TTL 与无中途压缩/返工四条件时走增量 Delta Prompt。</li><li><code>workspace: none</code> 节点强制只读沙箱（Codex <code>--sandbox read-only</code>，Claude 禁用 <code>Edit/Write/NotebookEdit</code>）；上游 <code>worktree</code> 节点提升提交后，下游只读节点（如 <code>quick-dev</code> 评审）自动挂载 <code>sourceCommit</code> 的独立 detached 只读快照，不受主工作区未提交脏改动干扰。</li></ul></li><li><strong>执行回溯与审计链</strong>： <ul><li>节点、动态规划、追问与外部交接的每次尝试均落盘脱敏 Prompt（<code>prompt.redacted.md</code>）与 <code>context-manifest.json</code>，并在 SQLite Schema v9 的 <code>execution_attempts</code> / <code>provider_invocations</code> / <code>blueprint_versions</code> 与 <code>audit_events</code> 哈希链中留档；Web 右侧上下文抽屉支持直接查看每次尝试的缓存命中率、费用、脱敏 Prompt 与审计链覆盖状态。</li></ul></li></ol>
-<h3 id="138-m1a-ade-核心闭环多项目-hub统一工具链自动容灾code-diff-与并行-dagv0440">13.8 M1a ADE 核心闭环：多项目 Hub、统一工具链、自动容灾、Code Diff 与并行 DAG（v0.44.0）</h3>
-<ol><li><strong>多项目 Hub 与作用域令牌（CLI + Web）</strong>： <ul><li>启动 <code>tekon ui</code> 即启用单进程本地 Hub（元数据库 <code>~/.tekon/hub/hub.sqlite</code>）。可通过 Web 左下角项目切换器或 CLI 管理纳管仓库与作用域令牌： <pre><code>tekon project list
-tekon project add /path/to/repo --name my-app
-tekon project remove &lt;projectId&gt;
-tekon token list
-tekon token create --label ci-reader --scopes read,operate --projects &lt;projectId&gt; --ttl-days 30
-tekon token revoke &lt;principalId&gt;</code></pre></li><li>令牌吊销立即返回 <code>401</code> 并切断关联 SSE；逃生舱与高危设置固定要求 <code>ownerSessionOnly</code>。</li></ul></li><li><strong>统一 L1 工具链（Skills/MCP）与角色 Persona</strong>： <ul><li>全局工具锁文件位于 <code>~/.tekon/tools/tools.lock.json</code>，可通过 Web「设置 → 工具」或 CLI 统一维护： <pre><code>tekon skill list | add &lt;path-or-url&gt; | update &lt;id&gt; | remove &lt;id&gt;
-tekon mcp list | add &lt;id&gt; --command &lt;bin&gt; [--arg=&lt;val&gt;] | remove &lt;id&gt;
-tekon role save &lt;id&gt; --global</code></pre></li><li>角色 Persona 支持绑定专属 Skills/MCP 与备选模型链（<code>fallbacks</code>、<code>fallbackPolicy</code>、<code>maxCostMultiplier</code>）；内置 <code>architect</code> 角色与 <code>devflow</code> 模板开箱可用。</li></ul></li><li><strong>自动容灾与无损脏工作树重置</strong>： <ul><li>当主模型返回 429/503/限额或不可用时，熔断器按策略自动切换符合只读与成本约束的备选模型（Web 顶栏显示熔断状态横幅并支持手动重置）。</li><li>切换前自动执行脏工作树字节级严格 UTF-8 校验（保留 BOM 与 POSIX 权限位，遇二进制/软链/非 UTF-8 路径或人工接管改动 fail-closed 保留现场），脱敏归档后写入 <code>0o600</code> 本地无损恢复快照（<code>.recovery.local.json</code>）再安全重置。</li></ul></li><li><strong>Code Diff 行级批注打回、IDE/终端逃生舱与并行 DAG</strong>： <ul><li>在任务详情页可展开结构化 Code Diff 审阅器，对任意行添加草稿批注并原子提交返工（返工后行号自动迁移）；支持一键在本机 IDE/终端或 SSH 远程打开当前 worktree（人工修改受 <code>releaseLease</code>、<code>cleanupRun</code> 与 <code>tekon clean</code> 默认保护，显式覆写需 <code>--force</code>）。</li><li>模板节点支持通过 <code>dependsOn</code>、<code>writeScope</code> 与 <code>merge: true</code> 编排并行 <code>worktree</code> 波次与隔离 detached Fan-in 合并；发生冲突时暂停并保留人工解决现场，解决提交后在 Web 恢复合并。</li></ul></li></ol>
-<h3 id="139-m1b-随身控制面移动-pwa设备配对web-pushpasskey-与飞书-imv0450">13.9 M1b 随身控制面：移动 PWA、设备配对、Web Push、Passkey 与飞书 IM（v0.45.0）</h3>
-<ol><li><strong>安全远程启动（私网 TLS 优先 / 反向代理）</strong>： <ul><li>默认仍仅绑定回环 <code>127.0.0.1</code>。若要在局域网或 Tailscale 私网直接远程访问，<strong>必须同时提供 TLS 证书与私钥</strong>；若前置 HTTPS 反向代理（如 Tailscale Serve / Caddy），仅允许回环监听并显式声明 <code>https://</code> 公网地址： <pre><code># 方式 A：直接原生 TLS 监听私网 IP
-tekon ui --host 100.64.0.10 --tls-cert ./cert.pem --tls-key ./key.pem --public-url https://tekon.tailnet.ts.net
-# 方式 B：回环监听 + HTTPS 反向代理
-tekon ui --host 127.0.0.1 --trust-proxy --public-url https://tekon.tailnet.ts.net</code></pre></li></ul></li><li><strong>零信任设备配对与响应式移动 PWA</strong>： <ul><li>在 Web「设置 → 设备与 IM」或 CLI 生成 5 分钟内单次有效的防提权配对链接（<code>#pair=</code>），手机打开后自动兑换独立可吊销令牌并从地址栏清除 hash；iOS Safari（16.4+）可通过「分享 → 添加到主屏幕」以独立 PWA 运行并启用底部导航与 Web Push： <pre><code>tekon pair create --label &quot;iPhone PWA&quot; --scopes read,operate,approve --projects &quot;*&quot; --ttl-days 30
-tekon device list
-tekon device revoke &lt;deviceId&gt;</code></pre></li><li>吊销设备后原子清理对应 Principal 与 Web Push 订阅，并在 1 秒内切断活跃 SSE 连接。</li></ul></li><li><strong>Passkey 二次强认证与 RFC 8291 Web Push</strong>： <ul><li>远程已配对设备触发高危动作（如任务页或交付页点击「创建 PR」）时，系统自动要求完成绑定具体 <code>(projectId, action, resourceId)</code> 的 W3C WebAuthn Passkey 二次强认证。</li><li>Web Push 载荷经 RFC 8291 <code>aes128gcm</code> 端到端加密且<strong>绝不携带代码、Prompt 或密钥</strong>（仅含任务标题、枚举状态与同源跳转路径）；推送网络层强制校验公开 IPv4/IPv6 CIDR 与单次独立连接 DNS 钉扎防 SSRF。</li></ul></li><li><strong>飞书（Lark）纯出站长连接 IM 双向控制</strong>： <ul><li>基于本机已登录的 <code>lark-cli</code>（纯出站 WebSocket，<strong>无需暴露公网 Webhook 端口</strong>），支持持久化配置与快捷启动： <ul><li><strong>Web 快捷配置（推荐）</strong>：打开 Web「设置 → 设备与 IM」，在「飞书 IM 网关」卡片中直接从本机 <code>lark-cli</code> Profile 下拉列表选择目标机器人（例如隔离 Profile <code>tekon</code>，避免干扰宿主机原有默认助手），勾选「启动 <code>tekon ui</code> 时自动连接」并保存即可热生效（运行中会自动等待旧机器人出站消息完成后无缝热切换，无需重启 Hub）。</li><li><strong>CLI 精简命令</strong>：首次持久化配置或临时覆盖均支持短参数，配置自动连接后日常启动仅需 <code>tekon ui</code>： <pre><code># 一次配置持久化（保存到 ~/.tekon/hub/hub.sqlite）
-tekon im config --profile tekon --auto-start
-# 之后日常直接启动（自动按已保存 Profile 连接飞书）
-tekon ui
+<h3>13.6 安全边界与远程访问建议</h3>
+<ol><li>**默认仅绑定回环地址（<code>127.0.0.1</code>）**：Tekon UI 可驱动本机 Agent 执行工作流，严禁直接绑定 <code>0.0.0.0</code> 暴露在不可信网络。如需在远程开发机上使用，请通过 <strong>SSH 本地端口转发</strong>安全访问：</li></ol>
+<pre><code>   ssh -N -L 4173:127.0.0.1:4173 user@remote-host</code></pre>
+<ol><li><strong>会话鉴权与 CSRF 防护</strong>：全部工作台写操作与上下文/配置读取接口强制 <code>x-session-token</code> 校验、本地 Host 白名单及 Origin/<code>Sec-Fetch-Site</code> 校验。</li><li><strong>凭据与文件安全</strong>：参考附件、通用交接摘要与固化文档均经过敏感凭据扫描/脱敏；节点输出目录严格拒绝符号链接与目录逃逸。</li><li><strong>常用工作台快捷键与视图调节</strong>：</li></ol>
+<ul><li>顶栏 <code>[↔]</code> 切换内容宽度（<strong>正常 760px / 宽 1080px / 全宽 100%</strong>），窗口小于设定宽度时自动收窄并保证零横向滚动条，切换不丢失表单草稿；</li><li>侧栏底部一键切换 <strong>浅色 / 深色模式</strong> 并持久化；</li><li>流程进度默认以 <strong>顶部点线</strong> 收起展示，可一键展开或切换为 <strong>右侧竖向进度轨</strong>（窄屏 ≤900px 自动回落顶部点线）；</li><li><code>Esc</code> 按层级关闭弹窗与抽屉（宽度菜单 → 终止确认条 → 右侧文档/上下文抽屉 → 窄屏左侧栏）。</li></ul>
+<h3>13.7 跨 Agent 能力交接、执行回溯与只读沙箱（v0.42.0+）</h3>
+<ol><li>**跨 Agent 能力交接（<code>tekon handoff</code> 与 Web 交接卡片）**：</li></ol>
+<ul><li>当模板节点声明 <code>executionTarget: external</code> 或 <code>requires: [computer_use]</code> 等本机 Agent 未具备的能力时，Tekon 按「本机确定性模拟器 CLI（<code>xcrun</code>/<code>idb</code>/<code>adb</code>/<code>hdc</code>） &gt; 本机 Agent 能力 &gt; 外部任务交接」路由；缺少本地能力时自动在 <code>.tekon/runs/&lt;runId&gt;/handoffs/&lt;requestId&gt;/</code> 生成交接包（<code>task.md</code>、<code>handoff-request.json</code>、<code>context-manifest.json</code>）并暂停在 <code>awaiting_external</code>。</li><li>可在 Web 节点卡片一键复制 <code>task.md</code> 粘贴至 ChatGPT Desktop 等外部端执行，或通过 CLI 管理：</li></ul>
+<pre><code>     tekon handoff show &lt;runId&gt;
+     tekon handoff export &lt;runId&gt; --out ./handoff-bundle
+     tekon handoff submit &lt;runId&gt; --request &lt;reqId&gt; --token &lt;handoffToken&gt; \
+       --executor &quot;chatgpt-desktop&quot; --summary &quot;实测通过&quot; \
+       --doc ./report.md --evidence ./screenshot.png
+     tekon handoff reject &lt;runId&gt; --request &lt;reqId&gt; --reason &quot;环境不可用&quot;</code></pre>
+<ul><li>回传结果强制校验 <code>handoffToken</code>、有效期、输入指纹/代码提交绑定、幂等键与敏感凭据扫描；二进制证据按 SHA-256 归档在 <code>.tekon/runs/&lt;runId&gt;/evidence/</code>（单文件 ≤20MB、单次 ≤50MB、拒绝软链与越界），入库后自动续跑下游节点。</li></ul>
+<ol><li><strong>上下文效率与只读沙箱</strong>：</li></ol>
+<ul><li>同角色复用默认无状态（<code>auto</code> 走稳定前缀以利用 Provider Prompt Cache）；仅显式 <code>contextMode: reuse</code> 且满足匹配键一致、非 <code>worktree</code>、5 分钟 TTL 与无中途压缩/返工四条件时走增量 Delta Prompt。</li><li><code>workspace: none</code> 节点强制只读沙箱（Codex <code>--sandbox read-only</code>，Claude 禁用 <code>Edit/Write/NotebookEdit</code>）；上游 <code>worktree</code> 节点提升提交后，下游只读节点（如 <code>quick-dev</code> 评审）自动挂载 <code>sourceCommit</code> 的独立 detached 只读快照，不受主工作区未提交脏改动干扰。</li></ul>
+<ol><li><strong>执行回溯与审计链</strong>：</li></ol>
+<ul><li>节点、动态规划、追问与外部交接的每次尝试均落盘脱敏 Prompt（<code>prompt.redacted.md</code>）与 <code>context-manifest.json</code>，并在 SQLite Schema v9 的 <code>execution_attempts</code> / <code>provider_invocations</code> / <code>blueprint_versions</code> 与 <code>audit_events</code> 哈希链中留档；Web 右侧上下文抽屉支持直接查看每次尝试的缓存命中率、费用、脱敏 Prompt 与审计链覆盖状态。</li></ul>
+<h3>13.8 M1a ADE 核心闭环：多项目 Hub、统一工具链、自动容灾、Code Diff 与并行 DAG（v0.44.0）</h3>
+<ol><li><strong>多项目 Hub 与作用域令牌（CLI + Web）</strong>：</li></ol>
+<ul><li>启动 <code>tekon ui</code> 即启用单进程本地 Hub（元数据库 <code>~/.tekon/hub/hub.sqlite</code>）。可通过 Web 左下角项目切换器或 CLI 管理纳管仓库与作用域令牌：</li></ul>
+<pre><code>     tekon project list
+     tekon project add /path/to/repo --name my-app
+     tekon project remove &lt;projectId&gt;
+     tekon token list
+     tekon token create --label ci-reader --scopes read,operate --projects &lt;projectId&gt; --ttl-days 30
+     tekon token revoke &lt;principalId&gt;</code></pre>
+<ul><li>令牌吊销立即返回 <code>401</code> 并切断关联 SSE；逃生舱与高危设置固定要求 <code>ownerSessionOnly</code>。</li></ul>
+<ol><li><strong>统一 L1 工具链（Skills/MCP）与角色 Persona</strong>：</li></ol>
+<ul><li>全局工具锁文件位于 <code>~/.tekon/tools/tools.lock.json</code>，可通过 Web「设置 → 工具」或 CLI 统一维护：</li></ul>
+<pre><code>     tekon skill list | add &lt;path-or-url&gt; | update &lt;id&gt; | remove &lt;id&gt;
+     tekon mcp list | add &lt;id&gt; --command &lt;bin&gt; [--arg=&lt;val&gt;] | remove &lt;id&gt;
+     tekon role save &lt;id&gt; --global</code></pre>
+<ul><li>角色 Persona 支持绑定专属 Skills/MCP 与备选模型链（<code>fallbacks</code>、<code>fallbackPolicy</code>、<code>maxCostMultiplier</code>）；内置 <code>architect</code> 角色与 <code>devflow</code> 模板开箱可用。</li></ul>
+<ol><li><strong>自动容灾与无损脏工作树重置</strong>：</li></ol>
+<ul><li>当主模型返回 429/503/限额或不可用时，熔断器按策略自动切换符合只读与成本约束的备选模型（Web 顶栏显示熔断状态横幅并支持手动重置）。</li><li>切换前自动执行脏工作树字节级严格 UTF-8 校验（保留 BOM 与 POSIX 权限位，遇二进制/软链/非 UTF-8 路径或人工接管改动 fail-closed 保留现场），脱敏归档后写入 <code>0o600</code> 本地无损恢复快照（<code>.recovery.local.json</code>）再安全重置。</li></ul>
+<ol><li><strong>Code Diff 行级批注打回、IDE/终端逃生舱与并行 DAG</strong>：</li></ol>
+<ul><li>在任务详情页可展开结构化 Code Diff 审阅器，对任意行添加草稿批注并原子提交返工（返工后行号自动迁移）；支持一键在本机 IDE/终端或 SSH 远程打开当前 worktree（人工修改受 <code>releaseLease</code>、<code>cleanupRun</code> 与 <code>tekon clean</code> 默认保护，显式覆写需 <code>--force</code>）。</li><li>模板节点支持通过 <code>dependsOn</code>、<code>writeScope</code> 与 <code>merge: true</code> 编排并行 <code>worktree</code> 波次与隔离 detached Fan-in 合并；发生冲突时暂停并保留人工解决现场，解决提交后在 Web 恢复合并。</li></ul>
+<h3>13.9 M1b 随身控制面：移动 PWA、设备配对、Web Push、Passkey 与飞书 IM（v0.45.0）</h3>
+<ol><li><strong>安全远程启动（私网 TLS 优先 / 反向代理）</strong>：</li></ol>
+<ul><li>默认仍仅绑定回环 <code>127.0.0.1</code>。若要在局域网或 Tailscale 私网直接远程访问，<strong>必须同时提供 TLS 证书与私钥</strong>；若前置 HTTPS 反向代理（如 Tailscale Serve / Caddy），仅允许回环监听并显式声明 <code>https://</code> 公网地址：</li></ul>
+<pre><code>     # 方式 A：直接原生 TLS 监听私网 IP
+     tekon ui --host 100.64.0.10 --tls-cert ./cert.pem --tls-key ./key.pem --public-url https://tekon.tailnet.ts.net
+     # 方式 B：回环监听 + HTTPS 反向代理
+     tekon ui --host 127.0.0.1 --trust-proxy --public-url https://tekon.tailnet.ts.net</code></pre>
+<ol><li><strong>零信任设备配对与响应式移动 PWA</strong>：</li></ol>
+<ul><li>在 Web「设置 → 设备与 IM」或 CLI 生成 5 分钟内单次有效的防提权配对链接（<code>#pair=</code>），手机打开后自动兑换独立可吊销令牌并从地址栏清除 hash；iOS Safari（16.4+）可通过「分享 → 添加到主屏幕」以独立 PWA 运行并启用底部导航与 Web Push：</li></ul>
+<pre><code>     tekon pair create --label &quot;iPhone PWA&quot; --scopes read,operate,approve --projects &quot;*&quot; --ttl-days 30
+     tekon device list
+     tekon device revoke &lt;deviceId&gt;</code></pre>
+<ul><li>吊销设备后原子清理对应 Principal 与 Web Push 订阅，并在 1 秒内切断活跃 SSE 连接。</li></ul>
+<ol><li><strong>Passkey 二次强认证与 RFC 8291 Web Push</strong>：</li></ol>
+<ul><li>远程已配对设备触发高危动作（如任务页或交付页点击「创建 PR」）时，系统自动要求完成绑定具体 <code>(projectId, action, resourceId)</code> 的 W3C WebAuthn Passkey 二次强认证。</li><li>Web Push 载荷经 RFC 8291 <code>aes128gcm</code> 端到端加密且<strong>绝不携带代码、Prompt 或密钥</strong>（仅含任务标题、枚举状态与同源跳转路径）；推送网络层强制校验公开 IPv4/IPv6 CIDR 与单次独立连接 DNS 钉扎防 SSRF。</li></ul>
+<ol><li><strong>飞书（Lark）纯出站长连接 IM 双向控制</strong>：</li></ol>
+<ul><li>基于本机已登录的 <code>lark-cli</code>（纯出站 WebSocket，<strong>无需暴露公网 Webhook 端口</strong>），支持持久化配置与快捷启动：</li><li><strong>Web 快捷配置（推荐）</strong>：打开 Web「设置 → 设备与 IM」，在「飞书 IM 网关」卡片中直接从本机 <code>lark-cli</code> Profile 下拉列表选择目标机器人（例如隔离 Profile <code>tekon</code>，避免干扰宿主机原有默认助手），勾选「启动 <code>tekon ui</code> 时自动连接」并保存即可热生效（运行中会自动等待旧机器人出站消息完成后无缝热切换，无需重启 Hub）。</li><li><strong>CLI 精简命令</strong>：首次持久化配置或临时覆盖均支持短参数，配置自动连接后日常启动仅需 <code>tekon ui</code>：</li></ul>
+<pre><code>       # 一次配置持久化（保存到 ~/.tekon/hub/hub.sqlite）
+       tekon im config --profile tekon --auto-start
+       # 之后日常直接启动（自动按已保存 Profile 连接飞书）
+       tekon ui
 
-# 也支持单次覆盖或临时跳过自动连接（同时向后兼容 --im-lark / --im-lark-profile）
-tekon ui --lark                 # 使用已保存或默认 Profile 立即连接
-tekon ui --lark tekon           # 单次指定 Profile（亦支持 --lark=tekon）
-tekon ui --no-lark              # 本次启动显式跳过飞书自动连接
+       # 也支持单次覆盖或临时跳过自动连接（同时向后兼容 --im-lark / --im-lark-profile）
+       tekon ui --lark                 # 使用已保存或默认 Profile 立即连接
+       tekon ui --lark tekon           # 单次指定 Profile（亦支持 --lark=tekon）
+       tekon ui --no-lark              # 本次启动显式跳过飞书自动连接
 
-# 状态查看、白名单绑定与测试发信（未传 --profile 时自动继承已保存 Profile）
-tekon im status [--profile &lt;name&gt;] [--json]
-tekon im bind --channel lark --user ou_xxx --principal &lt;issuedTokenId&gt; [--chat oc_xxx] [--name &lt;备注&gt;]
-tekon im unbind &lt;bindingId&gt;
-tekon im send-test --chat &lt;oc_xxx|ou_xxx&gt; [--profile &lt;name&gt;] [--message &lt;内容&gt;]</code></pre></li><li><strong>配置优先级与安全边界</strong>：Profile 生效顺序为 <code>CLI 参数（--lark &lt;name&gt; / --profile） &gt; 环境变量 TEKON_LARK_PROFILE &gt; Hub 持久化配置（tekon im config / Web） &gt; lark-cli 默认 Profile</code>；若持久化配置损坏，系统严格 fail-closed 禁止自动连接且绝不静默降级至宿主机默认机器人，仅允许本机 Owner 在 Web 点击「重置为默认配置」或执行 <code>tekon im config --profile &quot;&quot;</code> 显式修复。</li><li>通过白名单将飞书 Open ID 绑定到最小权限 <code>issued-token</code>（禁止直接绑定 Owner 会话）；<code>send-test</code> 与出站推送会自动识别目标前缀（<code>ou_</code> 走 <code>--user-id</code>，<code>oc_</code> 走 <code>--chat-id</code>）；支持指令 <code>/list</code>、<code>/status [runId]</code>、<code>/run &lt;模板&gt; &lt;需求&gt;</code>、<code>/pause &lt;runId&gt;</code>、<code>/resume &lt;runId&gt;</code>、<code>/approve &lt;runId&gt; v&lt;N&gt;</code>、<code>/approve-plan &lt;runId&gt; v&lt;N&gt;</code>、<code>/steer &lt;runId&gt; &lt;约束&gt;</code> 及飞书 Card 2.0 按钮回调；<strong>高危动作（创建 PR / push / merge / 逃生舱）在 IM 端硬拒绝</strong>，卡片仅提供跳转强认证 Web/PWA 的安全深链。</li></ul></li></ul></li></ol>
-<h3 id="1310-m2-跨设备执行节点tekon-worker与-l2-工具同步v0460">13.10 M2 跨设备执行节点（<code>tekon worker</code>）与 L2 工具同步（v0.46.0）</h3>
-<ol><li><strong>纯出站跨 OS 执行节点注册与启动（macOS / Linux / Windows，零入站端口）</strong>： <ul><li>在 Hub 本机或 Web「设置 → 执行节点」生成一次性注册码（<code>wrk_...</code>，单次 CAS 消费、默认 <code>remote-worker</code> 信任域）： <pre><code># 在 Hub 上生成注册码
-tekon worker token-create --label &quot;Mac mini iOS&quot; --projects &quot;*&quot; --ttl-minutes 10
-# 在目标执行机（macOS / Linux / Windows）执行纯出站注册与启动（非回环 Hub 强制 https://）
-tekon worker enroll --hub https://tekon.tailnet.ts.net --code &lt;wrk_...&gt; [--read-only] [--max-concurrency 2]
-tekon worker start</code></pre></li><li>Worker 使用专用 <code>kind: 'worker'</code> 凭据（严格拒绝访问控制面 <code>/api/rpc</code> 与 SSE，仅限 <code>/api/worker/*</code>），凭据文件采用 <code>0o600</code> 原子替换且拒绝符号链接；注册时指定的 <code>--read-only</code> / <code>--max-concurrency</code> 约束持久生效，重启无法弱化。</li><li>Worker 本机硬策略文件 <code>~/.tekon/worker.yaml</code> 可声明 <code>allowedProjectIds</code>、<code>allowedExecutors</code>（空数组拒绝一切执行）、<code>allowedTools</code>、<code>allowedInstallSpecs</code>（4 元组 <code>&lt;id&gt;:&lt;binary&gt;:&lt;pm&gt;:&lt;pkg&gt;</code> 安装白名单，默认空）、<code>readOnly</code>、<code>maxConcurrency</code> 与 <code>labels</code>，Hub 无法越权突破。</li></ul></li><li><strong>4 级能力路由、Ed25519 签名信封与跨信任域审批</strong>： <ul><li>当节点声明 <code>executionTarget: external</code> 或 <code>requiresCapabilities</code> 时，Hub 按 <strong>显式绑定 (<code>targetWorkerId</code>) → 动态能力/OS/标签/负载匹配 → 跨信任域显式审批 → 自动回退 P1-A 外部交接</strong> 路由；<code>human</code> 节点绝不自动派发给 Worker。</li><li>跨信任域审批严格区分 <strong>Worker 级</strong> 与 <strong>信任域级</strong>（二者互斥），且绑定具体 <code>attempt</code>；任务信封全部权限与路由字段均经 Hub Ed25519 签名，Worker 仅消费验签后的对象；需要仓库代码上下文时，Hub 经鉴权端点 <code>POST /api/worker/job/bundle</code> 按受控临时具名引用打包目标提交（含历史 <code>sourceCommit</code>、流式 20 MiB 限流、SHA-256 与提交双校验，缺失或失败按 fail-closed 拒跑）。</li></ul></li><li><strong>节点生命周期管理与故障安全收敛</strong>： <ul><li>在 Web「设置 → 执行节点」或 CLI 执行节点运维与断点恢复： <pre><code>tekon worker list
-tekon worker drain &lt;workerId&gt;     # 排空，不再接新单
-tekon worker resume &lt;workerId&gt;    # 恢复接单
-tekon worker revoke &lt;workerId&gt;    # 立即吊销并中断在途任务
-tekon worker jobs [--status interrupted]
-tekon worker resume-job &lt;jobId&gt; [--worker &lt;workerId&gt;]</code></pre></li><li>租约过期或 Worker 失联时本地截止计时器确定性中止执行，Hub 将任务转入 <code>interrupted</code> 永不静默重跑；对 <code>handoff_claim</code> 任务恢复时，CLI 与 Web 共用跨库三态对账（<code>committed</code> / <code>not_committed</code> / <code>unknown</code>），仅对确认终态且幂等键匹配者收敛，对 <code>submitted</code>/<code>verified</code>/不可达态一律拒绝重跑。</li></ul></li><li><strong>L2 系统 CLI 工具跨设备对齐（<code>tools.lock.json</code> + <code>tekon tool</code>）</strong>： <ul><li>在 Hub Web「设置 → 执行节点」或 CLI 登记团队必需的 CLI 工具与官方 SemVer 范围约束，在各 Worker 执行 <code>tekon tool sync</code> 自动拉取脱敏清单并比对版本漂移： <pre><code>tekon tool add ripgrep --bin rg --pm brew --pkg ripgrep --version &quot;&gt;=13.0.0&quot;
-tekon tool list
-tekon tool sync                  # 默认仅预览；需本机 allowedInstallSpecs 或本地锁匹配 4 元组后加 --apply 安装
-tekon tool remove ripgrep</code></pre></li></ul></li></ol>
-<h3 id="1311-m3-开放-agent-生态acp强容器沙箱团队-rbac-与治理v0470">13.11 M3 开放 Agent 生态（ACP）、强容器沙箱、团队 RBAC 与治理（v0.47.0）</h3>
-<ol><li><strong>开放 Agent 生态（ACP JSON-RPC 2.0）与实时流式 Steer</strong>： <ul><li>Tekon 内置标准 ACP stdio 协议客户端（<code>acp</code> 驱动），支持任意实现 ACP 协议的外部 Agent（本机已实测 <code>agy acp --stdio</code> — Antigravity ACP Server <code>1.6.5</code>）。</li><li>自定义 ACP 服务端声明<strong>仅从用户级 <code>~/.tekon/agents.yaml</code> 的 <code>acpAgents</code> 段加载</strong>（绝不读取项目仓库内 <code>.tekon/config.yaml</code> 防仓库 RCE）；在 Web「设置 → 生态与治理」（<code>/settings/ecosystem</code>）可一键点击「探测握手」校验 <code>protocolVersion: 1</code> 及能力清单。</li><li>只读节点运行 ACP Agent 时，任何服务端回调写操作（如 <code>fs/write_text_file</code>、<code>terminal/create</code>）统一以 <code>-32001 READ_ONLY_SANDBOX_DENIED</code> 拒绝；非正常结束（<code>cancelled</code>、<code>refusal</code>、<code>max_tokens</code>）绝不按成功放行。</li><li>当 ACP 服务端协商声明 <code>steer: true</code> 并对 <code>session/steer</code> 返回显式确认时，<code>task.steer</code> 将直接实时注入当前运行轮次；并行多节点运行需显式指定 <code>nodeId</code>，且定向约束严格隔离于目标节点（不泄露至兄弟/下游节点或全局压缩摘要）。</li></ul></li><li><strong>强容器沙箱隔离（Docker / Podman / Apple <code>container</code>）</strong>： <ul><li>在 Worker 本机 <code>~/.tekon/worker.yaml</code> 中设置 <code>sandboxMode: container</code> 与 <code>containerImage</code>（以及可选 <code>containerRuntime</code> / <code>allowContainerNetwork: false</code>），生产执行器将在硬化 OCI 容器内执行（<code>--rm</code>、<code>--init</code>、<code>--network=none</code>、<code>--read-only</code>、受限 <code>noexec,nosuid</code> <code>/tmp</code>、<code>--cap-drop=ALL</code>、<code>--security-opt=no-new-privileges:true</code>、严格拦截敏感目录挂载与 <code>TEKON_*</code>/<code>AWS_*</code>/<code>OPENAI_*</code> 等高敏宿主环境变量）。</li><li>当前限制：容器内不注入任何模型凭据，并拦截 <code>OPENAI_*</code>、<code>ANTHROPIC_*</code>、<code>GEMINI_*</code>、<code>GOOGLE_*</code>、<code>GH_*</code> 等环境变量，因此 claude、codex、agy 等真实 Agent 在容器模式下无法认证，只适合不调用模型 API 的执行器；<code>allowContainerNetwork: true</code> 时网络为 <code>bridge</code>（Apple container 为 <code>default</code>），等于不受限出网。完整缺口见<a href="../product/tekon-current-product-scope.md#尚未开放与独立工作项">现行产品范围</a>。</li><li>宿主机未安装可用容器运行时时，按 <strong>fail-closed</strong> 拒绝执行（<code>CONTAINER_RUNTIME_UNAVAILABLE</code>），绝不静默降级至宿主机进程；<code>sandboxMode: container</code> 与 <code>readOnly: true</code> 严格正交（只读容器以 <code>:ro</code> 挂载工作区并通过 stdin 传 Prompt）。</li></ul></li><li><strong>多用户团队 RBAC（5 角色模型）</strong>： <ul><li>支持 <code>owner</code>、<code>admin</code>、<code>maintainer</code>、<code>operator</code>、<code>viewer</code> 五级角色与项目级覆盖，严格防提权；多项目成员令牌自动取各项目<strong>最小有效角色</strong>；禁用用户原子吊销其全部关联令牌并立即切断活跃 SSE： <pre><code>tekon user create alice --name &quot;Alice Chen&quot; --role operator
-tekon user grant alice --project &lt;projectId&gt; --role maintainer
-tekon user token-create alice --projects &lt;projectId&gt; --ttl 30
-tekon user list
-tekon user revoke alice --project &lt;projectId&gt;
-tekon user disable alice</code></pre></li></ul></li><li><strong>跨任务项目记忆（Project Memory）与 Eval 模型推荐</strong>： <ul><li>在 Web「设置 → 生态与治理」或 CLI 管理跨任务沉淀的架构规则、代码规范、避坑指南与决策（自动执行凭据扫描拦截敏感信息，上限 8 KiB/条）；节点执行前冻结注入置顶及高相关记忆，并随 Prompt/Manifest 证据一并落盘及复用至容灾切换： <pre><code>tekon memory add --category architecture --title &quot;WriteQueue 序列化&quot; --content &quot;所有 SQLite 写操作必须经 WriteQueue&quot; --pin
-tekon memory list
-tekon memory pin &lt;memoryId&gt; [--unpin]
-tekon memory remove &lt;memoryId&gt;
-tekon eval recommend [--role developer] [--json]</code></pre></li></ul></li><li><strong>脱敏只读 Run 证据包导出与 3 态可恢复生命周期留存清理</strong>： <ul><li>导出单事务一致快照并经二次脱敏、源摘要校验与大小写无关安全命名的只读 Run 证据包（含 <code>manifest.json</code> SHA-256 清单），并支持离线完整性校验： <pre><code>tekon export &lt;runId&gt; --out ./evidence-bundle
-tekon export verify ./evidence-bundle</code></pre></li><li>生命周期留存清理默认 <strong>Dry-Run</strong>，硬保护活跃任务、未释放/人工编辑过（<code>human_touched</code>）的 worktree、待处理外部交接及最近 <code>keepMinRuns &gt;= 1</code> 个终态任务；执行 <code>--apply</code> 时通过 SQLite <code>retention_locks</code> 互斥锁与 3 态隔离协议（<code>quarantined -&gt; purged_pending_rm -&gt; purged</code>）安全回收 <code>.tekon/runs/&lt;runId&gt;</code> 产物目录，<strong>永久保留 <code>audit_events</code> 哈希链</strong>： <pre><code>tekon retention status --days 30 --keep 10
-tekon retention apply --days 30 --keep 10 --apply</code></pre></li></ul></li></ol>
-<footer>Source: tekon-user-manual.md · SHA-256: <code>cd2112c3388ce95bff8e91b42612278faa56678383ed31a79bd8527730b705bb</code></footer></main></body></html>
+       # 状态查看、白名单绑定与测试发信（未传 --profile 时自动继承已保存 Profile）
+       tekon im status [--profile &lt;name&gt;] [--json]
+       tekon im bind --channel lark --user ou_xxx --principal &lt;issuedTokenId&gt; [--chat oc_xxx] [--name &lt;备注&gt;]
+       tekon im unbind &lt;bindingId&gt;
+       tekon im send-test --chat &lt;oc_xxx|ou_xxx&gt; [--profile &lt;name&gt;] [--message &lt;内容&gt;]</code></pre>
+<ul><li><strong>配置优先级与安全边界</strong>：Profile 生效顺序为 <code>CLI 参数（--lark &lt;name&gt; / --profile） &gt; 环境变量 TEKON_LARK_PROFILE &gt; Hub 持久化配置（tekon im config / Web） &gt; lark-cli 默认 Profile</code>；若持久化配置损坏，系统严格 fail-closed 禁止自动连接且绝不静默降级至宿主机默认机器人，仅允许本机 Owner 在 Web 点击「重置为默认配置」或执行 <code>tekon im config --profile &quot;&quot;</code> 显式修复。</li><li>通过白名单将飞书 Open ID 绑定到最小权限 <code>issued-token</code>（禁止直接绑定 Owner 会话）；<code>send-test</code> 与出站推送会自动识别目标前缀（<code>ou_</code> 走 <code>--user-id</code>，<code>oc_</code> 走 <code>--chat-id</code>）；支持指令 <code>/list</code>、<code>/status [runId]</code>、<code>/run &lt;模板&gt; &lt;需求&gt;</code>、<code>/pause &lt;runId&gt;</code>、<code>/resume &lt;runId&gt;</code>、<code>/approve &lt;runId&gt; v&lt;N&gt;</code>、<code>/approve-plan &lt;runId&gt; v&lt;N&gt;</code>、<code>/steer &lt;runId&gt; &lt;约束&gt;</code> 及飞书 Card 2.0 按钮回调；<strong>高危动作（创建 PR / push / merge / 逃生舱）在 IM 端硬拒绝</strong>，卡片仅提供跳转强认证 Web/PWA 的安全深链。</li></ul>
+<h3>13.10 M2 跨设备执行节点（<code>tekon worker</code>）与 L2 工具同步（v0.46.0）</h3>
+<ol><li><strong>纯出站跨 OS 执行节点注册与启动（macOS / Linux / Windows，零入站端口）</strong>：</li></ol>
+<ul><li>在 Hub 本机或 Web「设置 → 执行节点」生成一次性注册码（<code>wrk_...</code>，单次 CAS 消费、默认 <code>remote-worker</code> 信任域）：</li></ul>
+<pre><code>     # 在 Hub 上生成注册码
+     tekon worker token-create --label &quot;Mac mini iOS&quot; --projects &quot;*&quot; --ttl-minutes 10
+     # 在目标执行机（macOS / Linux / Windows）执行纯出站注册与启动（非回环 Hub 强制 https://）
+     tekon worker enroll --hub https://tekon.tailnet.ts.net --code &lt;wrk_...&gt; [--read-only] [--max-concurrency 2]
+     tekon worker start</code></pre>
+<ul><li>Worker 使用专用 <code>kind: 'worker'</code> 凭据（严格拒绝访问控制面 <code>/api/rpc</code> 与 SSE，仅限 <code>/api/worker/*</code>），凭据文件采用 <code>0o600</code> 原子替换且拒绝符号链接；注册时指定的 <code>--read-only</code> / <code>--max-concurrency</code> 约束持久生效，重启无法弱化。</li><li>Worker 本机硬策略文件 <code>~/.tekon/worker.yaml</code> 可声明 <code>allowedProjectIds</code>、<code>allowedExecutors</code>（空数组拒绝一切执行）、<code>allowedTools</code>、<code>allowedInstallSpecs</code>（4 元组 <code>&lt;id&gt;:&lt;binary&gt;:&lt;pm&gt;:&lt;pkg&gt;</code> 安装白名单，默认空）、<code>readOnly</code>、<code>maxConcurrency</code> 与 <code>labels</code>，Hub 无法越权突破。</li></ul>
+<ol><li><strong>4 级能力路由、Ed25519 签名信封与跨信任域审批</strong>：</li></ol>
+<ul><li>当节点声明 <code>executionTarget: external</code> 或 <code>requiresCapabilities</code> 时，Hub 按 **显式绑定 (<code>targetWorkerId</code>) → 动态能力/OS/标签/负载匹配 → 跨信任域显式审批 → 自动回退 P1-A 外部交接** 路由；<code>human</code> 节点绝不自动派发给 Worker。</li><li>跨信任域审批严格区分 <strong>Worker 级</strong> 与 <strong>信任域级</strong>（二者互斥），且绑定具体 <code>attempt</code>；任务信封全部权限与路由字段均经 Hub Ed25519 签名，Worker 仅消费验签后的对象；需要仓库代码上下文时，Hub 经鉴权端点 <code>POST /api/worker/job/bundle</code> 按受控临时具名引用打包目标提交（含历史 <code>sourceCommit</code>、流式 20 MiB 限流、SHA-256 与提交双校验，缺失或失败按 fail-closed 拒跑）。</li></ul>
+<ol><li><strong>节点生命周期管理与故障安全收敛</strong>：</li></ol>
+<ul><li>在 Web「设置 → 执行节点」或 CLI 执行节点运维与断点恢复：</li></ul>
+<pre><code>     tekon worker list
+     tekon worker drain &lt;workerId&gt;     # 排空，不再接新单
+     tekon worker resume &lt;workerId&gt;    # 恢复接单
+     tekon worker revoke &lt;workerId&gt;    # 立即吊销并中断在途任务
+     tekon worker jobs [--status interrupted]
+     tekon worker resume-job &lt;jobId&gt; [--worker &lt;workerId&gt;]</code></pre>
+<ul><li>租约过期或 Worker 失联时本地截止计时器确定性中止执行，Hub 将任务转入 <code>interrupted</code> 永不静默重跑；对 <code>handoff_claim</code> 任务恢复时，CLI 与 Web 共用跨库三态对账（<code>committed</code> / <code>not_committed</code> / <code>unknown</code>），仅对确认终态且幂等键匹配者收敛，对 <code>submitted</code>/<code>verified</code>/不可达态一律拒绝重跑。</li></ul>
+<ol><li>**L2 系统 CLI 工具跨设备对齐（<code>tools.lock.json</code> + <code>tekon tool</code>）**：</li></ol>
+<ul><li>在 Hub Web「设置 → 执行节点」或 CLI 登记团队必需的 CLI 工具与官方 SemVer 范围约束，在各 Worker 执行 <code>tekon tool sync</code> 自动拉取脱敏清单并比对版本漂移：</li></ul>
+<pre><code>     tekon tool add ripgrep --bin rg --pm brew --pkg ripgrep --version &quot;&gt;=13.0.0&quot;
+     tekon tool list
+     tekon tool sync                  # 默认仅预览；需本机 allowedInstallSpecs 或本地锁匹配 4 元组后加 --apply 安装
+     tekon tool remove ripgrep</code></pre>
+<h3>13.11 M3 开放 Agent 生态（ACP）、强容器沙箱、团队 RBAC 与治理（v0.47.0）</h3>
+<ol><li><strong>开放 Agent 生态（ACP JSON-RPC 2.0）与实时流式 Steer</strong>：</li></ol>
+<ul><li>Tekon 内置标准 ACP stdio 协议客户端（<code>acp</code> 驱动），支持任意实现 ACP 协议的外部 Agent（本机已实测 <code>agy acp --stdio</code> — Antigravity ACP Server <code>1.6.5</code>）。</li><li>自定义 ACP 服务端声明**仅从用户级 <code>~/.tekon/agents.yaml</code> 的 <code>acpAgents</code> 段加载**（绝不读取项目仓库内 <code>.tekon/config.yaml</code> 防仓库 RCE）；在 Web「设置 → 生态与治理」（<code>/settings/ecosystem</code>）可一键点击「探测握手」校验 <code>protocolVersion: 1</code> 及能力清单。</li><li>只读节点运行 ACP Agent 时，任何服务端回调写操作（如 <code>fs/write_text_file</code>、<code>terminal/create</code>）统一以 <code>-32001 READ_ONLY_SANDBOX_DENIED</code> 拒绝；非正常结束（<code>cancelled</code>、<code>refusal</code>、<code>max_tokens</code>）绝不按成功放行。</li><li>当 ACP 服务端协商声明 <code>steer: true</code> 并对 <code>session/steer</code> 返回显式确认时，<code>task.steer</code> 将直接实时注入当前运行轮次；并行多节点运行需显式指定 <code>nodeId</code>，且定向约束严格隔离于目标节点（不泄露至兄弟/下游节点或全局压缩摘要）。</li></ul>
+<ol><li>**强容器沙箱隔离（Docker / Podman / Apple <code>container</code>）**：</li></ol>
+<ul><li>在 Worker 本机 <code>~/.tekon/worker.yaml</code> 中设置 <code>sandboxMode: container</code> 与 <code>containerImage</code>（以及可选 <code>containerRuntime</code> / <code>allowContainerNetwork: false</code>），生产执行器将在硬化 OCI 容器内执行（<code>--rm</code>、<code>--init</code>、<code>--network=none</code>、<code>--read-only</code>、受限 <code>noexec,nosuid</code> <code>/tmp</code>、<code>--cap-drop=ALL</code>、<code>--security-opt=no-new-privileges:true</code>、严格拦截敏感目录挂载与 <code>TEKON_*</code>/<code>AWS_*</code>/<code>OPENAI_*</code> 等高敏宿主环境变量）。</li><li>当前限制：容器内不注入任何模型凭据，并拦截 <code>OPENAI_*</code>、<code>ANTHROPIC_*</code>、<code>GEMINI_*</code>、<code>GOOGLE_*</code>、<code>GH_*</code> 等环境变量，因此 claude、codex、agy 等真实 Agent 在容器模式下无法认证，只适合不调用模型 API 的执行器；<code>allowContainerNetwork: true</code> 时网络为 <code>bridge</code>（Apple container 为 <code>default</code>），等于不受限出网。完整缺口见<a href="../product/tekon-current-product-scope.md#尚未开放与独立工作项">现行产品范围</a>。</li><li>宿主机未安装可用容器运行时时，按 <strong>fail-closed</strong> 拒绝执行（<code>CONTAINER_RUNTIME_UNAVAILABLE</code>），绝不静默降级至宿主机进程；<code>sandboxMode: container</code> 与 <code>readOnly: true</code> 严格正交（只读容器以 <code>:ro</code> 挂载工作区并通过 stdin 传 Prompt）。</li></ul>
+<ol><li><strong>多用户团队 RBAC（5 角色模型）</strong>：</li></ol>
+<ul><li>支持 <code>owner</code>、<code>admin</code>、<code>maintainer</code>、<code>operator</code>、<code>viewer</code> 五级角色与项目级覆盖，严格防提权；多项目成员令牌自动取各项目<strong>最小有效角色</strong>；禁用用户原子吊销其全部关联令牌并立即切断活跃 SSE：</li></ul>
+<pre><code>     tekon user create alice --name &quot;Alice Chen&quot; --role operator
+     tekon user grant alice --project &lt;projectId&gt; --role maintainer
+     tekon user token-create alice --projects &lt;projectId&gt; --ttl 30
+     tekon user list
+     tekon user revoke alice --project &lt;projectId&gt;
+     tekon user disable alice</code></pre>
+<ol><li><strong>跨任务项目记忆（Project Memory）与 Eval 模型推荐</strong>：</li></ol>
+<ul><li>在 Web「设置 → 生态与治理」或 CLI 管理跨任务沉淀的架构规则、代码规范、避坑指南与决策（自动执行凭据扫描拦截敏感信息，上限 8 KiB/条）；节点执行前冻结注入置顶及高相关记忆，并随 Prompt/Manifest 证据一并落盘及复用至容灾切换：</li></ul>
+<pre><code>     tekon memory add --category architecture --title &quot;WriteQueue 序列化&quot; --content &quot;所有 SQLite 写操作必须经 WriteQueue&quot; --pin
+     tekon memory list
+     tekon memory pin &lt;memoryId&gt; [--unpin]
+     tekon memory remove &lt;memoryId&gt;
+     tekon eval recommend [--role developer] [--json]</code></pre>
+<ol><li><strong>脱敏只读 Run 证据包导出与 3 态可恢复生命周期留存清理</strong>：</li></ol>
+<ul><li>导出单事务一致快照并经二次脱敏、源摘要校验与大小写无关安全命名的只读 Run 证据包（含 <code>manifest.json</code> SHA-256 清单），并支持离线完整性校验：</li></ul>
+<pre><code>     tekon export &lt;runId&gt; --out ./evidence-bundle
+     tekon export verify ./evidence-bundle</code></pre>
+<ul><li>生命周期留存清理默认 <strong>Dry-Run</strong>，硬保护活跃任务、未释放/人工编辑过（<code>human_touched</code>）的 worktree、待处理外部交接及最近 <code>keepMinRuns &gt;= 1</code> 个终态任务；执行 <code>--apply</code> 时通过 SQLite <code>retention_locks</code> 互斥锁与 3 态隔离协议（<code>quarantined -&gt; purged_pending_rm -&gt; purged</code>）安全回收 <code>.tekon/runs/&lt;runId&gt;</code> 产物目录，**永久保留 <code>audit_events</code> 哈希链**：</li></ul>
+<pre><code>     tekon retention status --days 30 --keep 10
+     tekon retention apply --days 30 --keep 10 --apply</code></pre>
+<h3>13.12 M4-G0 Worker 增量代码回写闭环与 Run 级硬熔断（v0.49.0）</h3>
+<ol><li><strong>Worker 增量 Git Bundle 回写、实时脱敏进度、单任务取消与 WIP 接管</strong>：</li></ol>
+<ul><li>可写远端任务（<code>requiresWrite: true</code>）通过协议能力 <code>writeback_v1</code> 完成后自动打包 <code>sourceCommit..head</code> 增量 Git Bundle 回传 Hub（上传上限 20 MiB；Hub→Worker 初始仓库快照上限 128 MiB），Hub 在单仓互斥锁下完成纯快进、对象/展开体积、写域合规与凭据扫描后原子落盘受控分支；失败现场按 24 小时默认时效保留在 Worker 本机 <code>~/.tekon/worker/failed/</code>（<code>0o700</code>）并可拉回半成品 WIP 分支接管：</li></ul>
+<pre><code>     tekon worker progress &lt;jobId&gt; [--limit 50] [--json]   # 查看实时脱敏进度日志
+     tekon worker cancel &lt;jobId&gt; [--reason &quot;...&quot;]          # 取消单个远端任务（Run 取消亦会自动下传）
+     tekon worker pull-wip &lt;jobId&gt; [--branch &lt;name&gt;]       # 从 Hub 拉回失败/中断任务的半成品代码至本地工作分支</code></pre>
+<ul><li>心跳按执行器上报登录态（<code>authenticated</code>/<code>unauthenticated</code>/<code>unknown</code>）并自动避开已登出或运行时认证失效节点；显式指定 <code>--worker</code> 未命中直接阻断或按 <code>queueTtlMs</code> 超时转人工，绝不静默替换；支持 <code>noProgressTimeoutMs</code> 无进展超时检测。</li></ul>
+<ol><li><strong>Run 级硬熔断（Token / 费用 / 尝试次数 / 改派次数 / 并发扇出）</strong>：</li></ol>
+<ul><li>发起运行或运行期间可设定与查询 Run 级硬上限；覆盖本地节点、容灾切换、返工循环与跨设备 Worker Outbox 核算；触顶后 Run 自动转入 <code>paused</code>（<code>budget_exceeded</code>）并通知人工，绝不自动放宽：</li></ul>
+<pre><code>     tekon run --max-tokens 500000 --max-cost 5 --max-attempts 12 --max-reassignments 4 --max-fanout 4 &quot;&lt;目标&gt;&quot;
+     tekon run budget &lt;runId&gt; [--json]
+     tekon run budget &lt;runId&gt; --max-tokens 800000 --max-cost 10   # 人工显式提额后恢复运行</code></pre>
+<ul><li>剩余边界：引擎节点自动派发到 Worker（M4-G4）、主控命令接口与重规划（M4-G2/G3）及容器模式真实 Agent 凭据注入尚未开放，详见<a href="../product/tekon-current-product-scope.md#尚未开放与独立工作项">现行产品范围</a>。</li></ul><footer>Source: tekon-user-manual.md · SHA-256: <code>bbd9287e209fe6d68fa9ac31d6db4d6d0dc15c926d4994a4da6020977348d89e</code></footer></main></body></html>

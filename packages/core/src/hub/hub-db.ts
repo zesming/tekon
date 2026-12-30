@@ -5,7 +5,7 @@ import { join } from 'node:path';
 
 import { openTekonDatabase, type TekonDatabase } from '../db/connection.js';
 
-export const HUB_SCHEMA_VERSION = 4;
+export const HUB_SCHEMA_VERSION = 5;
 
 export function resolveTekonHome(userHome?: string): string {
   const base = userHome ?? process.env.TEKON_USER_HOME ?? homedir();
@@ -47,22 +47,6 @@ export function openHubDatabase(options: { userHome?: string; dbPath?: string } 
   const db = openTekonDatabase({ filename: dbPath });
   ensurePrivateFileMode(dbPath);
   migrateHubDatabase(db);
-  // Safe additive column migrations for existing Hub DBs
-  const existingCols = new Set(
-    (
-      db.prepare('pragma table_info(hub_worker_jobs)').all() as Array<{ name: string }>
-    ).map((c) => c.name),
-  );
-  if (!existingCols.has('handoff_commit_key')) {
-    db.exec('alter table hub_worker_jobs add column handoff_commit_key text');
-  }
-  if (!existingCols.has('handoff_commit_state')) {
-    db.exec('alter table hub_worker_jobs add column handoff_commit_state text');
-  }
-  if (!existingCols.has('handoff_commit_result_json')) {
-    db.exec('alter table hub_worker_jobs add column handoff_commit_result_json text');
-  }
-
   return db;
 }
 
@@ -384,15 +368,106 @@ export function migrateHubDatabase(db: TekonDatabase): void {
     addColumnIfMissing('hub_worker_jobs', 'approved_trust_zone', 'text');
     addColumnIfMissing('hub_worker_jobs', 'approved_attempt', 'integer');
     addColumnIfMissing('hub_worker_jobs', 'internal_handoff_token', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'handoff_commit_key', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'handoff_commit_state', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'handoff_commit_result_json', 'text');
+    // Hub Schema v5 (Worker writeback, TTL, progress, cancel, WIP)
+    addColumnIfMissing('hub_worker_jobs', 'queue_ttl_ms', 'integer');
+    addColumnIfMissing('hub_worker_jobs', 'queue_deadline_at', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'last_progress_at', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'no_progress_timeout_ms', 'integer not null default 0');
+    addColumnIfMissing('hub_worker_jobs', 'attention_reason', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'wip_upload_deadline_at', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_required', 'integer not null default 0');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_source_commit', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_write_scope_json', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_attempt_generation', 'integer');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_commit_state', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_target_ref', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_old_oid', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_new_oid', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_artifact_sha256', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_handoff_payload_json', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'dispatch_admitted', 'integer not null default 0');
+    addColumnIfMissing('hub_worker_jobs', 'wip_pull_lock_id', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'budget_reservation_attempted', 'integer not null default 0');
+
     addColumnIfMissing('hub_worker_artifacts', 'attempt', 'integer not null default 1');
+    addColumnIfMissing('hub_worker_artifacts', 'wip', 'integer not null default 0');
+    addColumnIfMissing('hub_worker_artifacts', 'base_commit', 'text');
+    addColumnIfMissing('hub_worker_artifacts', 'head_commit', 'text');
     addColumnIfMissing('hub_principals', 'user_id', 'text');
     addColumnIfMissing('hub_audit_events', 'user_id', 'text');
+
+    // Create v5 tables and indexes AFTER additive columns exist
+    db.exec(`
+      create table if not exists hub_worker_job_events (
+        job_id text not null references hub_worker_jobs(id) on delete cascade,
+        seq integer not null,
+        attempt integer not null default 1,
+        event_type text not null,
+        payload_json text not null,
+        created_at text not null,
+        primary key (job_id, seq)
+      );
+      create index if not exists idx_hub_worker_jobs_deadline
+        on hub_worker_jobs(status, queue_deadline_at);
+      create unique index if not exists idx_hub_worker_artifacts_single_wip
+        on hub_worker_artifacts(job_id, attempt)
+        where wip = 1;
+
+      create table if not exists hub_worker_budget_outbox (
+        idempotency_key text primary key,
+        project_id text not null,
+        run_id text not null,
+        job_id text not null,
+        attempt integer not null,
+        invocation_id text,
+        reservation_id text,
+        source text not null,
+        attempt_units integer not null default 0,
+        reassignment_units integer not null default 0,
+        usage_json text,
+        unknown_reason text,
+        settled_at text,
+        notification_pending integer not null default 0,
+        last_error text,
+        created_at text not null,
+        updated_at text not null
+      );
+      create index if not exists idx_hub_worker_budget_outbox_pending
+        on hub_worker_budget_outbox(settled_at, updated_at);
+
+      create table if not exists hub_worker_reassign_intents (
+        reservation_id text primary key,
+        project_id text not null,
+        run_id text not null,
+        job_id text not null,
+        expected_attempt integer not null,
+        next_attempt integer not null,
+        owner_pid integer not null,
+        status text not null,
+        expires_at text not null,
+        created_at text not null,
+        updated_at text not null
+      );
+      create index if not exists idx_hub_worker_reassign_intents_job
+        on hub_worker_reassign_intents(job_id, status, expires_at);
+    `);
+
+    addColumnIfMissing('hub_worker_budget_outbox', 'notification_pending', 'integer not null default 0');
+    addColumnIfMissing('hub_worker_jobs', 'wip_pull_lock_expires_at', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'wip_pull_owner_pid', 'integer');
+    addColumnIfMissing('hub_worker_jobs', 'wip_pull_target_ref', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'wip_pull_old_oid', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'wip_pull_new_oid', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'wip_pull_artifact_id', 'text');
 
     db.prepare(
       'insert or ignore into hub_schema_migrations (version, applied_at) values (?, ?)',
     ).run(HUB_SCHEMA_VERSION, new Date().toISOString());
   });
-  migrate();
+  migrate.immediate();
 }
 
 export interface HubAuditEventRecord {
@@ -477,24 +552,31 @@ export function appendHubAuditEvent(
       createdAt,
     };
     const hash = hashHubAuditEvent(unsigned);
-    db.prepare(
-      `insert into hub_audit_events
+    const ins = db
+      .prepare(
+        `insert into hub_audit_events
        (id, stream_id, type, principal_id, principal_kind, project_id, device_id, surface, payload, prev_hash, hash, created_at)
        values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(
-      unsigned.id,
-      unsigned.streamId,
-      unsigned.type,
-      unsigned.principalId,
-      unsigned.principalKind,
-      unsigned.projectId,
-      unsigned.deviceId,
-      unsigned.surface,
-      JSON.stringify(unsigned.payload),
-      unsigned.prevHash,
-      hash,
-      unsigned.createdAt,
-    );
+      )
+      .run(
+        unsigned.id,
+        unsigned.streamId,
+        unsigned.type,
+        unsigned.principalId,
+        unsigned.principalKind,
+        unsigned.projectId,
+        unsigned.deviceId,
+        unsigned.surface,
+        JSON.stringify(unsigned.payload),
+        unsigned.prevHash,
+        hash,
+        unsigned.createdAt,
+      );
+    if (ins.changes !== 1) {
+      throw new Error(
+        `HUB_AUDIT_WRITE_FAILED: 审计事件 '${unsigned.type}' 未能写入数据库 (changes=${ins.changes})。`,
+      );
+    }
     return { ...unsigned, hash };
   });
   return tx.immediate();

@@ -26,6 +26,7 @@ import {
   type RunPlan,
   type RunPlanV3,
 } from './run-plan.js';
+import { hasAnyBudgetLimit, runBudgetLimitsSchema } from './run-budget.js';
 import { materializeBoundGate, normalizeRepoCommands, type BoundRepoCommand } from './repo-command-binding.js';
 
 /**
@@ -241,11 +242,13 @@ export function buildPreparedRun(
     planDigest?: string;
     planSnapshot?: string;
     repoCommands?: BoundRepoCommand[];
+    budget?: Record<string, number>;
   },
   options: {
     agentProvider?: string;
     allowDirtyBase?: boolean;
     profile?: string;
+    budget?: Record<string, number>;
     timeoutMs?: number;
     noProgressTimeoutMs?: number;
     progressHeartbeatMs?: number;
@@ -258,11 +261,22 @@ export function buildPreparedRun(
   const kind = input.kind ?? 'workflow';
   const template = normalizeExecutableTemplate(input.workflowSpec);
   const repoCommands = normalizeRepoCommands(template, options.repoCommands ?? input.repoCommands ?? []);
+  // Prefer per-call `input.budget` over constructor default `options.budget`, and strictly validate BEFORE plan snapshot!
+  const rawBudget = input.budget ?? options.budget;
+  let validatedBudget: Record<string, number> | undefined;
+  if (rawBudget !== undefined) {
+    const parsed = runBudgetLimitsSchema.safeParse(rawBudget);
+    if (!parsed.success || !hasAnyBudgetLimit(parsed.data)) {
+      throw new Error('INVALID_BUDGET_LIMITS: 运行预算参数格式非法或包含非正数上限。');
+    }
+    validatedBudget = parsed.data as Record<string, number>;
+  }
   const canonicalPlan = projectRunPlanV3(template, {
     mode: kind,
     agent: requireAgent(options.agentProvider),
     allowDirtyBase: options.allowDirtyBase,
     profile: options.profile,
+    ...(validatedBudget ? { budget: validatedBudget } : {}),
     timeoutMs: options.timeoutMs,
     noProgressTimeoutMs: options.noProgressTimeoutMs,
     progressHeartbeatMs: options.progressHeartbeatMs,

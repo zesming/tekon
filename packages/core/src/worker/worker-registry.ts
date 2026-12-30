@@ -17,6 +17,14 @@ import { ensureHubWorkerSigningKeyPair } from './worker-envelope.js';
 import type { WorkerPolicySummary } from './worker-policy.js';
 
 export type WorkerStatus = 'online' | 'draining' | 'offline' | 'revoked';
+export type WorkerExecutorAuthState = 'authenticated' | 'unauthenticated' | 'unknown';
+
+const VALID_AUTH_STATES = new Set<WorkerExecutorAuthState>([
+  'authenticated',
+  'unauthenticated',
+  'unknown',
+]);
+const SAFE_PROTOCOL_FEATURE_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/u;
 
 export interface WorkerCapabilities {
   executors: string[];
@@ -26,6 +34,69 @@ export interface WorkerCapabilities {
   hasGui: boolean;
   computerUse: boolean;
   labels: string[];
+  /** Per-executor authentication readiness reported via heartbeat (sanitized by Hub). */
+  executorAuth?: Record<string, WorkerExecutorAuthState>;
+  /** Supported protocol capabilities advertised by Worker (e.g. `writeback_v1`, `progress_v1`, `wip_v1`). */
+  protocolFeatures?: string[];
+}
+
+export function sanitizeWorkerCapabilities(
+  raw: Partial<WorkerCapabilities> | null | undefined,
+): WorkerCapabilities {
+  const executors = Array.isArray(raw?.executors)
+    ? [...new Set(raw.executors.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim().slice(0, 64)))]
+    : [];
+  const executorSet = new Set(executors);
+  const models: Record<string, string[]> = {};
+  if (raw?.models && typeof raw.models === 'object' && !Array.isArray(raw.models)) {
+    for (const [k, v] of Object.entries(raw.models)) {
+      if (typeof k === 'string' && Array.isArray(v)) {
+        models[k.slice(0, 64)] = v
+          .filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+          .slice(0, 64);
+      }
+    }
+  }
+  const tools = Array.isArray(raw?.tools)
+    ? [...new Set(raw.tools.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim().slice(0, 64)))]
+    : [];
+  const capabilities = Array.isArray(raw?.capabilities)
+    ? [...new Set(raw.capabilities.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim().slice(0, 64)))]
+    : [];
+  const labels = Array.isArray(raw?.labels)
+    ? [...new Set(raw.labels.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim().slice(0, 64)))]
+    : [];
+
+  const executorAuth: Record<string, WorkerExecutorAuthState> = {};
+  if (raw?.executorAuth && typeof raw.executorAuth === 'object' && !Array.isArray(raw.executorAuth)) {
+    for (const [key, val] of Object.entries(raw.executorAuth)) {
+      if (executorSet.has(key) && typeof val === 'string' && VALID_AUTH_STATES.has(val as WorkerExecutorAuthState)) {
+        executorAuth[key] = val as WorkerExecutorAuthState;
+      }
+    }
+  }
+
+  const protocolFeatures = Array.isArray(raw?.protocolFeatures)
+    ? [
+        ...new Set(
+          raw.protocolFeatures
+            .filter((x): x is string => typeof x === 'string' && SAFE_PROTOCOL_FEATURE_RE.test(x.trim()))
+            .map((x) => x.trim()),
+        ),
+      ].slice(0, 32)
+    : [];
+
+  return {
+    executors,
+    models,
+    tools,
+    capabilities,
+    hasGui: Boolean(raw?.hasGui),
+    computerUse: Boolean(raw?.computerUse),
+    labels,
+    ...(Object.keys(executorAuth).length > 0 ? { executorAuth } : {}),
+    ...(protocolFeatures.length > 0 ? { protocolFeatures } : {}),
+  };
 }
 
 export interface HubWorkerRecord {
@@ -91,15 +162,7 @@ function mapWorkerRow(db: TekonDatabase, row: Record<string, unknown>): HubWorke
     hostname: String(row.hostname),
     trustZone: String(row.trust_zone ?? 'remote-worker'),
     projectIds: readPrincipalProjectIds(db, principalId),
-    capabilities: {
-      executors: Array.isArray(rawCaps.executors) ? rawCaps.executors : [],
-      models: rawCaps.models && typeof rawCaps.models === 'object' ? rawCaps.models : {},
-      tools: Array.isArray(rawCaps.tools) ? rawCaps.tools : [],
-      capabilities: Array.isArray(rawCaps.capabilities) ? rawCaps.capabilities : [],
-      hasGui: Boolean(rawCaps.hasGui),
-      computerUse: Boolean(rawCaps.computerUse),
-      labels: Array.isArray(rawCaps.labels) ? rawCaps.labels : [],
-    },
+    capabilities: sanitizeWorkerCapabilities(rawCaps),
     policySummary: {
       readOnly: Boolean(rawPolicy.readOnly),
       sandboxMode:
@@ -375,7 +438,7 @@ export function redeemWorkerEnrollment(
       input.arch.slice(0, 32),
       input.hostname.slice(0, 120),
       trustZone,
-      JSON.stringify(input.capabilities),
+      JSON.stringify(sanitizeWorkerCapabilities(input.capabilities)),
       JSON.stringify(input.policySummary),
       maxConcurrency,
       nowIso,
@@ -497,7 +560,7 @@ export function heartbeatWorker(
     }
     const nextStatus: WorkerStatus = String(row.status) === 'draining' ? 'draining' : 'online';
     const nextCaps = input.capabilities
-      ? JSON.stringify(input.capabilities)
+      ? JSON.stringify(sanitizeWorkerCapabilities(input.capabilities))
       : String(row.capabilities_json);
     const nextPolicy = input.policySummary
       ? JSON.stringify(input.policySummary)
@@ -618,13 +681,87 @@ export function revokeHubWorker(
        set status = 'revoked', revoked_at = ?, active_jobs = 0, updated_at = ?
        where id = ?`,
     ).run(nowIso, nowIso, workerId);
+    const wipDeadlineIso = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+    const toInterrupt = db
+      .prepare(
+        `select id, project_id, run_id, attempt, dispatch_admitted, budget_reservation_attempted, payload_json
+         from hub_worker_jobs
+         where assigned_worker_id = ? and status in ('leased', 'running')
+           and (handoff_commit_state is null or handoff_commit_state != 'pending')
+           and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded'))`,
+      )
+      .all(workerId) as Array<{
+      id: string;
+      project_id: string;
+      run_id: string;
+      attempt: number;
+      dispatch_admitted: number;
+      budget_reservation_attempted: number;
+      payload_json: string;
+    }>;
     const interrupted = db
       .prepare(
         `update hub_worker_jobs
-         set status = 'interrupted', error_message = ?, updated_at = ?
-         where assigned_worker_id = ? and status in ('leased', 'running')`,
+         set status = 'interrupted',
+             error_message = ?,
+             wip_upload_deadline_at = coalesce(wip_upload_deadline_at, ?),
+             updated_at = ?
+         where assigned_worker_id = ? and status in ('leased', 'running')
+           and (handoff_commit_state is null or handoff_commit_state != 'pending')
+           and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded'))`,
       )
-      .run('Worker 已被吊销，任务进入 interrupted 等待人工显式恢复。', nowIso, workerId);
+      .run(
+        'Worker 已被吊销，任务进入 interrupted 等待人工显式恢复。',
+        wipDeadlineIso,
+        nowIso,
+        workerId,
+      );
+    for (const row of toInterrupt) {
+      let isStandalone = false;
+      try {
+        isStandalone = (JSON.parse(row.payload_json) as Record<string, unknown>)?.standaloneManual === true;
+      } catch {
+        isStandalone = false;
+      }
+      if (!isStandalone) {
+        if (row.dispatch_admitted === 1) {
+          db.prepare(
+            `insert or ignore into hub_worker_budget_outbox (
+               idempotency_key, project_id, run_id, job_id, attempt,
+               invocation_id, reservation_id, source, attempt_units, reassignment_units,
+               usage_json, unknown_reason, created_at, updated_at
+             ) values (?, ?, ?, ?, ?, 'inv1', ?, 'worker_job', 1, 0, null, '__INTERRUPT__', ?, ?)`,
+          ).run(
+            `worker_job:${row.id}:${row.attempt}:inv1`,
+            row.project_id,
+            row.run_id,
+            row.id,
+            row.attempt,
+            `wres:${row.id}:a${row.attempt}:inv1`,
+            nowIso,
+            nowIso,
+          );
+        } else if (Number(row.budget_reservation_attempted ?? 0) > 0) {
+          db.prepare(
+            `insert or ignore into hub_worker_budget_outbox (
+               idempotency_key, project_id, run_id, job_id, attempt,
+               invocation_id, reservation_id, source, attempt_units, reassignment_units,
+               usage_json, unknown_reason, created_at, updated_at
+             ) values (?, ?, ?, ?, ?, 'inv1', ?, 'release_reservation', 0, 0, null, ?, ?, ?)`,
+          ).run(
+            `worker_release:${row.id}:${row.attempt}:inv1`,
+            row.project_id,
+            row.run_id,
+            row.id,
+            row.attempt,
+            `wres:${row.id}:a${row.attempt}:inv1`,
+            Number(row.budget_reservation_attempted) === 1 ? 'MAYBE_UNPERSISTED' : null,
+            nowIso,
+            nowIso,
+          );
+        }
+      }
+    }
     revokeHubPrincipal(db, principalId, actor);
 
     appendHubAuditEvent(db, {
@@ -639,13 +776,20 @@ export function revokeHubWorker(
 }
 
 /**
- * Red Line #7: Sweeps expired Worker heartbeats and expired Job leases.
+ * Red Line #7: Sweeps expired Worker heartbeats, expired Job leases,
+ * expired pin queue TTLs (without touching active_jobs), and race-free no-progress timeouts.
  */
 export function sweepExpiredWorkerLeases(
   db: TekonDatabase,
   nowMs = Date.now(),
-): { offlineWorkers: string[]; interruptedJobIds: string[] } {
+): {
+  offlineWorkers: string[];
+  interruptedJobIds: string[];
+  expiredQueuedJobIds: string[];
+  noProgressJobIds: string[];
+} {
   const nowIso = new Date(nowMs).toISOString();
+  const wipDeadlineIso = new Date(nowMs + 15 * 60 * 1000).toISOString();
   const tx = db.transaction(() => {
     const expiredWorkers = db
       .prepare(
@@ -671,34 +815,104 @@ export function sweepExpiredWorkerLeases(
 
     const expiredJobs = db
       .prepare(
-        `select id, assigned_worker_id, project_id, run_id, node_id from hub_worker_jobs
-         where status in ('leased', 'running') and lease_expires_at is not null and lease_expires_at <= ?`,
+        `select id, attempt, lease_id, assigned_worker_id, project_id, run_id, node_id, dispatch_admitted, budget_reservation_attempted, payload_json
+         from hub_worker_jobs
+         where status in ('leased', 'running')
+           and lease_expires_at is not null
+           and lease_expires_at <= ?
+           and (handoff_commit_state is null or handoff_commit_state != 'pending')
+           and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded'))`,
       )
       .all(nowIso) as Array<{
       id: string;
+      attempt: number;
+      lease_id: string | null;
       assigned_worker_id: string | null;
       project_id: string;
       run_id: string;
       node_id: string;
+      dispatch_admitted: number;
+      budget_reservation_attempted: number;
+      payload_json: string;
     }>;
 
     const interruptedJobIds: string[] = [];
     for (const j of expiredJobs) {
-      db.prepare(
-        `update hub_worker_jobs
-         set status = 'interrupted', error_message = ?, updated_at = ?
-         where id = ? and status in ('leased', 'running')`,
-      ).run(
-        'Worker 心跳/租约超时或网络分区，任务安全转入 interrupted，需人工显式恢复（不静默重跑）。',
-        nowIso,
-        j.id,
-      );
+      const upd = db
+        .prepare(
+          `update hub_worker_jobs
+           set status = 'interrupted',
+               error_message = ?,
+               wip_upload_deadline_at = coalesce(wip_upload_deadline_at, ?),
+               updated_at = ?
+           where id = ?
+             and attempt = ?
+             and status in ('leased', 'running')
+             and lease_expires_at is not null
+             and lease_expires_at <= ?
+             and (handoff_commit_state is null or handoff_commit_state != 'pending')
+             and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded'))`,
+        )
+        .run(
+          'Worker 心跳/租约超时或网络分区，任务安全转入 interrupted，需人工显式恢复（不静默重跑）。',
+          wipDeadlineIso,
+          nowIso,
+          j.id,
+          j.attempt,
+          nowIso,
+        );
+      if (upd.changes !== 1) continue;
       if (j.assigned_worker_id) {
         db.prepare(
           `update hub_workers
            set active_jobs = max(0, active_jobs - 1), updated_at = ?
            where id = ?`,
         ).run(nowIso, j.assigned_worker_id);
+      }
+      let isStandalone = false;
+      try {
+        isStandalone = (JSON.parse(j.payload_json) as Record<string, unknown>)?.standaloneManual === true;
+      } catch {
+        isStandalone = false;
+      }
+      if (!isStandalone) {
+        if (j.dispatch_admitted === 1) {
+          db.prepare(
+            `insert or ignore into hub_worker_budget_outbox (
+               idempotency_key, project_id, run_id, job_id, attempt,
+               invocation_id, reservation_id, source, attempt_units, reassignment_units,
+               usage_json, unknown_reason, created_at, updated_at
+             ) values (?, ?, ?, ?, ?, 'inv1', ?, 'worker_job', 1, 0, null, '__INTERRUPT__', ?, ?)`,
+          ).run(
+            `worker_job:${j.id}:${j.attempt}:inv1`,
+            j.project_id,
+            j.run_id,
+            j.id,
+            j.attempt,
+            `wres:${j.id}:a${j.attempt}:inv1`,
+            nowIso,
+            nowIso,
+          );
+        } else if (Number(j.budget_reservation_attempted ?? 0) > 0) {
+          // Undispatched lease expired AFTER reservation was attempted: enqueue durable `release_reservation` (0 attempts)!
+          db.prepare(
+            `insert or ignore into hub_worker_budget_outbox (
+               idempotency_key, project_id, run_id, job_id, attempt,
+               invocation_id, reservation_id, source, attempt_units, reassignment_units,
+               usage_json, unknown_reason, created_at, updated_at
+             ) values (?, ?, ?, ?, ?, 'inv1', ?, 'release_reservation', 0, 0, null, ?, ?, ?)`,
+          ).run(
+            `worker_release:${j.id}:${j.attempt}:inv1`,
+            j.project_id,
+            j.run_id,
+            j.id,
+            j.attempt,
+            `wres:${j.id}:a${j.attempt}:inv1`,
+            Number(j.budget_reservation_attempted) === 1 ? 'MAYBE_UNPERSISTED' : null,
+            nowIso,
+            nowIso,
+          );
+        }
       }
       interruptedJobIds.push(j.id);
       appendHubAuditEvent(db, {
@@ -711,12 +925,172 @@ export function sweepExpiredWorkerLeases(
           workerId: j.assigned_worker_id,
           runId: j.run_id,
           nodeId: j.node_id,
+          attempt: j.attempt,
           reason: 'lease_expired',
         },
       });
     }
 
-    return { offlineWorkers, interruptedJobIds };
+    // Queued pin TTL expiration — NEVER touches hub_workers.active_jobs!
+    const expiredQueued = db
+      .prepare(
+        `select id, attempt, project_id, run_id, node_id, target_worker_id
+         from hub_worker_jobs
+         where status = 'queued'
+           and queue_deadline_at is not null
+           and queue_deadline_at <= ?`,
+      )
+      .all(nowIso) as Array<{
+      id: string;
+      attempt: number;
+      project_id: string;
+      run_id: string;
+      node_id: string;
+      target_worker_id: string | null;
+    }>;
+
+    const expiredQueuedJobIds: string[] = [];
+    for (const q of expiredQueued) {
+      const upd = db
+        .prepare(
+          `update hub_worker_jobs
+           set status = 'needs_worker_attention',
+               attention_reason = 'queue_ttl_expired',
+               error_message = 'WORKER_PIN_QUEUE_TIMEOUT: 指定 Worker 在排队时限内未接单，已转为待人工处理。',
+               updated_at = ?
+           where id = ?
+             and attempt = ?
+             and status = 'queued'
+             and queue_deadline_at is not null
+             and queue_deadline_at <= ?`,
+        )
+        .run(nowIso, q.id, q.attempt, nowIso);
+      if (upd.changes !== 1) continue;
+      expiredQueuedJobIds.push(q.id);
+      appendHubAuditEvent(db, {
+        type: 'hub.worker.job_attention',
+        principalId: null,
+        principalKind: null,
+        projectId: q.project_id,
+        payload: {
+          jobId: q.id,
+          runId: q.run_id,
+          nodeId: q.node_id,
+          attempt: q.attempt,
+          targetWorkerId: q.target_worker_id,
+          attentionReason: 'queue_ttl_expired',
+        },
+      });
+    }
+
+    // Race-free no-progress timeout CAS inside the same IMMEDIATE transaction
+    const runningWithTimeout = db
+      .prepare(
+        `select id, attempt, lease_id, assigned_worker_id, project_id, run_id, node_id,
+                dispatch_admitted, payload_json,
+                no_progress_timeout_ms, coalesce(last_progress_at, updated_at) as effective_progress_at
+         from hub_worker_jobs
+         where status = 'running'
+           and no_progress_timeout_ms > 0
+           and (handoff_commit_state is null or handoff_commit_state != 'pending')
+           and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded'))`,
+      )
+      .all() as Array<{
+      id: string;
+      attempt: number;
+      lease_id: string | null;
+      assigned_worker_id: string | null;
+      project_id: string;
+      run_id: string;
+      node_id: string;
+      dispatch_admitted: number;
+      payload_json: string;
+      no_progress_timeout_ms: number;
+      effective_progress_at: string;
+    }>;
+
+    const noProgressJobIds: string[] = [];
+    for (const r of runningWithTimeout) {
+      if (!r.lease_id) continue;
+      const thresholdIso = new Date(nowMs - r.no_progress_timeout_ms).toISOString();
+      if (r.effective_progress_at > thresholdIso) continue;
+      const upd = db
+        .prepare(
+          `update hub_worker_jobs
+           set status = 'needs_worker_attention',
+               attention_reason = 'no_progress_timeout',
+               error_message = ?,
+               wip_upload_deadline_at = coalesce(wip_upload_deadline_at, ?),
+               updated_at = ?
+           where id = ?
+             and attempt = ?
+             and lease_id = ?
+             and status = 'running'
+             and no_progress_timeout_ms > 0
+             and coalesce(last_progress_at, updated_at) <= ?
+             and (handoff_commit_state is null or handoff_commit_state != 'pending')
+             and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded'))`,
+        )
+        .run(
+          `WORKER_NO_PROGRESS_TIMEOUT: 远端任务超过 ${r.no_progress_timeout_ms}ms 无进度更新，已转为待人工处理。`,
+          wipDeadlineIso,
+          nowIso,
+          r.id,
+          r.attempt,
+          r.lease_id,
+          thresholdIso,
+        );
+      if (upd.changes !== 1) continue;
+      if (r.assigned_worker_id) {
+        db.prepare(
+          `update hub_workers
+           set active_jobs = max(0, active_jobs - 1), updated_at = ?
+           where id = ?`,
+        ).run(nowIso, r.assigned_worker_id);
+      }
+      let isStandalone = false;
+      try {
+        isStandalone = (JSON.parse(r.payload_json) as Record<string, unknown>)?.standaloneManual === true;
+      } catch {
+        isStandalone = false;
+      }
+      if (r.dispatch_admitted === 1 && !isStandalone) {
+        db.prepare(
+          `insert or ignore into hub_worker_budget_outbox (
+             idempotency_key, project_id, run_id, job_id, attempt,
+             invocation_id, reservation_id, source, attempt_units, reassignment_units,
+             usage_json, unknown_reason, created_at, updated_at
+           ) values (?, ?, ?, ?, ?, 'inv1', ?, 'worker_job', 1, 0, null, '__INTERRUPT__', ?, ?)`,
+        ).run(
+          `worker_job:${r.id}:${r.attempt}:inv1`,
+          r.project_id,
+          r.run_id,
+          r.id,
+          r.attempt,
+          `wres:${r.id}:a${r.attempt}:inv1`,
+          nowIso,
+          nowIso,
+        );
+      }
+      noProgressJobIds.push(r.id);
+      appendHubAuditEvent(db, {
+        type: 'hub.worker.job_attention',
+        principalId: null,
+        principalKind: null,
+        projectId: r.project_id,
+        payload: {
+          jobId: r.id,
+          workerId: r.assigned_worker_id,
+          runId: r.run_id,
+          nodeId: r.node_id,
+          attempt: r.attempt,
+          attentionReason: 'no_progress_timeout',
+          noProgressTimeoutMs: r.no_progress_timeout_ms,
+        },
+      });
+    }
+
+    return { offlineWorkers, interruptedJobIds, expiredQueuedJobIds, noProgressJobIds };
   });
   return tx.immediate();
 }

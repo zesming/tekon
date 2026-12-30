@@ -523,6 +523,12 @@ export function createReworkHandler(deps: ReworkHandlerDeps): ReworkHandler {
             promptSummary: reworkInput.prompt,
           },
           deps.agentEventSink,
+          repositories.reserveRunBudget && repositories.settleRunBudget
+            ? {
+                reserve: repositories.reserveRunBudget.bind(repositories),
+                settle: repositories.settleRunBudget.bind(repositories),
+              }
+            : undefined,
         );
         assertSuccessfulAgentRun(reworkResult);
         reworkSucceeded = true;
@@ -688,6 +694,12 @@ export function createReworkHandler(deps: ReworkHandlerDeps): ReworkHandler {
           promptSummary: reviewInput.prompt,
         },
         deps.agentEventSink,
+        repositories.reserveRunBudget && repositories.settleRunBudget
+          ? {
+              reserve: repositories.reserveRunBudget.bind(repositories),
+              settle: repositories.settleRunBudget.bind(repositories),
+            }
+          : undefined,
       );
       assertSuccessfulAgentRun(reviewResult);
       await repositories.markRoleRunCompleted({
