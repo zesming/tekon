@@ -1,6 +1,15 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import {
+  accessSync,
+  constants as fsConstants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 
 import { resolveTekonHome } from '../hub/hub-db.js';
@@ -69,10 +78,373 @@ function assertSafeAcpCommand(command: string, args: string[]): void {
   if (!bin || bin.startsWith('-') || !SAFE_ACP_BIN_RE.test(bin) || bin.includes('..')) {
     throw new Error(`ACP_INVALID_COMMAND: 非法的 ACP 执行命令 '${command}'。`);
   }
+  // MF-1 (P0): NEVER allow relative command paths (e.g. `./agent` or `bin/agent`) because
+  // ACP spawns with `cwd = repoWorktree`, which would allow an untrusted repo to hijack execution!
+  if (!isAbsolute(bin) && (bin.includes('/') || bin.includes('\\'))) {
+    throw new Error(
+      `ACP_INVALID_COMMAND: 禁止使用相对路径 ACP 命令 '${command}'，仅允许绝对路径或 PATH 裸命令名。`,
+    );
+  }
   for (const a of args) {
     if (typeof a !== 'string' || a.includes('\0') || a.length > 512) {
       throw new Error('ACP_INVALID_ARGS: ACP 参数包含非法字符或超长内容。');
     }
+  }
+}
+
+function isExecutableRegularFile(candidatePath: string): string | null {
+  try {
+    const real = realpathSync(candidatePath);
+    const st = statSync(real);
+    if (!st.isFile()) return null;
+    if (process.platform !== 'win32') {
+      accessSync(real, fsConstants.X_OK);
+    }
+    return real;
+  } catch {
+    return null;
+  }
+}
+
+function getDirInodeKey(dirPath: string): string | null {
+  try {
+    const st = statSync(dirPath, { bigint: true });
+    if (st.dev === 0n && st.ino === 0n) return null;
+    return `${st.dev.toString()}:${st.ino.toString()}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * R3-1: Compares filesystem directory identity (`dev + ino` via ancestor walk) in addition to
+ * normalized path prefix so case-insensitive filesystems (macOS APFS / Windows NTFS) can NEVER
+ * bypass `excludeDirs` by varying path casing!
+ */
+function isInsideAnyDir(realTarget: string, excludedRealDirs: string[]): boolean {
+  const excludedInodes = new Set<string>();
+  const caseInsensitive = process.platform === 'darwin' || process.platform === 'win32';
+  for (const dir of excludedRealDirs) {
+    const key = getDirInodeKey(dir);
+    if (key) excludedInodes.add(key);
+    const normTarget = caseInsensitive ? realTarget.toLowerCase() : realTarget;
+    const normDir = caseInsensitive ? dir.toLowerCase() : dir;
+    if (normTarget === normDir || normTarget.startsWith(`${normDir}${sep}`)) {
+      return true;
+    }
+  }
+  if (excludedInodes.size > 0) {
+    let cur = realTarget;
+    const seen = new Set<string>();
+    while (!seen.has(cur)) {
+      seen.add(cur);
+      const key = getDirInodeKey(cur);
+      if (key && excludedInodes.has(key)) return true;
+      const parent = dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+  }
+  return false;
+}
+
+/**
+ * MF-1 (P0) + R3-1 + R3-2 + MF-6: Resolves a validated ACP command to a concrete canonical executable path:
+ * - Rejects relative paths (`./agent`, `bin/agent`)
+ * - Strips empty / relative PATH entries AND always excludes `process.cwd()` plus any explicit
+ *   `excludeDirs` via `dev + ino` + case-aware ancestor matching (preventing case-folding & symlink bypasses!)
+ * - Verifies regular file type + POSIX executable permission (`X_OK`)
+ */
+export function resolveTrustedAcpExecutable(
+  command: string,
+  options?: NodeJS.ProcessEnv | { env?: NodeJS.ProcessEnv; excludeDirs?: string[] },
+): string | null {
+  assertSafeAcpCommand(command, []);
+  const env: NodeJS.ProcessEnv =
+    options && ('env' in options || 'excludeDirs' in options)
+      ? ((options as { env?: NodeJS.ProcessEnv }).env ?? process.env)
+      : ((options as NodeJS.ProcessEnv | undefined) ?? process.env);
+  const explicitExcludes =
+    options && 'excludeDirs' in options && Array.isArray(options.excludeDirs)
+      ? options.excludeDirs
+      : [];
+  const toRealDirs = (dirs: string[]): string[] => {
+    const out: string[] = [];
+    for (const d of dirs) {
+      if (!d) continue;
+      try {
+        out.push(realpathSync(resolve(d)));
+      } catch {
+        out.push(resolve(d));
+      }
+    }
+    return out;
+  };
+
+  const bin = command.trim();
+  if (isAbsolute(bin)) {
+    const real = isExecutableRegularFile(bin);
+    if (!real) return null;
+    const absExcludes = toRealDirs(explicitExcludes);
+    if (absExcludes.length > 0 && isInsideAnyDir(real, absExcludes)) {
+      return null;
+    }
+    return real;
+  }
+
+  // R3-2: For bare command resolution via PATH, ALWAYS exclude `process.cwd()` in addition to explicit worktrees!
+  const pathExcludes = toRealDirs([process.cwd(), ...explicitExcludes]);
+  const rawPath = env.PATH ?? '';
+  const pathSep = process.platform === 'win32' ? ';' : ':';
+  const exts =
+    process.platform === 'win32'
+      ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+      : [''];
+  for (const rawEntry of rawPath.split(pathSep)) {
+    const dir = rawEntry.trim();
+    if (!dir || !isAbsolute(dir)) continue;
+    for (const ext of exts) {
+      const candidate = join(dir, ext ? `${bin}${ext}` : bin);
+      const real = isExecutableRegularFile(candidate);
+      if (!real) continue;
+      if (pathExcludes.length > 0 && isInsideAnyDir(real, pathExcludes)) {
+        continue;
+      }
+      return real;
+    }
+  }
+  return null;
+}
+
+type ClassifiedJsonRpcFrame =
+  | { kind: 'request'; id: number | string; method: string; params: Record<string, unknown> }
+  | { kind: 'notification'; method: string; params: Record<string, unknown> }
+  | { kind: 'response'; msg: Record<string, unknown> }
+  | { kind: 'invalid'; reason: string };
+
+/**
+ * R4-2 + R4-3: Unified, crash-proof JSON-RPC 2.0 frame classifier shared by BOTH sync probe
+ * and async stdio client:
+ * - Validates top-level plain object (rejects `null`, primitives, arrays — never throws!)
+ * - Rejects hybrid frames mixing `method` with `result` or `error`
+ * - Cleanly distinguishes server-initiated requests/notifications from responses
+ */
+function classifyJsonRpcFrame(raw: unknown): ClassifiedJsonRpcFrame {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { kind: 'invalid', reason: 'ACP_INVALID_RESPONSE: JSON-RPC 帧顶层必须为普通对象。' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const hasMethod = Object.prototype.hasOwnProperty.call(obj, 'method') && obj.method !== undefined;
+  const hasResult = Object.prototype.hasOwnProperty.call(obj, 'result') && obj.result !== undefined;
+  const hasError = Object.prototype.hasOwnProperty.call(obj, 'error') && obj.error !== undefined;
+  if (hasMethod && (hasResult || hasError)) {
+    return {
+      kind: 'invalid',
+      reason: 'ACP_INVALID_RESPONSE: JSON-RPC 帧同时包含 method 与 result/error，违反协议规范。',
+    };
+  }
+  if (hasMethod) {
+    if (typeof obj.method !== 'string' || !obj.method.trim()) {
+      return { kind: 'invalid', reason: 'ACP_INVALID_RESPONSE: JSON-RPC method 字段无效。' };
+    }
+    const params =
+      obj.params && typeof obj.params === 'object' && !Array.isArray(obj.params)
+        ? (obj.params as Record<string, unknown>)
+        : {};
+    if (
+      Object.prototype.hasOwnProperty.call(obj, 'id') &&
+      obj.id !== undefined &&
+      obj.id !== null
+    ) {
+      if (typeof obj.id !== 'number' && typeof obj.id !== 'string') {
+        return { kind: 'invalid', reason: 'ACP_INVALID_RESPONSE: JSON-RPC 请求 id 类型无效。' };
+      }
+      return { kind: 'request', id: obj.id, method: obj.method, params };
+    }
+    return { kind: 'notification', method: obj.method, params };
+  }
+  return { kind: 'response', msg: obj };
+}
+
+/**
+ * R3-5 + R4-2: Shared strict JSON-RPC 2.0 response validator used by BOTH sync probe and async client.
+ * Enforces `jsonrpc === "2.0"`, matching `id`, mutual exclusion of `result` & `error`, object `result`,
+ * and safe primitive type checking on `error.code` / `error.message` (never coerces hostile objects!).
+ */
+function parseStrictJsonRpcResult(
+  msg: Record<string, unknown>,
+  expectedId?: number,
+): { ok: true; result: Record<string, unknown> } | { ok: false; error: Error } {
+  if (msg.jsonrpc !== '2.0') {
+    return {
+      ok: false,
+      error: new Error('ACP_INVALID_RESPONSE: JSON-RPC 响应缺少合法的 jsonrpc="2.0" 字段。'),
+    };
+  }
+  if (expectedId !== undefined && msg.id !== expectedId) {
+    const idRepr =
+      typeof msg.id === 'number' || typeof msg.id === 'string' || msg.id === null
+        ? String(msg.id)
+        : typeof msg.id;
+    return {
+      ok: false,
+      error: new Error(`ACP_INVALID_RESPONSE: JSON-RPC 响应 id 不匹配 (${idRepr} != ${expectedId})。`),
+    };
+  }
+  const hasResult = Object.prototype.hasOwnProperty.call(msg, 'result') && msg.result !== undefined;
+  const hasError = Object.prototype.hasOwnProperty.call(msg, 'error') && msg.error !== undefined;
+  if (hasResult && hasError) {
+    return {
+      ok: false,
+      error: new Error('ACP_INVALID_RESPONSE: JSON-RPC 响应同时包含 result 与 error 字段，违反协议互斥约束。'),
+    };
+  }
+  if (hasError) {
+    const errObj =
+      msg.error && typeof msg.error === 'object' && !Array.isArray(msg.error)
+        ? (msg.error as Record<string, unknown>)
+        : {};
+    const safeCode =
+      typeof errObj.code === 'number' && Number.isFinite(errObj.code) ? errObj.code : -32000;
+    const safeMessage =
+      typeof errObj.message === 'string' && errObj.message.trim()
+        ? errObj.message
+        : 'Unknown ACP error';
+    return {
+      ok: false,
+      error: new Error(`ACP_RPC_ERROR(${safeCode}): ${safeMessage}`),
+    };
+  }
+  if (!hasResult || msg.result === null || typeof msg.result !== 'object' || Array.isArray(msg.result)) {
+    return {
+      ok: false,
+      error: new Error('ACP_INVALID_RESPONSE: ACP JSON-RPC 响应缺少有效的对象类型 result 字段。'),
+    };
+  }
+  return { ok: true, result: msg.result as Record<string, unknown> };
+}
+
+/**
+ * MF-6 + R3-2 + R3-4 + R3-5: Bounded synchronous ACP JSON-RPC 2.0 `initialize` handshake for Worker capability probing.
+ * - Uses `resolveTrustedAcpExecutable` (always excluding `process.cwd()` & explicit `excludeDirs`)
+ * - Uses `killSignal: 'SIGKILL'` so a process ignoring `SIGTERM` CANNOT hang Worker startup/enrollment!
+ * - Validates strict JSON-RPC 2.0 response (`jsonrpc === "2.0"`, `result`/`error` mutual exclusion) + ACP v1 init schema.
+ */
+export function probeAcpAgentSync(
+  command: string,
+  args: string[] = ['acp', '--stdio'],
+  options?: { timeoutMs?: number; env?: NodeJS.ProcessEnv; excludeDirs?: string[] },
+): AcpProbeResult {
+  try {
+    assertSafeAcpCommand(command, args);
+    const resolvedBin = resolveTrustedAcpExecutable(command, {
+      env: options?.env ?? process.env,
+      excludeDirs: options?.excludeDirs,
+    });
+    if (!resolvedBin) {
+      return {
+        available: false,
+        command,
+        args,
+        protocolVersion: null,
+        agentName: null,
+        agentVersion: null,
+        capabilities: {},
+        error: `ACP_COMMAND_NOT_FOUND: 未在可信路径中找到可执行 ACP 程序 '${command}'。`,
+      };
+    }
+    const initLine = `${JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: 1,
+        clientCapabilities: {},
+        clientInfo: { name: 'tekon', version: '0.47.1' },
+      },
+    })}\n`;
+    const out = execFileSync(resolvedBin, args, {
+      input: initLine,
+      encoding: 'utf8',
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: options?.timeoutMs ?? 2_500,
+      killSignal: 'SIGKILL',
+      maxBuffer: 1024 * 1024,
+      env: options?.env ?? process.env,
+    });
+    for (const rawLine of String(out ?? '').split(/\r?\n/u)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const frame = classifyJsonRpcFrame(parsed);
+      if (frame.kind === 'request' || frame.kind === 'notification') {
+        // Skip server-initiated reverse requests / notifications (consistent with async AcpStdioClient!)
+        continue;
+      }
+      if (frame.kind === 'invalid') {
+        return {
+          available: false,
+          command,
+          args,
+          protocolVersion: null,
+          agentName: null,
+          agentVersion: null,
+          capabilities: {},
+          error: frame.reason,
+        };
+      }
+      if (frame.msg.id !== 1) continue;
+      const checked = parseStrictJsonRpcResult(frame.msg, 1);
+      if (!checked.ok) {
+        return {
+          available: false,
+          command,
+          args,
+          protocolVersion: null,
+          agentName: null,
+          agentVersion: null,
+          capabilities: {},
+          error: checked.error.message,
+        };
+      }
+      const validated = validateAcpInitResponse(checked.result);
+      return {
+        available: true,
+        command,
+        args,
+        protocolVersion: validated.protocolVersion,
+        agentName: typeof validated.agentInfo.name === 'string' ? validated.agentInfo.name : command,
+        agentVersion:
+          typeof validated.agentInfo.version === 'string' ? validated.agentInfo.version : null,
+        capabilities: validated.agentCapabilities,
+      };
+    }
+    return {
+      available: false,
+      command,
+      args,
+      protocolVersion: null,
+      agentName: null,
+      agentVersion: null,
+      capabilities: {},
+      error: 'ACP_INVALID_INIT: 目标程序未返回有效的 ACP v1 initialize 响应。',
+    };
+  } catch (err) {
+    return {
+      available: false,
+      command,
+      args,
+      protocolVersion: null,
+      agentName: null,
+      agentVersion: null,
+      capabilities: {},
+      error: err instanceof Error ? err.message.split(/\r?\n/u)[0]?.slice(0, 160) : String(err),
+    };
   }
 }
 
@@ -131,6 +503,29 @@ export function loadTrustedAcpAgentSpecs(userHome?: string): AcpServerSpec[] {
   }
 }
 
+/**
+ * Resolves the default trusted ACP server spec from `~/.tekon/agents.yaml` (`defaultAcpAgent`),
+ * falling back to built-in `agy-acp` (`agy acp --stdio`).
+ */
+export function resolveDefaultAcpAgentSpec(userHome?: string): AcpServerSpec {
+  const specs = loadTrustedAcpAgentSpecs(userHome);
+  const cfgPath = join(resolveTekonHome(userHome), 'agents.yaml');
+  if (existsSync(cfgPath)) {
+    try {
+      const parsed = parseYaml(readFileSync(cfgPath, 'utf8')) as {
+        defaultAcpAgent?: unknown;
+      } | null;
+      if (typeof parsed?.defaultAcpAgent === 'string' && parsed.defaultAcpAgent.trim()) {
+        const match = specs.find((s) => s.id === parsed.defaultAcpAgent!.toString().trim());
+        if (match) return match;
+      }
+    } catch {
+      // fall through to built-in default
+    }
+  }
+  return specs[0]!;
+}
+
 interface JsonRpcMessage {
   jsonrpc?: string;
   id?: number | string | null;
@@ -165,6 +560,7 @@ class AcpStdioClient {
     args: string[];
     cwd?: string;
     env?: NodeJS.ProcessEnv;
+    excludeDirs?: string[];
     onNotification: (method: string, params: Record<string, unknown>) => void;
     onServerRequest: (
       id: number | string,
@@ -174,13 +570,37 @@ class AcpStdioClient {
     onStderrLine?: (line: string) => void;
   }) {
     assertSafeAcpCommand(options.command, options.args);
+    const excludeDirs = [
+      ...(options.cwd ? [options.cwd] : []),
+      ...(options.excludeDirs ?? []),
+    ];
+    const resolvedBin = resolveTrustedAcpExecutable(options.command, {
+      env: options.env ?? process.env,
+      excludeDirs,
+    });
+    if (!resolvedBin) {
+      throw new Error(
+        `ACP_COMMAND_NOT_FOUND: 未在可信路径中找到 ACP 可执行文件 '${options.command}'。`,
+      );
+    }
     this.onNotification = options.onNotification;
     this.onServerRequest = options.onServerRequest;
 
-    this.proc = spawn(options.command, options.args, {
+    this.proc = spawn(resolvedBin, options.args, {
       cwd: options.cwd,
       env: options.env ?? process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
+    });
+
+    // Guard stdio pipes against unhandled `EPIPE` / stream error crashes when child closes stdin early
+    this.proc.stdin.on('error', (err) => {
+      this.destroy(err);
+    });
+    this.proc.stdout.on('error', (err) => {
+      this.destroy(err);
+    });
+    this.proc.stderr.on('error', (err) => {
+      this.destroy(err);
     });
 
     this.proc.stdout.setEncoding('utf8');
@@ -219,34 +639,46 @@ class AcpStdioClient {
   }
 
   private handleLine(line: string): void {
-    let msg: JsonRpcMessage;
+    let raw: unknown;
     try {
-      msg = JSON.parse(line) as JsonRpcMessage;
+      raw = JSON.parse(line);
     } catch {
       return;
     }
-    if (msg.method && msg.id !== undefined && msg.id !== null) {
-      // Server-initiated JSON-RPC request (e.g. `session/request_permission`, `fs/write_text_file`)
-      this.onServerRequest(msg.id, msg.method, msg.params ?? {});
+    const frame = classifyJsonRpcFrame(raw);
+    if (frame.kind === 'invalid') {
+      // R4-2 + R5-P1-2: Fail closed immediately on ANY invalid JSON-RPC frame (with or without `id`,
+      // including `null`, `[]`, and hybrid frames) so async and sync probes share 100% identical semantics!
+      this.destroy(new Error(frame.reason));
       return;
     }
-    if (msg.method) {
-      this.onNotification(msg.method, msg.params ?? {});
+    if (frame.kind === 'request') {
+      try {
+        this.onServerRequest(frame.id, frame.method, frame.params);
+      } catch (err) {
+        this.destroy(err instanceof Error ? err : new Error('ACP_HANDLER_ERROR'));
+      }
       return;
     }
+    if (frame.kind === 'notification') {
+      try {
+        this.onNotification(frame.method, frame.params);
+      } catch (err) {
+        this.destroy(err instanceof Error ? err : new Error('ACP_HANDLER_ERROR'));
+      }
+      return;
+    }
+    const msg = frame.msg;
     if (typeof msg.id === 'number') {
       const entry = this.pending.get(msg.id);
       if (!entry) return;
       this.pending.delete(msg.id);
       clearTimeout(entry.timer);
-      if (msg.error) {
-        entry.reject(
-          new Error(
-            `ACP_RPC_ERROR(${msg.error.code ?? -32000}): ${msg.error.message ?? 'Unknown ACP error'}`,
-          ),
-        );
+      const checked = parseStrictJsonRpcResult(msg, msg.id);
+      if (!checked.ok) {
+        entry.reject(checked.error);
       } else {
-        entry.resolve(msg.result ?? {});
+        entry.resolve(checked.result);
       }
     }
   }
@@ -337,9 +769,26 @@ export async function probeAcpAgent(
   command = 'agy',
   args: string[] = ['acp', '--stdio'],
   timeoutMs = 5_000,
+  options?: { env?: NodeJS.ProcessEnv; excludeDirs?: string[] },
 ): Promise<AcpProbeResult> {
   try {
     assertSafeAcpCommand(command, args);
+    const resolvedBin = resolveTrustedAcpExecutable(command, {
+      env: options?.env ?? process.env,
+      excludeDirs: options?.excludeDirs,
+    });
+    if (!resolvedBin) {
+      return {
+        available: false,
+        command,
+        args,
+        protocolVersion: null,
+        agentName: null,
+        agentVersion: null,
+        capabilities: {},
+        error: `ACP_COMMAND_NOT_FOUND: 未在可信路径中找到可执行 ACP 程序 '${command}'。`,
+      };
+    }
   } catch (err) {
     return {
       available: false,
@@ -357,6 +806,8 @@ export async function probeAcpAgent(
     client = new AcpStdioClient({
       command,
       args,
+      env: options?.env,
+      excludeDirs: options?.excludeDirs,
       onNotification: () => undefined,
       onServerRequest: (id) => {
         client?.respondError(id, -32601, 'Not supported during probe');
@@ -367,7 +818,7 @@ export async function probeAcpAgent(
       {
         protocolVersion: 1,
         clientCapabilities: {},
-        clientInfo: { name: 'tekon', version: '0.47.0' },
+        clientInfo: { name: 'tekon', version: '0.47.1' },
       },
       timeoutMs,
     );
@@ -400,14 +851,19 @@ export async function probeAcpAgent(
 
 function extractTextFromSessionUpdate(params: Record<string, unknown>): string {
   const update =
-    params.update && typeof params.update === 'object'
+    params.update && typeof params.update === 'object' && !Array.isArray(params.update)
       ? (params.update as Record<string, unknown>)
       : params;
-  const kind = String(update.sessionUpdate ?? update.type ?? '');
+  const kind =
+    typeof update.sessionUpdate === 'string'
+      ? update.sessionUpdate
+      : typeof update.type === 'string'
+        ? update.type
+        : '';
   if (kind === 'agent_message_chunk' || kind === 'text' || kind === 'message') {
     const content = update.content;
     if (typeof content === 'string') return content;
-    if (content && typeof content === 'object') {
+    if (content && typeof content === 'object' && !Array.isArray(content)) {
       const text = (content as Record<string, unknown>).text;
       if (typeof text === 'string') return text;
     }
@@ -444,7 +900,8 @@ export function createAcpAdapter(
   options?: AcpAdapterOptions,
 ): AgentAdapter {
   const command = options?.command ?? config.command ?? 'agy';
-  const baseArgs = options?.args ?? (config.args.length > 0 ? config.args : ['acp', '--stdio']);
+  // MF-6: Preserve intentional empty `config.args` (only default to `['acp', '--stdio']` when undefined)
+  const baseArgs = options?.args ?? (Array.isArray(config.args) ? config.args : ['acp', '--stdio']);
   const timeoutMs = options?.timeoutMs ?? config.timeoutMs ?? 300_000;
 
   return {
@@ -529,14 +986,37 @@ export function createAcpAdapter(
               return;
             }
             if (method === 'session/request_permission') {
-              // Fail-closed permission prompt unless explicitly configured otherwise
+              // Fail-closed permission prompt: ONLY select an explicit reject option with a valid non-empty string
+              // `optionId` returned verbatim (no `.trim()`), and cancel if any non-reject option shares that ID!
               const opts = Array.isArray(params.options)
-                ? (params.options as Array<Record<string, unknown>>)
+                ? params.options.filter(
+                    (o): o is Record<string, unknown> =>
+                      Boolean(o) && typeof o === 'object' && !Array.isArray(o),
+                  )
                 : [];
-              const rejectOpt = opts.find((o) => String(o.kind ?? '').includes('reject'));
+              const seenIds = new Set<string>();
+              let hasDuplicateOptionId = false;
+              for (const o of opts) {
+                if (typeof o.optionId === 'string') {
+                  if (seenIds.has(o.optionId)) {
+                    hasDuplicateOptionId = true;
+                    break;
+                  }
+                  seenIds.add(o.optionId);
+                }
+              }
+              const rejectOpt = hasDuplicateOptionId
+                ? undefined
+                : opts.find(
+                    (o) =>
+                      typeof o.kind === 'string' &&
+                      o.kind.includes('reject') &&
+                      typeof o.optionId === 'string' &&
+                      o.optionId.length > 0,
+                  );
               client?.respondResult(id, {
                 outcome: rejectOpt
-                  ? { outcome: 'selected', optionId: String(rejectOpt.optionId ?? 'reject') }
+                  ? { outcome: 'selected', optionId: rejectOpt.optionId as string }
                   : { outcome: 'cancelled' },
               });
               return;
@@ -557,7 +1037,7 @@ export function createAcpAdapter(
           {
             protocolVersion: 1,
             clientCapabilities: {},
-            clientInfo: { name: 'tekon', version: '0.47.0' },
+            clientInfo: { name: 'tekon', version: '0.47.1' },
           },
           Math.min(DEFAULT_ACP_INIT_TIMEOUT_MS, timeoutMs),
         );
@@ -565,19 +1045,33 @@ export function createAcpAdapter(
         const agentCaps = validatedInit.agentCapabilities;
         const supportsLiveSteer =
           agentCaps.steer === true || agentCaps.sessionSteer === true;
+        // MF-4: Strictly follow ACP v1 schema — ONLY `sessionCapabilities.resume` (object or true)
+        // authorizes `session/resume`; `loadSession` authorizes `session/load` and NEVER implies resume!
+        const hasValidResumeDecl = (capsObj: unknown): boolean => {
+          if (!capsObj || typeof capsObj !== 'object' || Array.isArray(capsObj)) return false;
+          const val = (capsObj as Record<string, unknown>).resume;
+          return val === true || (val !== null && typeof val === 'object' && !Array.isArray(val));
+        };
+        const supportsResume =
+          hasValidResumeDecl(agentCaps.sessionCapabilities) ||
+          hasValidResumeDecl(agentCaps.session_capabilities);
 
         let resumeFallback = false;
+        let resumedOk = false;
         let sessionRes: Record<string, unknown>;
-        if (input.resumeThreadId) {
+        const requestedResumeId = input.resumeThreadId?.trim() || '';
+        if (requestedResumeId && supportsResume) {
           try {
             sessionRes = await client.request(
               'session/resume',
               {
-                sessionId: input.resumeThreadId,
+                sessionId: requestedResumeId,
                 cwd: input.worktreeLease.worktreePath,
+                mcpServers: [],
               },
               Math.min(15_000, timeoutMs),
             );
+            resumedOk = true;
           } catch {
             resumeFallback = true;
             sessionRes = await client.request(
@@ -590,6 +1084,9 @@ export function createAcpAdapter(
             );
           }
         } else {
+          if (requestedResumeId && !supportsResume) {
+            resumeFallback = true;
+          }
           sessionRes = await client.request(
             'session/new',
             {
@@ -600,10 +1097,31 @@ export function createAcpAdapter(
           );
         }
 
-        const sessionId =
-          typeof sessionRes?.sessionId === 'string' && sessionRes.sessionId.trim()
-            ? sessionRes.sessionId.trim()
-            : null;
+        // MF-4: Strict sessionId validation:
+        // - `session/resume` (ACP v1): valid object response may omit `sessionId` (uses requestedResumeId),
+        //   but if `sessionId` IS returned, it MUST match `requestedResumeId` (reject silent session switching!).
+        // - `session/new`: MUST return a non-empty string `sessionId`.
+        let sessionId: string | null = null;
+        if (resumedOk) {
+          if (Object.prototype.hasOwnProperty.call(sessionRes, 'sessionId') && sessionRes.sessionId !== undefined) {
+            if (typeof sessionRes.sessionId !== 'string' || !sessionRes.sessionId.trim()) {
+              throw new Error('ACP_INVALID_SESSION: ACP session/resume 返回了无效的 sessionId。');
+            }
+            if (sessionRes.sessionId.trim() !== requestedResumeId) {
+              throw new Error(
+                `ACP_SESSION_MISMATCH: ACP session/resume 返回了不一致的 sessionId ('${sessionRes.sessionId.trim()}' != '${requestedResumeId}')，拒绝错位执行。`,
+              );
+            }
+            sessionId = sessionRes.sessionId.trim();
+          } else {
+            sessionId = requestedResumeId;
+          }
+        } else {
+          sessionId =
+            typeof sessionRes?.sessionId === 'string' && sessionRes.sessionId.trim()
+              ? sessionRes.sessionId.trim()
+              : null;
+        }
         if (!sessionId) {
           throw new Error('ACP_INVALID_SESSION: ACP 服务端未返回有效的 sessionId，拒绝继续执行。');
         }

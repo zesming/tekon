@@ -143,7 +143,7 @@ export async function commandWorker(argv: string[], io: CliIO): Promise<number> 
     const extraLabels = args.values.labels
       ? args.values.labels.split(',').map((s) => s.trim()).filter(Boolean)
       : [];
-    const capabilities = probeLocalWorkerCapabilities(policy, { extraLabels });
+    const capabilities = probeLocalWorkerCapabilities(policy, { extraLabels, userHome });
     const creds = await enrollWorkerWithHub({
       hubUrl,
       code,
@@ -209,11 +209,12 @@ export async function commandWorker(argv: string[], io: CliIO): Promise<number> 
     const extraLabels = args.values.labels
       ? args.values.labels.split(',').map((s) => s.trim()).filter(Boolean)
       : [];
-    const capabilities = probeLocalWorkerCapabilities(policy, { extraLabels });
+    const capabilities = probeLocalWorkerCapabilities(policy, { extraLabels, userHome });
     const daemon = new TekonWorkerDaemon({
       credentials: creds,
       policy,
       capabilities,
+      userHome,
       pollIntervalMs: Number(args.values['poll-ms']) || 1500,
       heartbeatIntervalMs: Number(args.values['heartbeat-ms']) || 10000,
       keepAlive: !args.values.once,

@@ -34,6 +34,7 @@ export interface CreateProviderAdapterResolverOptions {
   gateway?: CommandGateway;
   runtime?: ProviderRuntimeOverrides;
   approvalDefault?: ApprovalDefault;
+  userHome?: string;
   registry?: ProviderRegistry;
   /** Optional explicit adapter map (used by tests & multi-provider stubs). */
   adapters?: Record<string, AgentAdapter>;
@@ -79,6 +80,7 @@ export function createProviderAdapterResolver(
         gateway,
         runtime: options.runtime,
         approvalDefault: options.approvalDefault,
+        userHome: options.userHome,
       });
       cache.set(effectiveDriver, created.adapter);
       return { driver: effectiveDriver, adapter: created.adapter };

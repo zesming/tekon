@@ -17,13 +17,18 @@ import { arch as osArch, hostname as osHostname, platform as osPlatform, tmpdir 
 import { join } from 'node:path';
 
 import { ensurePrivateDir, resolveTekonHome } from '../hub/hub-db.js';
+import {
+  probeAcpAgentSync,
+  resolveDefaultAcpAgentSpec,
+} from '../runtime/acp-adapter.js';
 import { createProviderAdapterResolver } from '../runtime/provider-resolver.js';
 import { commandPolicySchema } from '../types/config.js';
 import {
   assertSafeContainerWorkspace,
   assertSafeOciImage,
   executeInHardenedContainer,
-  resolveContainerRuntimeOrThrow,
+  parseContainerProbeOutput,
+  resolveContainerRuntimeProbeOrThrow,
   type ContainerExecutionRunner,
 } from './container-sandbox.js';
 import {
@@ -214,6 +219,8 @@ const KNOWN_CAPABILITY_PROBES: ReadonlyArray<{ bin: string; capability: string; 
   { bin: 'adb', capability: 'adb', args: ['version'] },
   { bin: 'hdc', capability: 'hdc', args: ['-v'] },
   { bin: 'docker', capability: 'docker', args: ['--version'] },
+  { bin: 'podman', capability: 'podman', args: ['--version'] },
+  { bin: 'container', capability: 'container', args: ['system', 'status'] },
   { bin: 'gh', capability: 'gh', args: ['--version'] },
 ];
 
@@ -223,9 +230,21 @@ const KNOWN_EXECUTOR_PROBES: ReadonlyArray<{ bin: string; executor: string }> = 
   { bin: 'agy', executor: 'agy' },
 ];
 
-function commandAvailable(bin: string, args: string[]): boolean {
+const CONTAINER_SUPPORTED_EXECUTORS = new Set(['claude-code', 'codex', 'agy', 'mock']);
+
+function commandAvailable(
+  bin: string,
+  args: string[],
+  probeRunner?: (bin: string, args: string[]) => string,
+): boolean {
   try {
-    execFileSync(bin, args, { stdio: 'ignore', timeout: 1_500 });
+    const out = probeRunner
+      ? probeRunner(bin, args)
+      : execFileSync(bin, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 1_500 });
+    // MF-5: Share exact Apple `container` running-status parser between preflight and Worker probe!
+    if (bin === 'container') {
+      return parseContainerProbeOutput('container', String(out ?? '')).available;
+    }
     return true;
   } catch {
     return false;
@@ -234,19 +253,43 @@ function commandAvailable(bin: string, args: string[]): boolean {
 
 export function probeLocalWorkerCapabilities(
   policy: WorkerLocalPolicy,
-  options: { extraLabels?: string[]; extraTools?: string[]; skipSystemProbe?: boolean } = {},
+  options: {
+    extraLabels?: string[];
+    extraTools?: string[];
+    skipSystemProbe?: boolean;
+    userHome?: string;
+    probeRunner?: (bin: string, args: string[]) => string;
+  } = {},
 ): WorkerCapabilities {
   const tools: string[] = [];
   const executors: string[] = [];
+  const isContainerMode = policy.sandboxMode === 'container';
   if (!options.skipSystemProbe) {
     for (const p of KNOWN_CAPABILITY_PROBES) {
-      if (commandAvailable(p.bin, p.args)) {
+      if (commandAvailable(p.bin, p.args, options.probeRunner)) {
         tools.push(p.capability);
       }
     }
     for (const e of KNOWN_EXECUTOR_PROBES) {
-      if (policy.allowedExecutors.includes(e.executor) && commandAvailable(e.bin, ['--version'])) {
+      if (
+        policy.allowedExecutors.includes(e.executor) &&
+        (!isContainerMode || CONTAINER_SUPPORTED_EXECUTORS.has(e.executor)) &&
+        commandAvailable(e.bin, ['--version'], options.probeRunner)
+      ) {
         executors.push(e.executor);
+      }
+    }
+    // MF-6: NEVER advertise 'acp' in container mode (where container executor rejects 'acp'),
+    // and perform a bounded ACP v1 `initialize` handshake via `probeAcpAgentSync` (which verifies
+    // regular executable file + genuine ACP v1 protocol response so non-executable/non-ACP files fail!)
+    if (!isContainerMode && policy.allowedExecutors.includes('acp')) {
+      const acpSpec = resolveDefaultAcpAgentSpec(options.userHome);
+      const acpProbe = probeAcpAgentSync(acpSpec.command, acpSpec.args, {
+        timeoutMs: 2_500,
+        env: process.env,
+      });
+      if (acpProbe.available) {
+        executors.push('acp');
       }
     }
   }
@@ -300,7 +343,8 @@ export async function enrollWorkerWithHub(
   const baseUrl = trustedUrl.origin;
   const doFetch = options.fetchFn ?? fetch;
   const policy = options.policy ?? loadWorkerLocalPolicy({ userHome: options.userHome });
-  const capabilities = options.capabilities ?? probeLocalWorkerCapabilities(policy);
+  const capabilities =
+    options.capabilities ?? probeLocalWorkerCapabilities(policy, { userHome: options.userHome });
 
   const resp = await doFetch(`${baseUrl}/api/worker/enroll`, {
     method: 'POST',
@@ -355,6 +399,7 @@ export async function enrollWorkerWithHub(
 export function createProductionWorkerExecutor(options: {
   policy: WorkerLocalPolicy;
   workRoot?: string;
+  userHome?: string;
   /** Optional Hub Git Bundle fetcher wired by TekonWorkerDaemon for cross-device code sync (P0-06). */
   fetchGitBundle?: (
     job: WorkerJobExecutionInput,
@@ -435,10 +480,11 @@ export function createProductionWorkerExecutor(options: {
 
       if (options.policy.sandboxMode === 'container') {
         // M3 Strong Sandbox (P0-MF1): Execute strictly INSIDE the hardened OCI container — NEVER fall through to host process!
-        const runtimeKind = resolveContainerRuntimeOrThrow(
+        const runtimeProbe = resolveContainerRuntimeProbeOrThrow(
           options.policy.containerRuntime ?? 'auto',
           options.containerProbeRunner,
         );
+        const runtimeKind = runtimeProbe.kind;
         const safeWs = assertSafeContainerWorkspace(workspacePath);
         if (!options.policy.containerImage) {
           throw new Error(
@@ -472,6 +518,7 @@ export function createProductionWorkerExecutor(options: {
             command: containerCommand,
             readOnlyWorkspace: effectiveReadOnly,
             networkMode: options.policy.allowContainerNetwork ? 'restricted' : 'none',
+            userNamespaceMode: runtimeProbe.userNamespaceMode,
           },
           {
             stdinText: prompt,
@@ -508,6 +555,7 @@ export function createProductionWorkerExecutor(options: {
       const resolver = createProviderAdapterResolver({
         repoPath: workspacePath,
         defaultDriver: driver,
+        userHome: options.userHome,
       });
       const resolved = resolver.resolve(driver);
 
@@ -591,6 +639,7 @@ export interface TekonWorkerDaemonOptions {
   credentials: SavedWorkerCredentials;
   policy?: WorkerLocalPolicy;
   capabilities?: WorkerCapabilities;
+  userHome?: string;
   heartbeatIntervalMs?: number;
   pollIntervalMs?: number;
   /** Job lease renewal interval while executing (defaults to 8_000ms). */
@@ -641,6 +690,7 @@ export class TekonWorkerDaemon {
     this.creds = options.credentials;
     this.hubBaseUrl = assertTrustedHubUrl(options.credentials.hubUrl).origin;
     const basePolicy = options.policy ?? loadWorkerLocalPolicy({
+      userHome: options.userHome,
       enforcedConstraints: options.credentials.enforcedConstraints,
     });
     // P1-07: Always intersect with enrollment-time persisted constraints!
@@ -658,7 +708,9 @@ export class TekonWorkerDaemon {
           maxConcurrency: Math.min(basePolicy.maxConcurrency, ec.maxConcurrency),
         }
       : basePolicy;
-    this.capabilities = options.capabilities ?? probeLocalWorkerCapabilities(this.policy);
+    this.capabilities =
+      options.capabilities ??
+      probeLocalWorkerCapabilities(this.policy, { userHome: options.userHome });
     this.heartbeatIntervalMs = Math.max(1_000, options.heartbeatIntervalMs ?? 10_000);
     this.pollIntervalMs = Math.max(100, options.pollIntervalMs ?? 1_500);
     this.leaseRenewIntervalMs = Math.max(200, options.leaseRenewIntervalMs ?? 8_000);
@@ -669,6 +721,7 @@ export class TekonWorkerDaemon {
       options.executeJob ??
       createProductionWorkerExecutor({
         policy: this.policy,
+        userHome: options.userHome,
         fetchGitBundle: (job) => this.fetchJobGitBundle(job),
       });
   }

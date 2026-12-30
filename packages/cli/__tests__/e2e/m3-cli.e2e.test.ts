@@ -1,5 +1,5 @@
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -177,4 +177,16 @@ describe('M3 CLI E2E: user, memory, eval recommend, export, retention', () => {
       dbCheck.close();
     }
   }, 30_000);
+
+  it('executes CLI cleanly when invoked through a symlinked entrypoint path (e.g. Linux symlinked /home or global bin)', () => {
+    const linkDir = makeTmp('tekon-cli-symlink-');
+    const linkPath = join(linkDir, 'tekon-link.js');
+    symlinkSync(CLI_BIN, linkPath);
+    const res = spawnSync(process.execPath, [linkPath, '--version'], {
+      encoding: 'utf8',
+      timeout: 15_000,
+    });
+    expect(res.status).toBe(0);
+    expect(res.stdout.trim()).toMatch(/^v\d+\.\d+\.\d+/u);
+  });
 });
