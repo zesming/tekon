@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { afterEach, describe, expect, it } from 'vitest';
+import { openHubDatabase } from '@tekon/core';
 
 const cliPath = fileURLToPath(new URL('../../dist/index.js', import.meta.url));
 const tempDirs: string[] = [];
@@ -123,6 +124,137 @@ describe('M1b CLI real-process E2E: pair, device, im, remote TLS guard', () => {
     });
     expect(badChatTarget.status).not.toBe(0);
     expect(badChatTarget.stderr).toContain('LARK_INVALID_TARGET');
+
+    // v0.48.0: Compact `--lark [profile]` / `--no-lark` flag parsing & conflict checks
+    const conflictNoLark = runCli(['ui', '--repo', repo, '--lark', '--no-lark'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(conflictNoLark.status).not.toBe(0);
+    expect(conflictNoLark.stderr).toContain('LARK_FLAG_CONFLICT');
+
+    const conflictProfiles = runCli(
+      ['ui', '--repo', repo, '--lark', 'prof_a', '--im-lark-profile', 'prof_b'],
+      { cwd: repo, userHome },
+    );
+    expect(conflictProfiles.status).not.toBe(0);
+    expect(conflictProfiles.stderr).toContain('LARK_FLAG_CONFLICT');
+
+    // SF-01: Duplicate conflicting `--lark` profiles rejected
+    const dupConflict = runCli(['ui', '--repo', repo, '--lark', 'prof_a', '--lark=prof_b'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(dupConflict.status).not.toBe(0);
+    expect(dupConflict.stderr).toContain('LARK_FLAG_CONFLICT');
+
+    // SF-02: Missing `--host` value before `--no-lark` is NOT silently masked by preprocessing
+    const missingHostVal = runCli(['ui', '--repo', repo, '--host', '--no-lark', '0.0.0.0'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(missingHostVal.status).not.toBe(0);
+    expect(missingHostVal.stderr).not.toContain('LARK_FLAG_CONFLICT');
+
+    // `--` separator stops Lark flag extraction cleanly
+    const sepTest = runCli(['ui', '--repo', repo, '--lark', '--host', '0.0.0.0', '--', '--no-lark'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(sepTest.status).not.toBe(0);
+    expect(sepTest.stderr).toContain('REMOTE_TLS_REQUIRED');
+
+    // SF-03: `tekon im config` rejects unexpected positional arguments
+    const badPosConfig = runCli(['im', 'config', 'bot_a', '--auto-start'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(badPosConfig.status).not.toBe(0);
+
+    const badCompactLark = runCli(['ui', '--repo', repo, '--lark=--evil'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(badCompactLark.status).not.toBe(0);
+    expect(badCompactLark.stderr).toContain('LARK_INVALID_PROFILE');
+
+    // `--lark` before another `--flag` must NOT eat `--host` as profile name
+    const bareLarkBeforeFlag = runCli(['ui', '--repo', repo, '--lark', '--host', '0.0.0.0'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(bareLarkBeforeFlag.status).not.toBe(0);
+    expect(bareLarkBeforeFlag.stderr).toContain('REMOTE_TLS_REQUIRED');
+
+    const compactLarkWithProfile = runCli(
+      ['ui', '--repo', repo, '--lark', 'tekon', '--host', '0.0.0.0'],
+      { cwd: repo, userHome },
+    );
+    expect(compactLarkWithProfile.status).not.toBe(0);
+    expect(compactLarkWithProfile.stderr).toContain('REMOTE_TLS_REQUIRED');
+
+    // v0.48.0: `tekon im config` persists profile & autoStart and `im status` inherits it automatically!
+    const cfgSet = runCli(['im', 'config', '--profile', 'tekon', '--auto-start', '--json'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(cfgSet.status).toBe(0);
+    const cfgSetParsed = JSON.parse(cfgSet.stdout) as {
+      config: { profile: string | null; autoStart: boolean };
+    };
+    expect(cfgSetParsed.config).toEqual({ profile: 'tekon', autoStart: true });
+
+    const inheritedStatus = runCli(['im', 'status', '--json'], { cwd: repo, userHome });
+    expect(inheritedStatus.status).toBe(0);
+    const inheritedParsed = JSON.parse(inheritedStatus.stdout) as {
+      config: { profile: string | null; autoStart: boolean };
+    };
+    expect(inheritedParsed.config).toEqual({ profile: 'tekon', autoStart: true });
+
+    const cfgConflict = runCli(['im', 'config', '--auto-start', '--no-auto-start'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(cfgConflict.status).not.toBe(0);
+    expect(cfgConflict.stderr).toContain('LARK_FLAG_CONFLICT');
+
+    const cfgClear = runCli(['im', 'config', '--profile=', '--no-auto-start', '--json'], {
+      cwd: repo,
+      userHome,
+    });
+    expect(cfgClear.status).toBe(0);
+    expect(
+      (JSON.parse(cfgClear.stdout) as { config: { profile: string | null; autoStart: boolean } }).config,
+    ).toEqual({ profile: null, autoStart: false });
+
+    // MF-R2-01 + SF-R2-03: Corrupted hub.preferences row surfaces profileError in `im config` and blocks `im send-test`!
+    const hubDb = openHubDatabase({ userHome });
+    try {
+      hubDb
+        .prepare(
+          `insert into hub_settings (key, value_json, updated_at) values ('hub.preferences', '{', ?)
+           on conflict(key) do update set value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        )
+        .run(new Date().toISOString());
+    } finally {
+      hubDb.close();
+    }
+    const corruptCfg = runCli(['im', 'config', '--json'], { cwd: repo, userHome });
+    expect(corruptCfg.status).toBe(0);
+    expect(
+      (JSON.parse(corruptCfg.stdout) as { config: { profileError?: string } }).config.profileError,
+    ).toContain('LARK_INVALID_PROFILE');
+
+    const corruptSend = runCli(['im', 'send-test', '--chat', 'oc_123'], { cwd: repo, userHome });
+    expect(corruptSend.status).not.toBe(0);
+    expect(corruptSend.stderr).toContain('LARK_INVALID_PROFILE');
+
+    // Recover via explicit `im config --profile=`
+    const recoverCfg = runCli(['im', 'config', '--profile=', '--json'], { cwd: repo, userHome });
+    expect(recoverCfg.status).toBe(0);
+    expect(
+      (JSON.parse(recoverCfg.stdout) as { config: { profileError?: string } }).config.profileError,
+    ).toBeUndefined();
 
     // 1) tekon pair create --json
     const pairRes = runCli(

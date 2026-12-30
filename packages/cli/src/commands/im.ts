@@ -3,15 +3,27 @@ import { parseArgs } from 'node:util';
 import {
   bindImAccount,
   createOwnerLocalPrincipal,
+  getHubSettings,
   LarkCliImAdapter,
   listImBindings,
+  listLarkCliProfiles,
   openHubDatabase,
   probeLarkCliStatus,
   unbindImAccount,
+  updateHubSettings,
   type ImChannelKind,
 } from '@tekon/core';
 
 import type { CliIO } from '../lib/context.js';
+
+function resolveCliEffectiveProfile(
+  explicitProfile: string | undefined,
+  savedProfile: string | undefined,
+): string | undefined {
+  if (explicitProfile !== undefined) return explicitProfile;
+  if (process.env.TEKON_LARK_PROFILE !== undefined) return process.env.TEKON_LARK_PROFILE;
+  return savedProfile ?? '';
+}
 
 export async function commandIm(argv: string[], io: CliIO): Promise<number> {
   const [subcommand, ...rest] = argv;
@@ -30,10 +42,25 @@ export async function commandIm(argv: string[], io: CliIO): Promise<number> {
         },
         allowPositionals: true,
       });
-      const larkCli = await probeLarkCliStatus({ profile: args.values.profile });
+      const settings = getHubSettings(db);
+      const effectiveProfile = resolveCliEffectiveProfile(args.values.profile, settings.larkProfile);
+      const useCorruptSettingsErr =
+        args.values.profile === undefined &&
+        process.env.TEKON_LARK_PROFILE === undefined &&
+        Boolean(settings.larkProfileError);
+      const larkCli = useCorruptSettingsErr
+        ? {
+            installed: false,
+            botReady: false,
+            userReady: false,
+            error: settings.larkProfileError,
+          }
+        : await probeLarkCliStatus({ profile: effectiveProfile });
       const bindings = listImBindings(db, { includeRevoked: args.values.all });
       if (args.values.json) {
-        io.stdout.write(`${JSON.stringify({ larkCli, bindings }, null, 2)}\n`);
+        io.stdout.write(
+          `${JSON.stringify({ larkCli, config: { profile: settings.larkProfile ?? null, autoStart: settings.larkAutoStart }, bindings }, null, 2)}\n`,
+        );
         return 0;
       }
       const sanitizeLine = (v: string) =>
@@ -47,6 +74,8 @@ export async function commandIm(argv: string[], io: CliIO): Promise<number> {
           ...(larkCli.botOpenId ? [`larkCli.botOpenId=${sanitizeLine(larkCli.botOpenId)}`] : []),
           ...(larkCli.brand ? [`larkCli.brand=${sanitizeLine(larkCli.brand)}`] : []),
           ...(larkCli.error ? [`larkCli.error=${sanitizeLine(larkCli.error)}`] : []),
+          `config.profile=${settings.larkProfile ?? (settings.larkProfileError ? '(invalid)' : '(default)')}`,
+          `config.autoStart=${settings.larkAutoStart}`,
           `bindings=${bindings.length}`,
           ...bindings.map(
             (b) =>
@@ -115,6 +144,71 @@ export async function commandIm(argv: string[], io: CliIO): Promise<number> {
       return 0;
     }
 
+    if (subcommand === 'config') {
+      const args = parseArgs({
+        args: rest,
+        options: {
+          profile: { type: 'string' },
+          'auto-start': { type: 'boolean', default: false },
+          'no-auto-start': { type: 'boolean', default: false },
+          json: { type: 'boolean', default: false },
+        },
+        allowPositionals: false,
+      });
+      if (args.values['auto-start'] && args.values['no-auto-start']) {
+        throw new Error('LARK_FLAG_CONFLICT: 不能同时指定 --auto-start 与 --no-auto-start。');
+      }
+      const patch: { larkProfile?: string; larkAutoStart?: boolean } = {};
+      let hasPatch = false;
+      if (args.values.profile !== undefined) {
+        patch.larkProfile = args.values.profile;
+        hasPatch = true;
+      }
+      if (args.values['auto-start']) {
+        patch.larkAutoStart = true;
+        hasPatch = true;
+      } else if (args.values['no-auto-start']) {
+        patch.larkAutoStart = false;
+        hasPatch = true;
+      }
+      const settings = hasPatch ? updateHubSettings(db, patch, owner) : getHubSettings(db);
+      const availableProfiles = await listLarkCliProfiles();
+      if (args.values.json) {
+        io.stdout.write(
+          `${JSON.stringify(
+            {
+              config: {
+                profile: settings.larkProfile ?? null,
+                autoStart: settings.larkAutoStart,
+                ...(settings.larkProfileError ? { profileError: settings.larkProfileError } : {}),
+              },
+              availableProfiles,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        return 0;
+      }
+      io.stdout.write(
+        [
+          `larkProfile=${settings.larkProfile ?? (settings.larkProfileError ? '(invalid)' : '(default)')}`,
+          `larkAutoStart=${settings.larkAutoStart}`,
+          ...(settings.larkProfileError ? [`larkProfileError=${settings.larkProfileError}`] : []),
+          ...(availableProfiles.length > 0
+            ? [
+                `availableProfiles=${availableProfiles.map((p) => `${p.name}${p.appId ? `(${p.appId})` : ''}`).join(', ')}`,
+              ]
+            : []),
+          ...(hasPatch
+            ? ['提示：若 Tekon Web 已在运行，可通过 Web「设置 → 设备与 IM」实时切换，或重启 tekon ui 生效。']
+            : []),
+          '',
+        ].join('\n'),
+      );
+      return 0;
+    }
+
     if (subcommand === 'send-test') {
       const args = parseArgs({
         args: rest,
@@ -130,7 +224,16 @@ export async function commandIm(argv: string[], io: CliIO): Promise<number> {
       if (!chatId.trim()) {
         throw new Error('用法: tekon im send-test --chat <chat_id> [--profile <name>] [--message <内容>]');
       }
-      const adapter = new LarkCliImAdapter({ profile: args.values.profile });
+      const settings = getHubSettings(db);
+      if (
+        args.values.profile === undefined &&
+        process.env.TEKON_LARK_PROFILE === undefined &&
+        settings.larkProfileError
+      ) {
+        throw new Error(settings.larkProfileError);
+      }
+      const effectiveProfile = resolveCliEffectiveProfile(args.values.profile, settings.larkProfile);
+      const adapter = new LarkCliImAdapter({ profile: effectiveProfile });
       const sent = await adapter.sendStatusCard(chatId, {
         projectId: 'proj_test',
         projectName: 'Tekon Hub',
@@ -149,7 +252,7 @@ export async function commandIm(argv: string[], io: CliIO): Promise<number> {
       return 0;
     }
 
-    throw new Error(`未知的 im 子命令: ${subcommand}。可用子命令: status, bind, unbind, send-test`);
+    throw new Error(`未知的 im 子命令: ${subcommand}。可用子命令: status, config, bind, unbind, send-test`);
   } finally {
     db.close();
   }

@@ -10,12 +10,89 @@ import { ensureInitialized } from '../lib/context.js';
 import { resolveProjectRepoPath } from '../lib/path-utils.js';
 import { resolveTekonRoot, resolveTekonUiRoot, silentExec } from '../lib/utils.js';
 
+export interface NormalizedUiLarkArgs {
+  restArgv: string[];
+  larkEnabled: boolean;
+  larkDisabled: boolean;
+  larkInlineProfile?: string;
+}
+
+const UI_STRING_OPTIONS = new Set([
+  '--repo',
+  '--port',
+  '--host',
+  '--tls-cert',
+  '--tls-key',
+  '--public-url',
+  '--allowed-hosts',
+  '--im-lark-profile',
+]);
+
+/**
+ * Supports compact `--lark`, `--lark <profile>`, `--lark=<profile>`, and `--no-lark`
+ * alongside legacy `--im-lark` / `--im-lark-profile` without breaking Node `parseArgs`.
+ */
+export function normalizeUiLarkArgs(argv: string[]): NormalizedUiLarkArgs {
+  const restArgv: string[] = [];
+  let larkEnabled = false;
+  let larkDisabled = false;
+  let larkInlineProfile: string | undefined;
+
+  const setInlineProfile = (val: string) => {
+    // SF-01: Reject conflicting duplicate `--lark a --lark=b` values!
+    if (larkInlineProfile !== undefined && larkInlineProfile !== val) {
+      throw new Error('LARK_FLAG_CONFLICT: 重复指定的 --lark profile 参数冲突。');
+    }
+    larkInlineProfile = val;
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const token = argv[i]!;
+    if (token === '--') {
+      restArgv.push(...argv.slice(i));
+      break;
+    }
+    // SF-02: Preserve the argument slot immediately following a known string option (e.g. `--host --no-lark`)
+    // so preprocessing NEVER strips a misplaced flag and masks a missing option value!
+    if (UI_STRING_OPTIONS.has(token)) {
+      restArgv.push(token);
+      if (i + 1 < argv.length) {
+        restArgv.push(argv[i + 1]!);
+        i += 1;
+      }
+      continue;
+    }
+    if (token === '--no-lark') {
+      larkDisabled = true;
+      continue;
+    }
+    if (token === '--lark') {
+      larkEnabled = true;
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('-')) {
+        setInlineProfile(next);
+        i += 1;
+      }
+      continue;
+    }
+    if (token.startsWith('--lark=')) {
+      larkEnabled = true;
+      setInlineProfile(token.slice('--lark='.length));
+      continue;
+    }
+    restArgv.push(token);
+  }
+
+  return { restArgv, larkEnabled, larkDisabled, larkInlineProfile };
+}
+
 export async function commandUi(
   argv: string[],
   io: CliIO,
 ) {
+  const normalizedLark = normalizeUiLarkArgs(argv);
   const args = parseArgs({
-    args: argv,
+    args: normalizedLark.restArgv,
     options: {
       repo: { type: 'string' },
       port: { type: 'string' },
@@ -36,10 +113,31 @@ export async function commandUi(
       `无效的端口号: ${port}。必须是 1 到 65535 之间的数字。`,
     );
   }
+  const larkEnabled = normalizedLark.larkEnabled || Boolean(args.values['im-lark']);
+  if (normalizedLark.larkDisabled && larkEnabled) {
+    throw new Error('LARK_FLAG_CONFLICT: 不能同时指定 --no-lark 与 --lark / --im-lark。');
+  }
+  if (
+    normalizedLark.larkDisabled &&
+    (normalizedLark.larkInlineProfile !== undefined || args.values['im-lark-profile'] !== undefined)
+  ) {
+    throw new Error('LARK_FLAG_CONFLICT: 不能同时指定 --no-lark 与飞书 profile 参数。');
+  }
+  if (
+    normalizedLark.larkInlineProfile !== undefined &&
+    args.values['im-lark-profile'] !== undefined &&
+    normalizedLark.larkInlineProfile !== args.values['im-lark-profile']
+  ) {
+    throw new Error('LARK_FLAG_CONFLICT: --lark 与 --im-lark-profile 指定的 profile 冲突。');
+  }
+  const explicitLarkProfile =
+    normalizedLark.larkInlineProfile !== undefined
+      ? normalizedLark.larkInlineProfile
+      : args.values['im-lark-profile'];
   const imLarkProfile =
-    args.values['im-lark-profile'] !== undefined
-      ? assertSafeLarkProfile(args.values['im-lark-profile'])
-      : args.values['im-lark']
+    explicitLarkProfile !== undefined
+      ? assertSafeLarkProfile(explicitLarkProfile)
+      : larkEnabled
         ? resolveLarkProfile(undefined)
         : undefined;
   const tlsCert = args.values['tls-cert']?.trim();
@@ -134,8 +232,12 @@ export async function commandUi(
       ...(args.values['trust-proxy'] ? { TEKON_TRUST_PROXY: '1' } : {}),
       ...(args.values['public-url'] ? { TEKON_PUBLIC_URL: args.values['public-url'].trim() } : {}),
       ...(args.values['allowed-hosts'] ? { TEKON_ALLOWED_HOSTS: args.values['allowed-hosts'].trim() } : {}),
-      ...(args.values['im-lark'] ? { TEKON_IM_LARK: '1' } : {}),
-      ...(args.values['im-lark-profile'] !== undefined
+      ...(normalizedLark.larkDisabled
+        ? { TEKON_IM_LARK: '0' }
+        : larkEnabled
+          ? { TEKON_IM_LARK: '1' }
+          : {}),
+      ...(explicitLarkProfile !== undefined
         ? { TEKON_LARK_PROFILE: imLarkProfile ?? '' }
         : imLarkProfile
           ? { TEKON_LARK_PROFILE: imLarkProfile }

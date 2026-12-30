@@ -10,6 +10,13 @@ import type {
   ImStatusCardPayload,
 } from './channel-adapter.js';
 
+export interface LarkCliProfileSummary {
+  name: string;
+  appId?: string;
+  brand?: string;
+  active?: boolean;
+}
+
 export interface LarkCliStatusSnapshot {
   installed: boolean;
   botReady: boolean;
@@ -275,6 +282,74 @@ export async function probeLarkCliStatus(
 }
 
 /**
+ * Lists sanitized local `lark-cli` named profiles (`lark-cli profile list`) for Web/CLI quick selection.
+ * Never exposes user tokens, secrets, or unvalidated profile names; fails open to `[]` if unavailable.
+ */
+export async function listLarkCliProfiles(
+  options: { bin?: string; timeoutMs?: number } = {},
+): Promise<LarkCliProfileSummary[]> {
+  const bin = options.bin ?? 'lark-cli';
+  return new Promise((resolve) => {
+    execFile(
+      bin,
+      ['profile', 'list'],
+      {
+        encoding: 'utf8',
+        timeout: options.timeoutMs ?? 5_000,
+        maxBuffer: 1024 * 1024,
+        env: {
+          ...process.env,
+          LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1',
+          LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1',
+        },
+      },
+      (err, stdout) => {
+        if (err || !stdout.trim()) {
+          resolve([]);
+          return;
+        }
+        try {
+          const raw: unknown = JSON.parse(stdout);
+          const list = Array.isArray(raw)
+            ? raw
+            : raw && typeof raw === 'object' && Array.isArray((raw as { profiles?: unknown }).profiles)
+              ? (raw as { profiles: unknown[] }).profiles
+              : [];
+          const out: LarkCliProfileSummary[] = [];
+          const seen = new Set<string>();
+          for (const item of list) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+            const rec = item as Record<string, unknown>;
+            if (typeof rec.name !== 'string') continue;
+            let safeName: string | undefined;
+            try {
+              safeName = assertSafeLarkProfile(rec.name);
+            } catch {
+              continue;
+            }
+            if (!safeName || seen.has(safeName)) continue;
+            seen.add(safeName);
+            out.push({
+              name: safeName,
+              ...(typeof rec.appId === 'string' && rec.appId.trim()
+                ? { appId: sanitizeDiagnosticValue(rec.appId.trim()) }
+                : {}),
+              ...(typeof rec.brand === 'string' && rec.brand.trim()
+                ? { brand: sanitizeDiagnosticValue(rec.brand.trim()) }
+                : {}),
+              ...(typeof rec.active === 'boolean' ? { active: rec.active } : {}),
+            });
+          }
+          resolve(out);
+        } catch {
+          resolve([]);
+        }
+      },
+    );
+  });
+}
+
+/**
  * Builds a Feishu Interactive Card 2.0 payload (`schema: "2.0"`):
  * - Red Line #5 / SF-B5: When `requiresStrongWebAction === true`, NEVER renders ANY approve button!
  * - Red Line #6 / MF-B5: Never includes raw user prompts; sanitizes all display fields.
@@ -480,6 +555,7 @@ export class LarkCliImAdapter implements ImChannelAdapter {
   private startingTask: { generation: number; promise: Promise<void> } | null = null;
   private startGeneration = 0;
   private readonly inFlightHandlersByGen = new Map<number, Set<Promise<void>>>();
+  private readonly inFlightOutbound = new Set<Promise<unknown>>();
   private readonly pendingTeardowns = new Set<Promise<void>>();
 
   constructor(
@@ -513,6 +589,17 @@ export class LarkCliImAdapter implements ImChannelAdapter {
         this.inFlightHandlersByGen.delete(gen);
       }
     });
+  }
+
+  private trackOutbound<T>(work: Promise<T>): Promise<T> {
+    this.inFlightOutbound.add(work);
+    const cleanup = () => {
+      this.inFlightOutbound.delete(work);
+    };
+    // MF-R4-02: Use two-arg `.then(cleanup, cleanup)` (NEVER `.finally`) so a rejected outbound send
+    // NEVER creates an unhandled derived Promise rejection!
+    void work.then(cleanup, cleanup);
+    return work;
   }
 
   private async drainHandlersForGeneration(gen: number): Promise<void> {
@@ -943,13 +1030,16 @@ export class LarkCliImAdapter implements ImChannelAdapter {
     this.msgProc = null;
     this.cardProc = null;
 
-    // MF-02-R3 / MF-02-R4: Register this stop()'s own teardown in `pendingTeardowns` synchronously so
-    // any concurrent `stop()` (e.g. im.stopLark + Hub shutdown) ALSO awaits all <= prevGen handlers!
+    // MF-02-R3 / MF-02-R4 / MF-R3-02: Register this stop()'s own teardown in `pendingTeardowns` synchronously
+    // and await ALL in-flight outbound sends (`sendText`/`sendStatusCard`/`updateStatusCard`) alongside
+    // prior handlers so hot-switching to a new bot NEVER overlaps with an old bot's in-flight notification!
     const existingTeardowns = [...this.pendingTeardowns];
+    const existingOutbound = [...this.inFlightOutbound];
     const priorHandlerGens = [...this.inFlightHandlersByGen.keys()].filter((g) => g <= prevGen);
     const myTeardown = Promise.allSettled([
       this.terminateProcesses(procs),
       ...existingTeardowns,
+      ...existingOutbound,
       ...priorHandlerGens.map((g) => this.drainHandlersForGeneration(g)),
     ]).then(() => {});
     this.pendingTeardowns.add(myTeardown);
@@ -969,17 +1059,21 @@ export class LarkCliImAdapter implements ImChannelAdapter {
     const args = isReply
       ? ['im', '+messages-reply', '--as', 'bot', ...targetArgs, '--markdown', safeText]
       : ['im', '+messages-send', '--as', 'bot', ...targetArgs, '--markdown', safeText];
-    const res = await runLarkCli(args, { bin: this.bin, profile: this.profile });
-    if (!res.ok) {
-      throw new Error('LARK_SEND_FAILED: 飞书文本消息发送失败。');
-    }
-    const msgId =
-      typeof res.parsed?.message_id === 'string'
-        ? res.parsed.message_id
-        : typeof (res.parsed?.data as Record<string, unknown> | undefined)?.message_id === 'string'
-          ? String((res.parsed?.data as Record<string, unknown>).message_id)
-          : undefined;
-    return { messageId: msgId };
+    return this.trackOutbound(
+      (async () => {
+        const res = await runLarkCli(args, { bin: this.bin, profile: this.profile });
+        if (!res.ok) {
+          throw new Error('LARK_SEND_FAILED: 飞书文本消息发送失败。');
+        }
+        const msgId =
+          typeof res.parsed?.message_id === 'string'
+            ? res.parsed.message_id
+            : typeof (res.parsed?.data as Record<string, unknown> | undefined)?.message_id === 'string'
+              ? String((res.parsed?.data as Record<string, unknown>).message_id)
+              : undefined;
+        return { messageId: msgId };
+      })(),
+    );
   }
 
   async sendStatusCard(
@@ -1012,17 +1106,21 @@ export class LarkCliImAdapter implements ImChannelAdapter {
           '--content',
           cardJson,
         ];
-    const res = await runLarkCli(args, { bin: this.bin, profile: this.profile });
-    if (!res.ok) {
-      throw new Error('LARK_CARD_SEND_FAILED: 飞书交互卡片发送失败。');
-    }
-    const msgId =
-      typeof res.parsed?.message_id === 'string'
-        ? res.parsed.message_id
-        : typeof (res.parsed?.data as Record<string, unknown> | undefined)?.message_id === 'string'
-          ? String((res.parsed?.data as Record<string, unknown>).message_id)
-          : undefined;
-    return { messageId: msgId };
+    return this.trackOutbound(
+      (async () => {
+        const res = await runLarkCli(args, { bin: this.bin, profile: this.profile });
+        if (!res.ok) {
+          throw new Error('LARK_CARD_SEND_FAILED: 飞书交互卡片发送失败。');
+        }
+        const msgId =
+          typeof res.parsed?.message_id === 'string'
+            ? res.parsed.message_id
+            : typeof (res.parsed?.data as Record<string, unknown> | undefined)?.message_id === 'string'
+              ? String((res.parsed?.data as Record<string, unknown>).message_id)
+              : undefined;
+        return { messageId: msgId };
+      })(),
+    );
   }
 
   async updateStatusCard(updateToken: string, card: ImStatusCardPayload): Promise<void> {
@@ -1030,13 +1128,17 @@ export class LarkCliImAdapter implements ImChannelAdapter {
       token: updateToken,
       card: buildLarkTaskCard(card),
     });
-    const res = await runLarkCli(
-      ['api', 'POST', '/open-apis/interactive/v1/card/update', '--as', 'bot', '--data', payload],
-      { bin: this.bin, profile: this.profile },
+    return this.trackOutbound(
+      (async () => {
+        const res = await runLarkCli(
+          ['api', 'POST', '/open-apis/interactive/v1/card/update', '--as', 'bot', '--data', payload],
+          { bin: this.bin, profile: this.profile },
+        );
+        if (!res.ok) {
+          throw new Error('LARK_CARD_UPDATE_FAILED: 飞书卡片更新失败。');
+        }
+      })(),
     );
-    if (!res.ok) {
-      throw new Error('LARK_CARD_UPDATE_FAILED: 飞书卡片更新失败。');
-    }
   }
 }
 

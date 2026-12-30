@@ -11,6 +11,7 @@ import {
   appendHubAuditEvent,
   applyRetentionPolicy,
   approveCrossBoundaryWorkerJob,
+  assertSafeLarkProfile,
   bindImAccount,
   buildSanitizedPushPayload,
   canAccessProject,
@@ -52,6 +53,7 @@ import {
   listHubWorkers,
   listImBindings,
   listImTaskRoutes,
+  listLarkCliProfiles,
   listLockedCliTools,
   listPasskeyCredentials,
   listProjectMemories,
@@ -256,17 +258,117 @@ export async function createHubManager(
   const pendingMounts = new Map<string, Promise<ApiCaller>>();
   const projectRootsById = new Map<string, string>();
   const activeSseByPrincipal = new Map<string, Set<ServerResponse>>();
-  const rawLarkProfile = options.env?.TEKON_LARK_PROFILE ?? process.env.TEKON_LARK_PROFILE;
+  const hasExplicitEnvLarkProfile =
+    options.env?.TEKON_LARK_PROFILE !== undefined || process.env.TEKON_LARK_PROFILE !== undefined;
+  const initialSavedSettings = getHubSettings(hubDb);
+  let rawLarkProfile: string | undefined = hasExplicitEnvLarkProfile
+    ? (options.env?.TEKON_LARK_PROFILE ?? process.env.TEKON_LARK_PROFILE)
+    : initialSavedSettings.larkProfile;
+  let larkProfileSource: 'env' | 'settings' | 'default' = hasExplicitEnvLarkProfile
+    ? 'env'
+    : initialSavedSettings.larkProfile || initialSavedSettings.larkProfileError
+      ? 'settings'
+      : 'default';
   let larkProfile: string | undefined;
   let larkProfileError: Error | null = null;
-  try {
-    larkProfile = resolveLarkProfile(rawLarkProfile, {});
-  } catch (err) {
-    larkProfileError = err instanceof Error ? err : new Error(String(err));
+  if (!hasExplicitEnvLarkProfile && initialSavedSettings.larkProfileError) {
+    // MF-04: Corrupted persisted larkProfile MUST fail closed — NEVER fall back to default bot!
+    larkProfileError = new Error(initialSavedSettings.larkProfileError);
+  } else {
+    try {
+      larkProfile = resolveLarkProfile(rawLarkProfile, {});
+    } catch (err) {
+      larkProfileError = err instanceof Error ? err : new Error(String(err));
+    }
   }
-  const larkAdapter = larkProfileError
+  let larkAdapter: LarkCliImAdapter | null = larkProfileError
     ? null
     : new LarkCliImAdapter({ profile: larkProfile ?? '' });
+  let activeLarkHandlers: Parameters<LarkCliImAdapter['start']>[0] | null = null;
+  let larkConfigGen = 0;
+  let larkOpChain: Promise<void> = Promise.resolve();
+  const runLarkOp = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = larkOpChain.then(fn, fn);
+    larkOpChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  };
+  const buildImConfigView = () => {
+    const saved = getHubSettings(hubDb);
+    return {
+      profile: saved.larkProfile ?? null,
+      autoStart: saved.larkAutoStart,
+      effectiveProfile: larkProfileError ? null : (larkProfile ?? null),
+      profileSource: larkProfileSource,
+    };
+  };
+  const applyLarkProfileChange = async (
+    nextProfile: string | undefined,
+  ): Promise<{ restarted: boolean; restartError: string | null }> => {
+    const prevProfile = larkProfile;
+    const hadErr = Boolean(larkProfileError);
+
+    if (!hadErr && prevProfile === nextProfile && larkAdapter) {
+      larkProfileSource = nextProfile ? 'settings' : 'default';
+      return { restarted: false, restartError: null };
+    }
+    // MF-R2-02: Detach old adapter & stop it BEFORE publishing new profile/adapter so NO outbound
+    // send or notification can ever cross-fire through the dying old bot during hot-switch!
+    const prevAdapter = larkAdapter;
+    const wasRunning = Boolean(prevAdapter?.status().running);
+    larkConfigGen += 1;
+    larkAdapter = null;
+    if (prevAdapter) {
+      await prevAdapter.stop();
+    }
+    // Atomically publish new (gen, profile, error, source, adapter) tuple after old bot is fully stopped!
+    larkConfigGen += 1;
+    rawLarkProfile = nextProfile;
+    larkProfile = nextProfile;
+    larkProfileError = null;
+    larkProfileSource = nextProfile ? 'settings' : 'default';
+    larkAdapter = new LarkCliImAdapter({ profile: nextProfile ?? '' });
+    if (wasRunning && activeLarkHandlers) {
+      try {
+        await larkAdapter.start(activeLarkHandlers);
+        return { restarted: true, restartError: null };
+      } catch (err) {
+        return {
+          restarted: false,
+          restartError: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+    return { restarted: false, restartError: null };
+  };
+  // MF-01: Single serialized writer shared by BOTH `im.updateConfig` and `hub.updateSettings`!
+  const updateSerializedHubAndLarkConfig = (
+    patch: Partial<HubSettings>,
+    hasExplicitProfileChange: boolean,
+    actor: HubPrincipal,
+  ): Promise<{
+    settings: HubSettings;
+    restarted: boolean;
+    restartError: string | null;
+    probeTarget: { rawProfile: string | undefined; errMsg: string | null };
+  }> =>
+    runLarkOp(async () => {
+      const settings = updateHubSettings(hubDb, patch, actor);
+      const switchRes = hasExplicitProfileChange
+        ? await applyLarkProfileChange(settings.larkProfile)
+        : { restarted: false, restartError: null };
+      return {
+        settings,
+        restarted: switchRes.restarted,
+        restartError: switchRes.restartError,
+        probeTarget: {
+          rawProfile: larkProfileError ? rawLarkProfile : (larkProfile ?? ''),
+          errMsg: larkProfileError?.message ?? null,
+        },
+      };
+    });
   const busUnsubs: Array<() => void> = [];
   const lastNotifiedState = new Map<string, string>();
   async function reconcileWorkerJobHandoffInternal(
@@ -651,12 +753,21 @@ export async function createHubManager(
         fetchFn: options.pushFetchFn,
       });
 
-      // 2) MF-B14 + SF-05-R3: Push status cards only when the IM gateway is genuinely connected!
-      if (larkAdapter?.status().connected) {
+      // 2) MF-B14 + SF-05-R3 + MF-R2-02: Pin adapter & configGen; abort loop if profile hot-switches mid-fanout!
+      const notifyAdapter = larkAdapter;
+      const notifyGen = larkConfigGen;
+      if (notifyAdapter?.status().connected) {
         const routes = listImTaskRoutes(hubDb, projectId, runId);
         if (routes.length > 0) {
           const card = buildSafeImCard(projectId, projectName, detail, runtimeServerOrigin || undefined);
           for (const route of routes) {
+            if (
+              notifyGen !== larkConfigGen ||
+              larkAdapter !== notifyAdapter ||
+              !notifyAdapter.status().connected
+            ) {
+              break;
+            }
             if (route.channel !== 'lark') continue;
             const bRow = hubDb
               .prepare(
@@ -673,7 +784,7 @@ export async function createHubManager(
             if (!pRow) continue;
             const pIds = JSON.parse(pRow.project_ids_json) as string[];
             if (!pIds.includes('*') && !pIds.includes(projectId)) continue;
-            await larkAdapter.sendStatusCard(route.chatId, card).catch(() => {});
+            await notifyAdapter.sendStatusCard(route.chatId, card).catch(() => {});
           }
         }
       }
@@ -979,9 +1090,27 @@ export async function createHubManager(
               return { settings: getHubSettings(hubDb) };
             }
             case 'hub.updateSettings': {
+              const patch = { ...(inp as Record<string, unknown>) };
+              const hasLarkProfile = 'larkProfile' in patch;
+              const hasLarkFields = hasLarkProfile || 'larkAutoStart' in patch;
+              if (hasLarkProfile && patch.larkProfile === null) {
+                patch.larkProfile = undefined;
+              }
+              if (hasLarkFields) {
+                // MF-01: Serialize DB read/merge/write + adapter hot-switch in the SAME queue as im.updateConfig!
+                const updated = await updateSerializedHubAndLarkConfig(
+                  patch as Partial<HubSettings>,
+                  hasLarkProfile,
+                  principal,
+                );
+                if (updated.restartError) {
+                  throw new Error(`LARK_RESTART_FAILED: ${updated.restartError}`);
+                }
+                return { settings: updated.settings };
+              }
               const settings = updateHubSettings(
                 hubDb,
-                inp as Partial<HubSettings>,
+                patch as Partial<HubSettings>,
                 principal,
               );
               return { settings };
@@ -1296,16 +1425,87 @@ export async function createHubManager(
               return { items, partialErrors };
             }
             case 'im.status': {
-              const larkCli = await probeLarkCliStatus({
-                profile: larkProfileError ? rawLarkProfile : (larkProfile ?? ''),
-              });
+              // SF-04 + SF-05: Snapshot config generation before probing and only expose local profile list to Owner!
+              const isOwner =
+                principal.kind === 'owner-local' || principal.kind === 'owner-session';
+              const snapGen = larkConfigGen;
+              const snapErr = larkProfileError?.message ?? null;
+              const snapProfile = larkProfileError ? rawLarkProfile : (larkProfile ?? '');
+              const snapConfig = buildImConfigView();
+              const snapGateway = larkAdapter
+                ? larkAdapter.status()
+                : { running: false, connected: false, lastError: snapErr };
+              const [larkCli, availableProfiles] = await Promise.all([
+                snapErr
+                  ? Promise.resolve({
+                      installed: false,
+                      botReady: false,
+                      userReady: false,
+                      error: snapErr,
+                    })
+                  : probeLarkCliStatus({ profile: snapProfile }),
+                isOwner ? listLarkCliProfiles() : Promise.resolve([]),
+              ]);
               const bindings = listImBindings(hubDb);
+              const consistent = snapGen === larkConfigGen;
               return {
                 larkCli: larkCli as unknown as Record<string, unknown>,
-                larkGateway: larkAdapter
-                  ? larkAdapter.status()
-                  : { running: false, connected: false, lastError: larkProfileError?.message ?? null },
+                larkGateway: consistent
+                  ? larkAdapter
+                    ? larkAdapter.status()
+                    : { running: false, connected: false, lastError: larkProfileError?.message ?? null }
+                  : snapGateway,
+                config: consistent ? buildImConfigView() : snapConfig,
+                availableProfiles,
                 bindingCount: bindings.length,
+              };
+            }
+            case 'im.updateConfig': {
+              const patch: Partial<HubSettings> = {};
+              let hasProfileUpdate = false;
+              if ('profile' in inp && inp.profile !== undefined) {
+                hasProfileUpdate = true;
+                patch.larkProfile =
+                  inp.profile === null ? undefined : assertSafeLarkProfile(String(inp.profile));
+              }
+              if (typeof inp.autoStart === 'boolean') {
+                patch.larkAutoStart = inp.autoStart;
+              }
+              // MF-01 + SF-06: Serialize DB write + adapter switch inside `runLarkOp`, then probe OUTSIDE lock
+              // so slow external diagnostics NEVER block `im.stopLark`!
+              const updated = await updateSerializedHubAndLarkConfig(
+                patch,
+                hasProfileUpdate,
+                principal,
+              );
+              const snapGen = larkConfigGen;
+              const snapConfig = buildImConfigView();
+              const snapGateway = larkAdapter
+                ? larkAdapter.status()
+                : { running: false, connected: false, lastError: larkProfileError?.message ?? null };
+              const [larkCli, availableProfiles] = await Promise.all([
+                updated.probeTarget.errMsg
+                  ? Promise.resolve({
+                      installed: false,
+                      botReady: false,
+                      userReady: false,
+                      error: updated.probeTarget.errMsg,
+                    })
+                  : probeLarkCliStatus({ profile: updated.probeTarget.rawProfile }),
+                listLarkCliProfiles(),
+              ]);
+              const consistent = snapGen === larkConfigGen;
+              return {
+                config: consistent ? buildImConfigView() : snapConfig,
+                larkCli: larkCli as unknown as Record<string, unknown>,
+                larkGateway: consistent
+                  ? larkAdapter
+                    ? larkAdapter.status()
+                    : { running: false, connected: false, lastError: larkProfileError?.message ?? null }
+                  : snapGateway,
+                availableProfiles,
+                restarted: updated.restarted,
+                restartError: updated.restartError,
               };
             }
             case 'im.listBindings': {
@@ -1334,9 +1534,6 @@ export async function createHubManager(
               return { unbound: true };
             }
             case 'im.startLark': {
-              if (larkProfileError || !larkAdapter) {
-                throw larkProfileError ?? new Error('LARK_INVALID_PROFILE: 非法的飞书 profile 配置。');
-              }
               const findProjectForRun = async (
                 imPrincipal: HubPrincipal,
                 runId?: string,
@@ -1485,50 +1682,65 @@ export async function createHubManager(
                 },
               };
               const imRouter = createImCommandRouter({ hubDb, executor: imExecutor });
-              await larkAdapter.start({
+              const handlers: Parameters<LarkCliImAdapter['start']>[0] = {
                 onMessage: (m) => imRouter.handleMessage(m),
                 onCardAction: (e) => imRouter.handleCardAction(e),
+              };
+              return runLarkOp(async () => {
+                if (larkProfileError || !larkAdapter) {
+                  throw larkProfileError ?? new Error('LARK_INVALID_PROFILE: 非法的飞书 profile 配置。');
+                }
+                activeLarkHandlers = handlers;
+                await larkAdapter.start(handlers);
+                appendHubAuditEvent(hubDb, {
+                  type: 'hub.im.gateway_started',
+                  principalId: principal.id,
+                  principalKind: principal.kind,
+                  surface: 'im_lark',
+                  payload: { profile: larkProfile ?? null },
+                });
+                return larkAdapter.status();
               });
-              appendHubAuditEvent(hubDb, {
-                type: 'hub.im.gateway_started',
-                principalId: principal.id,
-                principalKind: principal.kind,
-                surface: 'im_lark',
-              });
-              return larkAdapter.status();
             }
             case 'im.stopLark': {
-              if (larkAdapter) {
-                await larkAdapter.stop();
-              }
-              appendHubAuditEvent(hubDb, {
-                type: 'hub.im.gateway_stopped',
-                principalId: principal.id,
-                principalKind: principal.kind,
-                surface: 'im_lark',
+              return runLarkOp(async () => {
+                activeLarkHandlers = null;
+                if (larkAdapter) {
+                  await larkAdapter.stop();
+                }
+                appendHubAuditEvent(hubDb, {
+                  type: 'hub.im.gateway_stopped',
+                  principalId: principal.id,
+                  principalKind: principal.kind,
+                  surface: 'im_lark',
+                });
+                return { stopped: true };
               });
-              return { stopped: true };
             }
             case 'im.sendTest': {
-              if (larkProfileError || !larkAdapter) {
-                throw larkProfileError ?? new Error('LARK_INVALID_PROFILE: 非法的飞书 profile 配置。');
-              }
-              const chatId = String(inp.chatId ?? '');
-              const msg =
-                typeof inp.message === 'string' && inp.message.trim()
-                  ? inp.message.trim()
-                  : 'Tekon M1b 飞书出站网关连通性测试成功。';
-              const sent = await larkAdapter.sendStatusCard(chatId, {
-                projectId: defaultProjectId,
-                projectName: basename(defaultRoot) || 'Tekon Hub',
-                runId: 'test_ping',
-                title: 'Tekon IM 连通性测试',
-                status: 'passed',
-                summaryMarkdown: msg,
-                webDeepLink: trustedOrigin.origin,
-                requiresStrongWebAction: true,
+              // MF-R2-02: Serialize sendTest through runLarkOp so it waits for any in-progress profile hot-switch
+              // and NEVER sends via a dying previous adapter!
+              return runLarkOp(async () => {
+                if (larkProfileError || !larkAdapter) {
+                  throw larkProfileError ?? new Error('LARK_INVALID_PROFILE: 非法的飞书 profile 配置。');
+                }
+                const chatId = String(inp.chatId ?? '');
+                const msg =
+                  typeof inp.message === 'string' && inp.message.trim()
+                    ? inp.message.trim()
+                    : 'Tekon M1b 飞书出站网关连通性测试成功。';
+                const sent = await larkAdapter.sendStatusCard(chatId, {
+                  projectId: defaultProjectId,
+                  projectName: basename(defaultRoot) || 'Tekon Hub',
+                  runId: 'test_ping',
+                  title: 'Tekon IM 连通性测试',
+                  status: 'passed',
+                  summaryMarkdown: msg,
+                  webDeepLink: trustedOrigin.origin,
+                  requiresStrongWebAction: true,
+                });
+                return { messageId: sent.messageId, sent: true };
               });
-              return { messageId: sent.messageId, sent: true };
             }
 
             // ── M2: Cross-Device Worker Mesh ──
@@ -2021,7 +2233,10 @@ export async function createHubManager(
           // ignore
         }
       }
-      await larkAdapter?.stop().catch(() => {});
+      await runLarkOp(async () => {
+        activeLarkHandlers = null;
+        await larkAdapter?.stop().catch(() => {});
+      });
       for (const principalId of [...activeSseByPrincipal.keys()]) {
         closePrincipalStreams(principalId);
       }

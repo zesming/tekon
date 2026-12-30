@@ -1,5 +1,13 @@
 # 变更日志
 
+## 0.48.0 — 2026-12-30
+
+- **飞书 IM 启动命令精简、Hub 持久化配置与 Web 快捷配置 / 热切换**：
+  - **Hub 持久化与 fail-closed 防护（`@tekon/core`）**：`HubSettings`（`~/.tekon/hub/hub.sqlite`）新增 `larkProfile` 与 `larkAutoStart`（默认 `false`）持久化字段，以及非持久化的 `larkProfileError` 诊断字段；`updateHubSettings` 全程运行于 SQLite `BEGIN IMMEDIATE` / `SAVEPOINT` 写事务并原子追加审计链；遇到任何损坏行（截断 JSON、`null`、数组、显式 `larkProfile: null`、非法 profile 或类型损坏的数值/布尔字段）时严格 fail-closed（`larkAutoStart: false`、绝不静默降级至宿主机默认机器人），拦截一切非修复写入（`HUB_SETTINGS_CORRUPTED`）且仅允许 Owner（`owner-local` / `owner-session`）执行显式修复（`OWNER_SESSION_REQUIRED`）；新增 `listLarkCliProfiles()` 探测本机 `lark-cli profile list` 并仅返回脱敏安全元数据；`LarkCliImAdapter` 通过双参数 `.then(cleanup, cleanup)` 追踪在途出站发送并在 `stop()` 中统一等待，确保热切换机器人时零交叠、零未处理拒绝。
+  - **CLI 启动参数精简与 `tekon im config`（`@tekon/cli`）**：`tekon ui` 新增简写参数 `--lark`、`--lark <profile>`、`--lark=<profile>` 与 `--no-lark`（100% 兼容 `--im-lark` / `--im-lark-profile`，严格校验参数冲突与已知字符串选项槽位，并在配置自动连接后日常仅需运行 `tekon ui`）；新增 `tekon im config [--profile <name>] [--auto-start | --no-auto-start] [--json]` 查看与写入持久化配置；`tekon im status` 与 `tekon im send-test` 自动按 `--profile > TEKON_LARK_PROFILE > 已保存 larkProfile > 默认` 继承生效配置，遇损坏配置 fail-closed 拦截。
+  - **Web「设置 → 设备与 IM」快捷配置与无重启热切换（`@tekon/web`）**：新增 `im.updateConfig`（`admin` + `ownerSessionOnly`）并扩展 `im.status` 返回配置与 Owner 专属脱敏 Profile 列表；Hub 串行队列 `runLarkOp` 统一串行化 `im.updateConfig`、`hub.updateSettings`（触及飞书字段）、`im.startLark`、`im.stopLark` 与 `im.sendTest`，运行中切换机器人时先等待旧适配器与在途出站发送完全停止再原子切换并热重启；Web「设置 → 设备与 IM」新增紧凑飞书快捷配置栏（本机 `lark-cli` Profile 下拉选择、启动 `tekon ui` 自动连接勾选、保存热生效、当前机器人徽章与损坏配置一键重置）。
+  - **验证与独立审查**：经 Codex（`gpt-6.3-astra`）6 轮独立对抗复审归零（`4 → 3 → 3 → 2 → 2 → 0`，最终 **`APPROVE / Must Fix: 0`**）；完成本机真实 `lark-cli` Profile（`cli_a92ab34ba878dbcb` 默认 + `tekon` 糖糕）内置浏览器端到端验收（保存热切换、刷新持久化、零控制台报错、宽窄屏零横向溢出）与全仓 `pnpm build && pnpm typecheck && pnpm test --run` 回归。
+
 ## 0.47.2 — 2026-12-30
 
 - **飞书独立 Profile 隔离（`lark-cli --profile`）、网关生命周期加固与真机双向实测验收**：

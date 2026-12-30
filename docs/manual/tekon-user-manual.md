@@ -1331,15 +1331,28 @@ WantedBy=default.target
    - 远程已配对设备触发高危动作（如任务页或交付页点击「创建 PR」）时，系统自动要求完成绑定具体 `(projectId, action, resourceId)` 的 W3C WebAuthn Passkey 二次强认证。
    - Web Push 载荷经 RFC 8291 `aes128gcm` 端到端加密且**绝不携带代码、Prompt 或密钥**（仅含任务标题、枚举状态与同源跳转路径）；推送网络层强制校验公开 IPv4/IPv6 CIDR 与单次独立连接 DNS 钉扎防 SSRF。
 4. **飞书（Lark）纯出站长连接 IM 双向控制**：
-   - 基于本机已登录的 `lark-cli`（纯出站 WebSocket，**无需暴露公网 Webhook 端口**），通过 `--im-lark` 启动参数或在 Web「设置 → 设备与 IM」一键启停网关；如本机已有其他助手使用默认 `lark-cli` 配置，可通过 `--im-lark-profile <name>` 或 `TEKON_LARK_PROFILE=<name>` 绑定独立命名 profile（如 `tekon`）与独立 Event Bus 实现完全隔离，并通过白名单绑定该应用下的飞书 Open ID 到最小权限 `issued-token`（禁止直接绑定 Owner 会话）：
-     ```bash
-     tekon im status [--profile <name>] [--json]
-     tekon im bind --channel lark --user ou_xxx --principal <issuedTokenId> [--chat oc_xxx] [--name <备注>]
-     tekon im unbind <bindingId>
-     tekon im send-test --chat <oc_xxx|ou_xxx> [--profile <name>] [--message <内容>]
-     tekon ui --im-lark [--im-lark-profile <name>]
-     ```
-   - `send-test` 与出站推送会自动识别目标前缀（`ou_` 走 `--user-id`，`oc_` 走 `--chat-id`）；支持指令 `/list`、`/status [runId]`、`/run <模板> <需求>`、`/pause <runId>`、`/resume <runId>`、`/approve <runId> v<N>`、`/approve-plan <runId> v<N>`、`/steer <runId> <约束>` 及飞书 Card 2.0 按钮回调；**高危动作（创建 PR / push / merge / 逃生舱）在 IM 端硬拒绝**，卡片仅提供跳转强认证 Web/PWA 的安全深链。
+   - 基于本机已登录的 `lark-cli`（纯出站 WebSocket，**无需暴露公网 Webhook 端口**），支持持久化配置与快捷启动：
+     - **Web 快捷配置（推荐）**：打开 Web「设置 → 设备与 IM」，在「飞书 IM 网关」卡片中直接从本机 `lark-cli` Profile 下拉列表选择目标机器人（例如隔离 Profile `tekon`，避免干扰宿主机原有默认助手），勾选「启动 `tekon ui` 时自动连接」并保存即可热生效（运行中会自动等待旧机器人出站消息完成后无缝热切换，无需重启 Hub）。
+     - **CLI 精简命令**：首次持久化配置或临时覆盖均支持短参数，配置自动连接后日常启动仅需 `tekon ui`：
+       ```bash
+       # 一次配置持久化（保存到 ~/.tekon/hub/hub.sqlite）
+       tekon im config --profile tekon --auto-start
+       # 之后日常直接启动（自动按已保存 Profile 连接飞书）
+       tekon ui
+
+       # 也支持单次覆盖或临时跳过自动连接（同时向后兼容 --im-lark / --im-lark-profile）
+       tekon ui --lark                 # 使用已保存或默认 Profile 立即连接
+       tekon ui --lark tekon           # 单次指定 Profile（亦支持 --lark=tekon）
+       tekon ui --no-lark              # 本次启动显式跳过飞书自动连接
+
+       # 状态查看、白名单绑定与测试发信（未传 --profile 时自动继承已保存 Profile）
+       tekon im status [--profile <name>] [--json]
+       tekon im bind --channel lark --user ou_xxx --principal <issuedTokenId> [--chat oc_xxx] [--name <备注>]
+       tekon im unbind <bindingId>
+       tekon im send-test --chat <oc_xxx|ou_xxx> [--profile <name>] [--message <内容>]
+       ```
+     - **配置优先级与安全边界**：Profile 生效顺序为 `CLI 参数（--lark <name> / --profile） > 环境变量 TEKON_LARK_PROFILE > Hub 持久化配置（tekon im config / Web） > lark-cli 默认 Profile`；若持久化配置损坏，系统严格 fail-closed 禁止自动连接且绝不静默降级至宿主机默认机器人，仅允许本机 Owner 在 Web 点击「重置为默认配置」或执行 `tekon im config --profile ""` 显式修复。
+     - 通过白名单将飞书 Open ID 绑定到最小权限 `issued-token`（禁止直接绑定 Owner 会话）；`send-test` 与出站推送会自动识别目标前缀（`ou_` 走 `--user-id`，`oc_` 走 `--chat-id`）；支持指令 `/list`、`/status [runId]`、`/run <模板> <需求>`、`/pause <runId>`、`/resume <runId>`、`/approve <runId> v<N>`、`/approve-plan <runId> v<N>`、`/steer <runId> <约束>` 及飞书 Card 2.0 按钮回调；**高危动作（创建 PR / push / merge / 逃生舱）在 IM 端硬拒绝**，卡片仅提供跳转强认证 Web/PWA 的安全深链。
 
 ### 13.10 M2 跨设备执行节点（`tekon worker`）与 L2 工具同步（v0.46.0）
 

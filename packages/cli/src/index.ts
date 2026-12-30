@@ -70,7 +70,8 @@ const COMMANDS: CommandMeta[] = [
     { name: 'revoke', description: '吊销指定设备及其关联令牌' },
   ] },
   { name: 'im', description: '管理飞书 / Lark 双向控制白名单与出站网关', group: '项目管理', subcommands: [
-    { name: 'status', description: '查看本机 lark-cli 状态与已绑定账号' },
+    { name: 'status', description: '查看本机 lark-cli 状态、默认配置与已绑定账号' },
+    { name: 'config', description: '查看或保存默认飞书 Profile 与随 tekon ui 自动启动开关' },
     { name: 'bind', description: '绑定飞书 Open ID 到最小权限 Token' },
     { name: 'unbind', description: '解绑指定飞书白名单账号' },
     { name: 'send-test', description: '向指定飞书会话发送连通性测试卡片' },
