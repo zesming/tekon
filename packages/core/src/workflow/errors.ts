@@ -22,3 +22,32 @@ export function isWorkflowTerminalError(
 ): error is WorkflowTerminalError {
   return error instanceof WorkflowTerminalError;
 }
+
+/**
+ * Structured domain error carrying a machine-readable `code`, HTTP status, and
+ * optional structured `details` payload for Web/CLI/Core callers.
+ */
+export class TekonDomainError extends Error {
+  readonly code: string;
+  readonly httpStatus: number;
+  readonly details?: Record<string, unknown>;
+
+  constructor(
+    code: string,
+    message: string,
+    httpStatus = 409,
+    details?: Record<string, unknown>,
+  ) {
+    super(message);
+    this.name = 'TekonDomainError';
+    this.code = code;
+    this.httpStatus = httpStatus;
+    if (details !== undefined) {
+      this.details = details;
+    }
+  }
+}
+
+export function isTekonDomainError(error: unknown): error is TekonDomainError {
+  return error instanceof TekonDomainError;
+}

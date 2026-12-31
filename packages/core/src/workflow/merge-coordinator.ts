@@ -27,6 +27,7 @@ export type FanInMergeOutcome =
       finalSha: string;
       deliveryRef: string;
       completedBranches: FanInBranchInput[];
+      worktreePath?: string;
     }
   | {
       status: 'conflict';
@@ -51,7 +52,7 @@ function listUnmergedFiles(worktreePath: string): string[] {
     : [];
 }
 
-function cleanupTempMergeWorktree(repoPath: string, worktreePath: string): void {
+export function cleanupTempMergeWorktree(repoPath: string, worktreePath: string): void {
   try {
     execFileSync('git', ['worktree', 'remove', '--force', worktreePath], {
       cwd: repoPath,
@@ -75,8 +76,127 @@ function advanceDeliveryRefCas(
   finalSha: string,
   expectedBaseSha: string,
 ): void {
-  // Single atomic CAS ref update: fails if delivery branch moved concurrently (C-05).
-  runGit(repoPath, ['update-ref', deliveryRef, finalSha, expectedBaseSha]);
+  // 4-state symref guard + atomic non-dereferencing start/update/prepare/commit CAS (closes B-MF-17!).
+  try {
+    const symTarget = execFileSync('git', ['symbolic-ref', '-q', deliveryRef], {
+      cwd: repoPath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    if (symTarget) {
+      throw new Error(
+        `DIRECT_REF_IS_SYMREF: 交付引用 '${deliveryRef}' 为符号引用 (-> ${symTarget})，拒绝更新。`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('DIRECT_REF_IS_SYMREF')) throw err;
+    const execErr = err as { status?: number | null; code?: number | string };
+    if (execErr.status !== 1 && execErr.code !== 1) {
+      throw new Error(
+        `GIT_REF_READ_FAILED: 检查交付引用 '${deliveryRef}' 失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  execFileSync('git', ['update-ref', '--no-deref', '--stdin'], {
+    cwd: repoPath,
+    input: `start\nupdate ${deliveryRef} ${finalSha} ${expectedBaseSha}\nprepare\ncommit\n`,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+/**
+ * Verifies that `headSha` contains the EXACT deterministic ordered merge prefix of `orderedBranchShas`
+ * starting from `baseSha` — rejecting BOTH out-of-order merges AND unexpected extra trailing commits! (Closes B-MF-21!)
+ */
+export function verifyOrderedMergePrefix(
+  repoPath: string,
+  input: {
+    baseSha: string;
+    headSha: string;
+    orderedBranchShas: string[];
+  },
+): { ok: boolean; reason?: string } {
+  if (!isAncestorInRepo(repoPath, input.baseSha, input.headSha)) {
+    return { ok: false, reason: `baseSha (${input.baseSha}) is not an ancestor of headSha (${input.headSha})` };
+  }
+  // Walk first-parent spine from baseSha..headSha and verify exact ordered merge sequence with ZERO extra trailing commits!
+  let lines: string[] = [];
+  try {
+    const out = execFileSync(
+      'git',
+      ['rev-list', '--first-parent', '--reverse', '--parents', `${input.baseSha}..${input.headSha}`],
+      { cwd: repoPath, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim();
+    lines = out ? out.split('\n').filter(Boolean) : [];
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `无法遍历 first-parent 合并历史 (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
+  if (input.orderedBranchShas.length === 0) {
+    if (lines.length > 0) {
+      return {
+        ok: false,
+        reason: `存在 ${lines.length} 个未在合并计划中的额外提交 (${lines[0]?.split(' ')[0]?.slice(0, 8)})。`,
+      };
+    }
+    return { ok: true };
+  }
+  let matchIdx = 0;
+  // Walk EVERY commit on the first-parent spine from baseSha..headSha with ZERO unplanned commits allowed! (B3-MF-18)
+  // First advance past any expected branches that are already ancestors of baseSha (no-op fast-forward).
+  while (
+    matchIdx < input.orderedBranchShas.length &&
+    isAncestorInRepo(repoPath, input.orderedBranchShas[matchIdx]!, input.baseSha)
+  ) {
+    matchIdx += 1;
+  }
+  let currentHead = input.baseSha;
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const line = lines[lineIdx]!;
+    const parts = line.trim().split(/\s+/u);
+    const commitSha = parts[0] ?? '';
+    const firstParent = parts[1] ?? '';
+    const mergedParents = parts.slice(2);
+    if (firstParent !== currentHead) {
+      return {
+        ok: false,
+        reason: `合并主链断裂：提交 ${commitSha.slice(0, 8)} 的第一父节点 (${firstParent.slice(0, 8)}) 不等于期望前驱 (${currentHead.slice(0, 8)})。`,
+      };
+    }
+    if (matchIdx >= input.orderedBranchShas.length) {
+      return {
+        ok: false,
+        reason: `合并结果包含计划外的额外提交 ${commitSha.slice(0, 8)}，拒绝认证。`,
+      };
+    }
+    const expected = input.orderedBranchShas[matchIdx]!;
+    if (mergedParents.length === 1 && mergedParents[0] === expected) {
+      // Exact 2-parent merge commit of expected branch!
+      matchIdx += 1;
+      currentHead = commitSha;
+      while (
+        matchIdx < input.orderedBranchShas.length &&
+        isAncestorInRepo(repoPath, input.orderedBranchShas[matchIdx]!, currentHead)
+      ) {
+        matchIdx += 1;
+      }
+      continue;
+    }
+    return {
+      ok: false,
+      reason: `合并提交 ${commitSha.slice(0, 8)} 非预期双父合并提交 (mergedParents=${mergedParents.map((s) => s.slice(0, 8)).join(',') || 'none'}，期望 ${expected.slice(0, 8)})。`,
+    };
+  }
+  if (matchIdx < input.orderedBranchShas.length) {
+    return {
+      ok: false,
+      reason: `未按预期顺序合并分支 ${input.orderedBranchShas[matchIdx]!.slice(0, 8)}（期望顺序第 ${matchIdx + 1}/${input.orderedBranchShas.length}）。`,
+    };
+  }
+  return { ok: true };
 }
 
 function listWorktreeDirtyEntries(worktreePath: string): string[] {
@@ -106,6 +226,7 @@ function continueSequentialMerges(options: {
   repoPath: string;
   state: PersistedMergeState;
   humanTouched?: boolean;
+  deferCleanup?: boolean;
 }): FanInMergeOutcome {
   const { repoPath, state } = options;
   const completed = [...state.completedBranches];
@@ -152,10 +273,23 @@ function continueSequentialMerges(options: {
     }
   }
 
+  // Verify exact ordered merge prefix (with ZERO extra trailing commits!) BEFORE promoting deliveryRef! (Closes B-MF-21!)
+  const prefixCheck = verifyOrderedMergePrefix(repoPath, {
+    baseSha: state.baseSha,
+    headSha: tempHeadSha,
+    orderedBranchShas: completed.map((b) => b.commitSha),
+  });
+  if (!prefixCheck.ok) {
+    throw new Error(`MERGE_PREFIX_INVALID: ${prefixCheck.reason ?? '合并前缀校验失败'}`);
+  }
+
   // All upstream branches merged cleanly in isolated detached worktree -> single CAS ref update!
   advanceDeliveryRefCas(repoPath, state.deliveryRef, tempHeadSha, state.baseSha);
-  // MF-17: Never delete a human-touched merge worktree if any unarchived/dirty files remain!
-  if (!options.humanTouched || listWorktreeDirtyEntries(state.worktreePath).length === 0) {
+  // 5-phase recovery: when deferCleanup=true, caller commits DB first and cleans up worktree LAST! (Closes B-MF-21!)
+  if (
+    !options.deferCleanup &&
+    (!options.humanTouched || listWorktreeDirtyEntries(state.worktreePath).length === 0)
+  ) {
     cleanupTempMergeWorktree(repoPath, state.worktreePath);
   }
   return {
@@ -163,6 +297,7 @@ function continueSequentialMerges(options: {
     finalSha: tempHeadSha,
     deliveryRef: state.deliveryRef,
     completedBranches: completed,
+    worktreePath: state.worktreePath,
   };
 }
 
@@ -181,6 +316,10 @@ export function startFanInMerge(options: {
   baseSha: string;
   branches: FanInBranchInput[];
   decisionVersion: number;
+  /** Optional independent prepareId so merge worktree uses isolated `merge-<node>-<prepareId>`. */
+  prepareId?: string;
+  /** Defer temp merge worktree removal until caller commits Project DB (5-phase recovery, B-MF-21). */
+  deferCleanup?: boolean;
 }): FanInMergeOutcome {
   if (options.branches.length === 0) {
     return {
@@ -193,7 +332,10 @@ export function startFanInMerge(options: {
 
   const worktreeRoot = join(options.repoPath, '.tekon', 'worktrees', options.runId);
   mkdirSync(worktreeRoot, { recursive: true });
-  const worktreePath = join(worktreeRoot, `merge-${options.mergeNodeId}`);
+  const mergeDirName = options.prepareId
+    ? `merge-${options.mergeNodeId}-${options.prepareId}`
+    : `merge-${options.mergeNodeId}`;
+  const worktreePath = join(worktreeRoot, mergeDirName);
   if (existsSync(worktreePath)) {
     // MF-17: Never unconditionally wipe an existing merge worktree — it may hold human conflict edits!
     throw new Error(
@@ -220,6 +362,7 @@ export function startFanInMerge(options: {
   return continueSequentialMerges({
     repoPath: options.repoPath,
     state: initialState,
+    deferCleanup: options.deferCleanup,
   });
 }
 
@@ -232,37 +375,38 @@ export function startFanInMerge(options: {
 export function resumeFanInMergeAfterResolution(options: {
   repoPath: string;
   state: PersistedMergeState;
+  deferCleanup?: boolean;
 }): FanInMergeOutcome {
   const { repoPath, state } = options;
 
-  // MF-17: Idempotent crash recovery — if a prior resolution already updated deliveryRef
-  // (merging tempHeadSha, conflictingBranch, and all remainingBranches) right before a crash
-  // prior to DB commit, return the already-landed merged result cleanly!
+  // MF-17 + B-MF-21: Idempotent crash recovery MUST verify EXACT ordered merge prefix (rejecting extra commits!)
   try {
     const currentDeliverySha = runGit(repoPath, ['rev-parse', '--verify', state.deliveryRef]);
     if (currentDeliverySha && currentDeliverySha !== state.baseSha) {
-      const requiredShas = [
-        state.tempHeadSha,
-        ...(state.conflictingBranch ? [state.conflictingBranch.commitSha] : []),
-        ...state.remainingBranches.map((b) => b.commitSha),
-      ].filter(Boolean);
-      if (
-        requiredShas.length > 0 &&
-        requiredShas.every((sha) => isAncestorInRepo(repoPath, sha, currentDeliverySha))
-      ) {
-        if (existsSync(state.worktreePath) && listWorktreeDirtyEntries(state.worktreePath).length === 0) {
+      const allCompleted = [
+        ...state.completedBranches,
+        ...(state.conflictingBranch ? [state.conflictingBranch] : []),
+        ...state.remainingBranches,
+      ];
+      const prefixCheck = verifyOrderedMergePrefix(repoPath, {
+        baseSha: state.baseSha,
+        headSha: currentDeliverySha,
+        orderedBranchShas: allCompleted.map((b) => b.commitSha),
+      });
+      if (prefixCheck.ok) {
+        if (
+          !options.deferCleanup &&
+          existsSync(state.worktreePath) &&
+          listWorktreeDirtyEntries(state.worktreePath).length === 0
+        ) {
           cleanupTempMergeWorktree(repoPath, state.worktreePath);
         }
-        const allCompleted = [
-          ...state.completedBranches,
-          ...(state.conflictingBranch ? [state.conflictingBranch] : []),
-          ...state.remainingBranches,
-        ];
         return {
           status: 'merged',
           finalSha: currentDeliverySha,
           deliveryRef: state.deliveryRef,
           completedBranches: allCompleted,
+          worktreePath: state.worktreePath,
         };
       }
     }
@@ -280,15 +424,19 @@ export function resumeFanInMergeAfterResolution(options: {
     );
   }
 
-  // Commit staged merge resolution if MERGE_HEAD is still pending
-  let hasMergeHead = false;
+  // Commit staged merge resolution if MERGE_HEAD is still pending — verifying MERGE_HEAD matches frozen conflictingBranch! (B4-MF-16)
+  let mergeHeadOid: string | null = null;
   try {
-    runGit(state.worktreePath, ['rev-parse', '--verify', 'MERGE_HEAD']);
-    hasMergeHead = true;
+    mergeHeadOid = runGit(state.worktreePath, ['rev-parse', '--verify', 'MERGE_HEAD']);
   } catch {
-    hasMergeHead = false;
+    mergeHeadOid = null;
   }
-  if (hasMergeHead) {
+  if (mergeHeadOid) {
+    if (state.conflictingBranch && mergeHeadOid !== state.conflictingBranch.commitSha) {
+      throw new Error(
+        `MERGE_HEAD_MISMATCH: MERGE_HEAD (${mergeHeadOid.slice(0, 8)}) 与冻结冲突来源 (${state.conflictingBranch.commitSha.slice(0, 8)}) 不一致，拒绝提交合并。`,
+      );
+    }
     runGit(state.worktreePath, ['commit', '--no-edit']);
   }
 
@@ -332,5 +480,6 @@ export function resumeFanInMergeAfterResolution(options: {
       conflictFiles: [],
     },
     humanTouched: true,
+    deferCleanup: options.deferCleanup,
   });
 }

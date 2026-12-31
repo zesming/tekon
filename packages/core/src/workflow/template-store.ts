@@ -26,6 +26,7 @@ import {
   identifierSchema,
   type NodeContextMode,
   type NodeExecutionTarget,
+  type NodePlacement,
   type NodeWorkspace,
   type Role,
 } from '../types/domain.js';
@@ -55,6 +56,7 @@ export interface LinearWorkflowNodeInput {
   writeScope?: string[];
   merge?: boolean;
   fallbackPolicy?: 'cross_provider' | 'same_provider' | 'pin' | 'ask';
+  placement?: NodePlacement;
 }
 
 export interface LinearWorkflowRecord {
@@ -136,6 +138,7 @@ function toLinearRecord(
       ...(n.writeScope?.length ? { writeScope: [...n.writeScope] } : {}),
       ...(n.merge !== undefined ? { merge: n.merge } : {}),
       ...(n.fallbackPolicy ? { fallbackPolicy: n.fallbackPolicy } : {}),
+      ...(n.placement ? { placement: n.placement } : {}),
     })),
   };
 }
@@ -188,6 +191,7 @@ function serializeLinearWorkflowYaml(input: {
         ...(n.writeScope?.length ? { writeScope: [...n.writeScope] } : {}),
         ...(n.merge !== undefined ? { merge: n.merge } : {}),
         ...(n.fallbackPolicy ? { fallbackPolicy: n.fallbackPolicy } : {}),
+        ...(n.placement ? { placement: n.placement } : {}),
       };
     }),
   };

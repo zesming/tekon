@@ -7,6 +7,7 @@ import { z } from 'zod';
 import {
   identifierSchema,
   nodeExecutionTargetSchema,
+  nodePlacementSchema,
   roleSchema,
   type Role,
 } from '../types/domain.js';
@@ -117,6 +118,7 @@ const roleAgentConfigSchema = z.object({
   effort: z.string().min(1).max(32).optional(),
   isolated: z.boolean().default(false),
   executionTarget: nodeExecutionTargetSchema.optional(),
+  placement: nodePlacementSchema.optional(),
   capabilities: z.array(z.string().min(1).max(64)).optional(),
   category: z.enum(['general', 'delivery']).optional(),
   injectMode: z.enum(['prepend', 'append', 'replace']).default('append'),

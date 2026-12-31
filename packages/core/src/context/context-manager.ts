@@ -912,6 +912,8 @@ export function createContextManager(
           e.status === 'active' &&
           e.kind !== 'goal' &&
           e.kind !== 'compaction_summary' &&
+          // Skip compacted handoff summaries (nodeId === null) so repeated compaction is idempotent
+          !(e.kind === 'handoff' && e.nodeId === null) &&
           // R5-2: Exclude node-targeted steer constraints from global compaction_summary so they NEVER leak to other nodes!
           !(e.kind === 'constraint' && e.nodeId !== null),
       );
@@ -942,19 +944,32 @@ export function createContextManager(
         compaction_summary: '历史摘要',
         followup: '追问记录',
       };
+      // Separate handoff entries from non-handoff entries during compaction so isolated reviewers
+      // NEVER inherit compacted upstream handoff summaries (B3-MF-21)!
+      const nonHandoffCompact = toCompact.filter((e) => e.kind !== 'handoff');
+      const handoffCompact = toCompact.filter((e) => e.kind === 'handoff');
+      const formatSummaryLines = (items: typeof toCompact) =>
+        items.map((e) => {
+          const body = e.content.trim();
+          const excerpt =
+            body.length > 400 ? `${body.slice(0, 400).trimEnd()}…` : body;
+          const indented = excerpt.replace(/\r?\n/gu, '\n  ');
+          return `- **[${kindLabels[e.kind]}${e.nodeId ? ` · ${e.nodeId}` : ''}]** ${indented}`;
+        });
       const anchoredSummary =
-        toCompact.length > 0
+        nonHandoffCompact.length > 0
           ? [
-              `已压缩 ${toCompact.length} 条早期上下文（完整快照归档于 \`${archive.filePath}\`）：`,
-              ...toCompact.map((e) => {
-                const body = e.content.trim();
-                const excerpt =
-                  body.length > 400 ? `${body.slice(0, 400).trimEnd()}…` : body;
-                const indented = excerpt.replace(/\r?\n/gu, '\n  ');
-                return `- **[${kindLabels[e.kind]}${e.nodeId ? ` · ${e.nodeId}` : ''}]** ${indented}`;
-              }),
+              `已压缩 ${nonHandoffCompact.length} 条早期上下文（完整快照归档于 \`${archive.filePath}\`）：`,
+              ...formatSummaryLines(nonHandoffCompact),
             ].join('\n')
           : '已执行锚定压缩（保留任务目标、固定文档与最近轮次）。';
+      const handoffSummary =
+        handoffCompact.length > 0
+          ? [
+              `已压缩 ${handoffCompact.length} 条早期节点交接结论（完整快照归档于 \`${archive.filePath}\`）：`,
+              ...formatSummaryLines(handoffCompact),
+            ].join('\n')
+          : null;
 
       const now = new Date().toISOString();
       await writeQueue.enqueue(() => {
@@ -967,6 +982,13 @@ export function createContextManager(
           `insert into task_context_entries (id, run_id, node_id, kind, content, status, attempt_generation, created_at)
            values (?, ?, null, 'compaction_summary', ?, 'active', 1, ?)`,
         ).run(`ctx_${randomUUID()}`, runId, anchoredSummary, now);
+        if (handoffSummary) {
+          // Keep compacted handoff summaries under kind='handoff' so isolated reviewers cleanly filter them out!
+          db.prepare(
+            `insert into task_context_entries (id, run_id, node_id, kind, content, status, attempt_generation, created_at)
+             values (?, ?, null, 'handoff', ?, 'active', 1, ?)`,
+          ).run(`ctx_${randomUUID()}`, runId, handoffSummary, now);
+        }
       });
 
       // T9: Recalculate active windowTokens from real remaining active entries + pinned docs

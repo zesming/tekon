@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,9 +19,25 @@ afterEach(() => {
 });
 
 describe('worktree promotion compare-and-swap', () => {
-  it('uses the lease creation baseHead as the expected old OID', async () => {
+  it('uses the lease creation baseHead as the expected old OID via interactive --no-deref CAS and rejects stale expected OID', async () => {
     const repoPath = mkdtempSync(join(tmpdir(), 'tekon-promotion-cas-'));
     tempDirs.push(repoPath);
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repoPath, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@tekon.local'], { cwd: repoPath, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Tekon Test'], { cwd: repoPath, stdio: 'ignore' });
+    writeFileSync(join(repoPath, 'README.md'), 'init\n');
+    execFileSync('git', ['add', '.'], { cwd: repoPath, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repoPath, stdio: 'ignore' });
+    const baseOid = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoPath, encoding: 'utf8' }).trim();
+    execFileSync('git', ['branch', 'tekon-delivery/run_1', baseOid], { cwd: repoPath, stdio: 'ignore' });
+
+    execFileSync('git', ['checkout', '-b', 'tekon/run_1/node_1-rd-lease-1'], { cwd: repoPath, stdio: 'ignore' });
+    writeFileSync(join(repoPath, 'feature.txt'), 'new\n');
+    execFileSync('git', ['add', '.'], { cwd: repoPath, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'lease commit'], { cwd: repoPath, stdio: 'ignore' });
+    const newOid = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoPath, encoding: 'utf8' }).trim();
+    execFileSync('git', ['checkout', 'main'], { cwd: repoPath, stdio: 'ignore' });
+
     const worktreePath = join(
       repoPath,
       '.tekon',
@@ -30,8 +47,6 @@ describe('worktree promotion compare-and-swap', () => {
     );
     mkdirSync(worktreePath, { recursive: true });
 
-    const baseOid = '1111111111111111111111111111111111111111';
-    const newOid = '2222222222222222222222222222222222222222';
     const lease: WorktreeLease = {
       id: 'lease_1',
       runId: 'run_1',
@@ -83,13 +98,18 @@ describe('worktree promotion compare-and-swap', () => {
     ).resolves.toBe('tekon-delivery/run_1');
     expect(calls).toEqual([
       ['rev-parse', '--verify', lease.branchName],
-      [
-        'update-ref',
-        'refs/heads/tekon-delivery/run_1',
-        newOid,
-        baseOid,
-      ],
     ]);
+    expect(
+      execFileSync('git', ['rev-parse', 'refs/heads/tekon-delivery/run_1'], {
+        cwd: repoPath,
+        encoding: 'utf8',
+      }).trim(),
+    ).toBe(newOid);
+
+    // Repeating with the same stale baseHead must fail closed via CAS!
+    await expect(
+      manager.promoteLeaseToRunBranch({ leaseId: lease.id }),
+    ).rejects.toThrow();
   });
 
   it('fails closed when a legacy lease has no durable baseHead', async () => {

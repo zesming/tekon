@@ -1,8 +1,12 @@
 import { z } from 'zod';
 
 import type { TekonRepositories } from '../db/repositories.js';
-import type { WorkflowInstance, WorkflowStatus } from '../types/domain.js';
-import { WorkflowTerminalError } from './errors.js';
+import type {
+  WorkflowInstance,
+  WorkflowPauseReason,
+  WorkflowStatus,
+} from '../types/domain.js';
+import { TekonDomainError, WorkflowTerminalError } from './errors.js';
 
 export const WORKFLOW_NODE_STATUSES = [
   'pending',
@@ -67,19 +71,146 @@ export interface WorkflowNodeSnapshot {
   history?: readonly WorkflowNodeTransitionEntry[];
 }
 
+export type NodeTransitionReason =
+  | 'placement_blocked'
+  | 'attention_resume_reprobe'
+  | 'downstream_reset'
+  | 'rework_pollution_reset'
+  | 'worker_approval_wait'
+  | 'queue_ttl_expired'
+  | 'worker_attention'
+  | 'user_pause'
+  | 'budget_exceeded'
+  | 'approve_checkpoint'
+  | 'serial_promotion_finalize'
+  | 'external_handoff_complete'
+  | 'budget_resume_reset'
+  | 'engine_reassign_queued'
+  | 'worker_approval_granted'
+  | 'engine_anchor_queued'
+  | 'retry_node'
+  | 'rework_target'
+  | 'fallback_choice'
+  | 'paused_reason_switch';
+
+export type PausedReasonTransitionKind =
+  | 'handoff_complete_confirm'
+  | 'serial_promotion_confirm'
+  | 'engine_reassign_approval'
+  | 'escalate_worker_attention'
+  | 'budget_stop_project'
+  | 'engine_unanchored_terminal_consume'
+  | 'engine_same_attempt_cancel_consume'
+  | 'engine_conflict_cancel_consume'
+  | 'legacy_v12_pause_reason_backfill';
+
+const GUARDED_NODE_TRANSITIONS: Record<
+  NodeTransitionReason,
+  ReadonlyArray<readonly [WorkflowNodeStatus, WorkflowNodeStatus]>
+> = {
+  placement_blocked: [
+    ['pending', 'blocked'],
+    ['needs-revision', 'blocked'],
+    ['interrupted', 'blocked'],
+  ],
+  attention_resume_reprobe: [['blocked', 'pending']],
+  downstream_reset: [
+    ['blocked', 'pending'],
+    ['paused', 'pending'],
+    ['pending', 'pending'],
+    ['failed', 'pending'],
+    ['interrupted', 'pending'],
+    ['needs-revision', 'pending'],
+    ['passed', 'pending'],
+    ['skipped', 'pending'],
+  ],
+  rework_pollution_reset: [
+    ['blocked', 'pending'],
+    ['paused', 'pending'],
+    ['pending', 'pending'],
+    ['failed', 'pending'],
+    ['interrupted', 'pending'],
+    ['needs-revision', 'pending'],
+    ['passed', 'pending'],
+    ['skipped', 'pending'],
+  ],
+  worker_approval_wait: [
+    ['pending', 'paused'],
+    ['needs-revision', 'paused'],
+    ['interrupted', 'paused'],
+  ],
+  queue_ttl_expired: [
+    ['pending', 'paused'],
+    ['needs-revision', 'paused'],
+    ['interrupted', 'paused'],
+  ],
+  worker_attention: [
+    ['pending', 'paused'],
+    ['needs-revision', 'paused'],
+    ['interrupted', 'paused'],
+  ],
+  user_pause: [
+    ['pending', 'paused'],
+    ['needs-revision', 'paused'],
+    ['interrupted', 'paused'],
+  ],
+  budget_exceeded: [
+    ['pending', 'paused'],
+    ['needs-revision', 'paused'],
+    ['interrupted', 'paused'],
+  ],
+  approve_checkpoint: [['paused', 'passed']],
+  serial_promotion_finalize: [['paused', 'passed']],
+  external_handoff_complete: [['paused', 'passed']],
+  budget_resume_reset: [['paused', 'pending']],
+  engine_reassign_queued: [['paused', 'pending']],
+  worker_approval_granted: [['paused', 'pending']],
+  engine_anchor_queued: [
+    ['pending', 'pending'],
+    ['needs-revision', 'pending'],
+    ['interrupted', 'pending'],
+  ],
+  retry_node: [
+    ['failed', 'needs-revision'],
+    ['paused', 'needs-revision'],
+    ['interrupted', 'needs-revision'],
+    ['blocked', 'needs-revision'],
+    ['needs-revision', 'needs-revision'],
+  ],
+  rework_target: [
+    ['failed', 'needs-revision'],
+    ['paused', 'needs-revision'],
+    ['interrupted', 'needs-revision'],
+    ['blocked', 'needs-revision'],
+    ['needs-revision', 'needs-revision'],
+    ['passed', 'needs-revision'],
+  ],
+  fallback_choice: [['paused', 'needs-revision']],
+  paused_reason_switch: [['paused', 'paused']],
+};
+
 export interface WorkflowNodeTransitionOptions {
   at?: string;
   reason?: string;
+  transitionReason?: NodeTransitionReason;
 }
 
 export function canTransitionWorkflowNode(
   from: WorkflowNodeStatus,
   to: WorkflowNodeStatus,
+  transitionReason?: NodeTransitionReason,
 ): boolean {
   workflowNodeStatusSchema.parse(from);
   workflowNodeStatusSchema.parse(to);
 
-  return LEGAL_WORKFLOW_NODE_TRANSITIONS[from].includes(to);
+  if (LEGAL_WORKFLOW_NODE_TRANSITIONS[from].includes(to)) {
+    return true;
+  }
+  if (!transitionReason) {
+    return false;
+  }
+  const guarded = GUARDED_NODE_TRANSITIONS[transitionReason];
+  return guarded.some(([f, t]) => f === from && t === to);
 }
 
 export const canWorkflowTransition = canTransitionWorkflowNode;
@@ -87,13 +218,100 @@ export const canWorkflowTransition = canTransitionWorkflowNode;
 export function assertWorkflowNodeTransition(
   from: WorkflowNodeStatus,
   to: WorkflowNodeStatus,
+  transitionReason?: NodeTransitionReason,
 ): void {
-  if (!canTransitionWorkflowNode(from, to)) {
-    throw new Error(`illegal workflow transition: ${from} -> ${to}`);
+  if (!canTransitionWorkflowNode(from, to, transitionReason)) {
+    throw new Error(
+      `illegal workflow transition: ${from} -> ${to}${transitionReason ? ` (${transitionReason})` : ''}`,
+    );
   }
 }
 
 export const assertWorkflowTransition = assertWorkflowNodeTransition;
+
+const ESCALATABLE_TO_WORKER_ATTENTION: ReadonlySet<WorkflowPauseReason> =
+  new Set([
+    'budget_exceeded',
+    'user_pause',
+    'awaiting_worker_approval',
+    'queue_ttl_expired',
+    'awaiting_external',
+    'fallback_choice',
+    'awaiting_serial_promotion',
+  ]);
+
+const BUDGET_PROJECTABLE_FROM: ReadonlySet<WorkflowPauseReason> = new Set([
+  'awaiting_worker_approval',
+  'worker_attention',
+  'user_pause',
+  'queue_ttl_expired',
+  'budget_exceeded',
+]);
+
+const LEGACY_V12_BACKFILL_TARGETS: ReadonlySet<WorkflowPauseReason> = new Set([
+  'awaiting_external',
+  'worker_attention',
+  'confirm_checkpoint',
+  'fallback_choice',
+  'user_pause',
+  'budget_exceeded',
+]);
+
+export function assertPausedReasonTransition(
+  fromReason: WorkflowPauseReason | null,
+  toReason: WorkflowPauseReason,
+  kind: PausedReasonTransitionKind,
+  context?: { legacyPauseReasonUnclassified?: boolean },
+): void {
+  let ok = false;
+  switch (kind) {
+    case 'handoff_complete_confirm':
+      ok = fromReason === 'awaiting_external' && toReason === 'confirm_checkpoint';
+      break;
+    case 'serial_promotion_confirm':
+      ok =
+        fromReason === 'awaiting_serial_promotion' &&
+        toReason === 'confirm_checkpoint';
+      break;
+    case 'engine_reassign_approval':
+      ok =
+        fromReason === 'worker_attention' &&
+        toReason === 'awaiting_worker_approval';
+      break;
+    case 'escalate_worker_attention':
+      ok =
+        fromReason !== null &&
+        fromReason !== 'confirm_checkpoint' &&
+        ESCALATABLE_TO_WORKER_ATTENTION.has(fromReason) &&
+        toReason === 'worker_attention';
+      break;
+    case 'budget_stop_project':
+      ok =
+        fromReason !== null &&
+        BUDGET_PROJECTABLE_FROM.has(fromReason) &&
+        toReason === 'budget_exceeded';
+      break;
+    case 'engine_unanchored_terminal_consume':
+    case 'engine_same_attempt_cancel_consume':
+    case 'engine_conflict_cancel_consume':
+      ok = fromReason === 'worker_attention' && toReason === 'worker_attention';
+      break;
+    case 'legacy_v12_pause_reason_backfill':
+      ok =
+        fromReason === null &&
+        context?.legacyPauseReasonUnclassified === true &&
+        LEGACY_V12_BACKFILL_TARGETS.has(toReason);
+      break;
+  }
+  if (!ok) {
+    throw new TekonDomainError(
+      'ILLEGAL_PAUSED_REASON_TRANSITION',
+      `ILLEGAL_PAUSED_REASON_TRANSITION: ${String(fromReason)} -> ${toReason} (${kind})`,
+      409,
+      { fromReason, toReason, kind },
+    );
+  }
+}
 
 export function transitionWorkflowNode<T extends WorkflowNodeSnapshot>(
   current: T,
@@ -105,7 +323,7 @@ export function transitionWorkflowNode<T extends WorkflowNodeSnapshot>(
   updatedAt: string;
   history: WorkflowNodeTransitionEntry[];
 } {
-  assertWorkflowNodeTransition(current.status, to);
+  assertWorkflowNodeTransition(current.status, to, options.transitionReason);
 
   const at = options.at ?? new Date().toISOString();
   const revision =

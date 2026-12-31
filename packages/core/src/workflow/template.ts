@@ -19,14 +19,17 @@ import {
   gateTypeSchema,
   nodeContextModeSchema,
   nodeExecutionTargetSchema,
+  nodePlacementSchema,
   nodeWorkspaceSchema,
   RESERVED_ARTIFACT_TYPES,
   roleSchema,
+  validateNodePlacement,
   type ArtifactType,
   type CommandInvocation,
   type GateType,
   type NodeContextMode,
   type NodeExecutionTarget,
+  type NodePlacement,
   type NodeWorkspace,
   type Role,
 } from '../types/domain.js';
@@ -100,6 +103,7 @@ export interface WorkflowTemplateNode {
   contextMode?: NodeContextMode;
   confirmAfter?: boolean;
   executionTarget?: NodeExecutionTarget;
+  placement?: NodePlacement;
   requires?: string[];
   writeScope?: string[];
   merge?: boolean;
@@ -241,6 +245,7 @@ const rawNodeSchema = z
     contextMode: nodeContextModeSchema.optional(),
     confirmAfter: z.boolean().optional(),
     executionTarget: nodeExecutionTargetSchema.optional(),
+    placement: nodePlacementSchema.optional(),
     requires: z.array(z.string().min(1).max(64)).optional(),
     writeScope: z.array(z.string().min(1).max(256)).optional(),
     merge: z.boolean().optional(),
@@ -853,13 +858,20 @@ const normalizedTemplateSchema = z.object({
       dependsOn: z.array(z.string().min(1)),
       docKey: artifactTypeSchema.optional(),
       expectedDoc: z.string().min(1).optional(),
+      overrideDriver: z.string().max(64).optional(),
       overrideModel: z.string().max(128).optional(),
       overrideEffort: z.string().max(32).optional(),
       overridePrompt: z.string().max(4000).optional(),
       contextMode: nodeContextModeSchema.optional(),
       confirmAfter: z.boolean().optional(),
       executionTarget: nodeExecutionTargetSchema.optional(),
+      placement: nodePlacementSchema.optional(),
       requires: z.array(z.string().min(1).max(64)).optional(),
+      writeScope: z.array(z.string().min(1).max(256)).optional(),
+      merge: z.boolean().optional(),
+      fallbackPolicy: z
+        .enum(['cross_provider', 'same_provider', 'pin', 'ask'])
+        .optional(),
     }).strict()).min(1),
   }).strict()).min(1),
 }).strict();
@@ -888,6 +900,12 @@ export function normalizeExecutableTemplate(input: unknown): WorkflowTemplate {
         throw new Error(`INVALID_WORKFLOW_TEMPLATE: ${path}.inputs`);
       }
       assertNoReservedOutputs(node.id, node.outputs);
+      if (node.placement) {
+        node.placement = validateNodePlacement(node.placement, {
+          workspace: node.workspace,
+          requires: node.requires,
+        });
+      }
       const effectiveKeys = node.gates.map((gate, index) => gate.gateKey ?? stableGateKey(gate, index));
       if (new Set(effectiveKeys).size !== effectiveKeys.length) {
         throw new Error(`INVALID_WORKFLOW_TEMPLATE: ${path}.gates`);
@@ -1001,6 +1019,13 @@ function normalizeWorkflowTemplate(
         ]),
       );
 
+      const normalizedPlacement = rawNode.placement
+        ? validateNodePlacement(rawNode.placement, {
+            workspace: rawNode.workspace ?? 'worktree',
+            requires: rawNode.requires,
+          })
+        : undefined;
+
       phaseNodes.push({
         id: rawNode.id,
         ...(rawNode.name ? { name: rawNode.name } : {}),
@@ -1024,6 +1049,7 @@ function normalizeWorkflowTemplate(
         ...(rawNode.executionTarget
           ? { executionTarget: rawNode.executionTarget }
           : {}),
+        ...(normalizedPlacement ? { placement: normalizedPlacement } : {}),
         ...(rawNode.requires?.length
           ? { requires: [...rawNode.requires] }
           : {}),

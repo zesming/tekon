@@ -41,6 +41,95 @@ export const nodeContextModeSchema = z.enum([
 ]);
 export type NodeContextMode = z.infer<typeof nodeContextModeSchema>;
 
+export const DEFAULT_ENGINE_WORKER_QUEUE_TTL_MS = 10 * 60 * 1000;
+
+export const nodePlacementModeSchema = z.enum(['local', 'prefer', 'pin']);
+export type NodePlacementMode = z.infer<typeof nodePlacementModeSchema>;
+
+export const nodePlacementTargetOsSchema = z.enum(['darwin', 'linux', 'win32']);
+export type NodePlacementTargetOs = z.infer<typeof nodePlacementTargetOsSchema>;
+
+export const nodePlacementSchema = z
+  .object({
+    mode: nodePlacementModeSchema,
+    workerId: z.string().min(1).max(128).optional(),
+    targetOs: nodePlacementTargetOsSchema.optional(),
+    preferredLabels: z.array(z.string().min(1).max(64)).max(32).optional(),
+    queueTtlMs: z.number().int().positive().max(24 * 60 * 60 * 1000).optional(),
+    noProgressTimeoutMs: z
+      .number()
+      .int()
+      .positive()
+      .max(24 * 60 * 60 * 1000)
+      .optional(),
+  })
+  .strict();
+export type NodePlacement = z.infer<typeof nodePlacementSchema>;
+
+export function normalizePlacementLabels(
+  labels?: readonly string[] | null,
+): string[] {
+  if (!labels || labels.length === 0) return [];
+  const seen = new Set<string>();
+  const normalized: string[] = [];
+  for (const raw of labels) {
+    const clean = raw.trim().toLowerCase();
+    if (clean.length > 0 && !seen.has(clean)) {
+      seen.add(clean);
+      normalized.push(clean);
+    }
+  }
+  return normalized;
+}
+
+export interface ValidateNodePlacementOptions {
+  workspace?: NodeWorkspace;
+  requires?: readonly string[];
+}
+
+export function validateNodePlacement(
+  placement: NodePlacement,
+  options: ValidateNodePlacementOptions = {},
+): NodePlacement {
+  const parsed = nodePlacementSchema.parse(placement);
+  const normalizedLabels = normalizePlacementLabels(parsed.preferredLabels);
+
+  if (parsed.mode !== 'local' && options.workspace === 'in-place') {
+    const err = new Error(
+      `WORKER_INPLACE_FORBIDDEN: 远端放置模式 '${parsed.mode}' 禁止与 workspace='in-place' 组合使用，请改用 'worktree' 或 'none'。`,
+    ) as Error & { code: string; httpStatus: number };
+    err.code = 'WORKER_INPLACE_FORBIDDEN';
+    err.httpStatus = 400;
+    throw err;
+  }
+
+  if (parsed.mode === 'pin') {
+    const hasRequires =
+      Array.isArray(options.requires) &&
+      options.requires.some((r) => typeof r === 'string' && r.trim().length > 0);
+    const hasConstraint =
+      Boolean(parsed.workerId && parsed.workerId.trim().length > 0) ||
+      Boolean(parsed.targetOs) ||
+      normalizedLabels.length > 0 ||
+      hasRequires;
+    if (!hasConstraint) {
+      const err = new Error(
+        "INVALID_NODE_PLACEMENT: placement.mode='pin' 至少需要 workerId、targetOs、非空 preferredLabels 或节点 requires 之一。",
+      ) as Error & { code: string; httpStatus: number };
+      err.code = 'INVALID_NODE_PLACEMENT';
+      err.httpStatus = 400;
+      throw err;
+    }
+  }
+
+  return {
+    ...parsed,
+    ...(parsed.preferredLabels !== undefined
+      ? { preferredLabels: normalizedLabels }
+      : {}),
+  };
+}
+
 export const workflowPauseReasonSchema = z.enum([
   'user_pause',
   'confirm_checkpoint',
@@ -49,8 +138,49 @@ export const workflowPauseReasonSchema = z.enum([
   'merge_conflict',
   'fallback_choice',
   'budget_exceeded',
+  'awaiting_worker_approval',
+  'worker_attention',
+  'awaiting_serial_promotion',
+  'queue_ttl_expired',
 ]);
 export type WorkflowPauseReason = z.infer<typeof workflowPauseReasonSchema>;
+
+export const nodeActiveOwnerKindSchema = z.enum([
+  'local_engine',
+  'remote_engine',
+  'manual_worker',
+  'handoff_claim',
+  'deferred_promotion',
+  'local_unverified_exit',
+]);
+export type NodeActiveOwnerKind = z.infer<typeof nodeActiveOwnerKindSchema>;
+
+export const WORKER_ATTENTION_REASONS = [
+  'lease_expired',
+  'worker_offline',
+  'worker_revoked',
+  'queue_ttl_expired',
+  'no_progress_timeout',
+  'executor_unauthenticated',
+  'policy_denied',
+  'writeback_failed',
+  'writeback_conflict',
+  'operator_attention',
+  'budget_exceeded',
+  'user_paused_before_start',
+  'run_exclusive_active',
+  'protocol_incompatible',
+  'missing_budget_reservation',
+  'run_quarantined',
+  'LEGACY_HANDOFF_STALE_UPSTREAM_INPUT',
+  'WRITEBACK_TARGET_REF_DIVERGED',
+  'HANDOFF_WRITEBACK_PROOF_INVALID',
+  'LEGACY_HANDOFF_INPUT_CONFLICT',
+  'WRITEBACK_POST_COMMIT_CONFLICT',
+] as const;
+export type WorkerAttentionReason =
+  | (typeof WORKER_ATTENTION_REASONS)[number]
+  | (string & {});
 
 export const nodeExecutionTargetSchema = z.enum([
   'local',

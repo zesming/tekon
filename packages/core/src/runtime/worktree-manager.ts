@@ -6,7 +6,12 @@ import { join, resolve, sep } from 'node:path';
 
 import type { Role } from '../types/domain.js';
 import type { WorktreeLease } from '../types/config.js';
+import type { TekonDatabase } from '../db/connection.js';
 import type { TekonRepositories } from '../db/repositories.js';
+import {
+  executeGitUpdateRefCasInteractiveLocked,
+  withRepoWritebackLock,
+} from '../worker/git-bundle-sync.js';
 import type { CommandGateway } from './command-gateway.js';
 
 export interface CreateLeaseInput {
@@ -40,6 +45,8 @@ export interface WorktreeManager {
   promoteLeaseToRunBranch(input: {
     leaseId: string;
     branchName?: string;
+    /** Optional verified immutable commit OID from runtime writeScope check (B3-MF-31). */
+    expectedHeadOid?: string;
   }): Promise<string>;
   releaseLease(
     leaseId: string,
@@ -114,7 +121,20 @@ function isWorktreeDirtyForCleanup(worktreePath: string): boolean {
 export function createWorktreeManager(options: {
   repositories: TekonRepositories;
   gateway: CommandGateway;
+  db?: TekonDatabase;
 }): WorktreeManager {
+  const isRunQuarantined = (runId: string): boolean => {
+    if (!options.db) return false;
+    try {
+      const row = options.db
+        .prepare('select quarantine_reason from workflow_instances where id = ?')
+        .get(runId) as { quarantine_reason: string | null } | undefined;
+      return Boolean(row?.quarantine_reason);
+    } catch {
+      // Fail-closed: if quarantine state cannot be read, treat as protected!
+      return true;
+    }
+  };
   return {
     async ensureRunBranch(input) {
       const repoPath = resolve(input.repoPath);
@@ -269,16 +289,23 @@ export function createWorktreeManager(options: {
           args: ['rev-parse', '--verify', lease.branchName],
         })
       ).trim();
+      if (input.expectedHeadOid && leaseHeadOid !== input.expectedHeadOid) {
+        throw new Error(
+          `WORKTREE_HEAD_DRIFTED: 分支 '${lease.branchName}' 当前提交 (${leaseHeadOid.slice(0, 8)}) 与已校验提交 (${input.expectedHeadOid.slice(0, 8)}) 不一致，拒绝提升。`,
+        );
+      }
 
-      // Fence against the ref value this lease was actually created from.
-      // Reading the target immediately before update-ref is not sufficient: a
-      // stale lease can observe a newer promotion and then successfully replace
-      // it. The persisted baseHead is the lease's durable expected-old OID, so
-      // only a promoter based on the current delivery head can win.
-      await runGit(options.gateway, {
-        repoPath: lease.repoPath,
-        runId: lease.runId,
-        args: ['update-ref', targetRef, leaseHeadOid, lease.baseHead],
+      // Fence against the ref value this lease was actually created from AND verify source branch OID
+      // atomically inside the same interactive `--no-deref` Git ref transaction under Layer 2 repo lock! (B3-MF-31)
+      const promoteOid = input.expectedHeadOid ?? leaseHeadOid;
+      const sourceBranchRef = `refs/heads/${lease.branchName}`;
+      await withRepoWritebackLock(lease.repoPath, async () => {
+        await executeGitUpdateRefCasInteractiveLocked(lease.repoPath, {
+          ref: targetRef,
+          newOid: promoteOid,
+          expectedOldOid: lease.baseHead ?? null,
+          verifySourceRef: { ref: sourceBranchRef, expectedOid: promoteOid },
+        });
       });
       return branchName;
     },
@@ -287,6 +314,11 @@ export function createWorktreeManager(options: {
       const lease = await options.repositories.getWorktreeLease(leaseId);
       if (!lease) {
         throw new Error(`unknown worktree lease: ${leaseId}`);
+      }
+      if (isRunQuarantined(lease.runId)) {
+        throw new Error(
+          `RUN_QUARANTINED: 运行 '${lease.runId}' 处于取证隔离状态，禁止销毁其工作树租约 '${leaseId}'。`,
+        );
       }
       assertManagedWorktreePath(lease.repoPath, lease.worktreePath);
       // MF-13: Protect dirty worktrees by DEFAULT using shared `-uall -z` detector!
@@ -370,6 +402,14 @@ export function createWorktreeManager(options: {
         removedWorktrees: [], missingWorktrees: [], deletedBranches: [],
         missingBranches: [], failures: [],
       };
+      if (isRunQuarantined(runId)) {
+        result.failures.push({
+          step: 'worktree',
+          target: runId,
+          message: `RUN_QUARANTINED: 运行 '${runId}' 处于取证隔离状态，已跳过全部工作树与分支销毁。`,
+        });
+        return result;
+      }
       const message = (error: unknown) => error instanceof Error ? error.message : String(error);
       // Leases recorded for another repository path are left alone.
       const leases = (await options.repositories.listWorktreeLeases(runId))
@@ -443,19 +483,40 @@ export function createWorktreeManager(options: {
             result.missingBranches.push(branchName);
             continue;
           }
-          // MF-13: Fail-closed protection against deleting branches with unpromoted commits!
-          // Never delete if rev-list fails or if commits exist ahead of deliveryRef (or baseHead when deliveryRef absent).
+          // Freeze source OID and delivery OID FIRST, prove reachability on FROZEN OIDs,
+          // and delete with CAS against the EXACT SAME frozen source OID! (Closes B3-MF-32!)
+          const branchFullRef = `refs/heads/${branchName}`;
+          const frozenBranchOid = (
+            await runGit(options.gateway, {
+              repoPath: root,
+              runId: runSegment,
+              args: ['rev-parse', '--verify', branchFullRef],
+            })
+          ).trim();
+          let compareBaseOid: string | null = null;
+          if (deliveryRefExists) {
+            try {
+              compareBaseOid = (
+                await runGit(options.gateway, {
+                  repoPath: root,
+                  runId: runSegment,
+                  args: ['rev-parse', '--verify', deliveryRef],
+                })
+              ).trim();
+            } catch {
+              compareBaseOid = null;
+            }
+          } else {
+            compareBaseOid = leaseByBranch.get(branchName)?.baseHead ?? null;
+          }
           let safeToDeleteBranch = false;
-          const compareBase = deliveryRefExists
-            ? deliveryRef
-            : leaseByBranch.get(branchName)?.baseHead ?? null;
-          if (compareBase) {
+          if (compareBaseOid && frozenBranchOid) {
             try {
               const aheadCount = (
                 await runGit(options.gateway, {
                   repoPath: root,
                   runId: runSegment,
-                  args: ['rev-list', '--count', `${compareBase}..${branchName}`],
+                  args: ['rev-list', '--count', `${compareBaseOid}..${frozenBranchOid}`],
                 })
               ).trim();
               if (/^\d+$/u.test(aheadCount) && Number(aheadCount) === 0) {
@@ -471,7 +532,7 @@ export function createWorktreeManager(options: {
           await runGit(options.gateway, {
             repoPath: root,
             runId: runSegment,
-            args: ['branch', '-D', branchName],
+            args: ['update-ref', '-d', '--no-deref', branchFullRef, frozenBranchOid],
           });
           result.deletedBranches.push(branchName);
         } catch (error) {
@@ -490,7 +551,12 @@ export function createWorktreeManager(options: {
         repoPath: resolve(repoPath),
         runId: runSegment,
         outputDir,
-        args: ['for-each-ref', '--format=%(refname:short)', `refs/heads/tekon/${runSegment}/`],
+        args: [
+          'for-each-ref',
+          '--format=%(refname:short)',
+          `refs/heads/tekon/${runSegment}/`,
+          `refs/heads/tekon-gen/${runSegment}/`,
+        ],
       });
       return output.split('\n').map((line) => line.trim()).filter(Boolean);
     } finally {
@@ -680,14 +746,13 @@ async function runGit(
 }
 
 /**
- * CD-09：探测目录是否位于 git 工作树内。非 git 目录、git 未安装或命令被
- * 策略拒绝都归为 false——调用方据此回落到 synthetic 租约 + 文件快照路径，
- * 绝不把探测失败误判为 git 仓库。
+ * Three-state Git repository probe distinguishing genuine non-Git directories from
+ * transient/policy/tooling errors so snapshot-dependent paths can fail closed! (B3-MF-02)
  */
-export async function isGitRepository(
+export async function probeGitRepositoryState(
   gateway: CommandGateway,
   repoPath: string,
-): Promise<boolean> {
+): Promise<'git' | 'not_git' | 'error'> {
   try {
     const result = await gateway.run({
       command: { tool: 'git', args: ['rev-parse', '--show-toplevel'] },
@@ -701,10 +766,33 @@ export async function isGitRepository(
         network: 'disabled',
       },
     });
-    return result.status === 'executed' && result.exitCode === 0;
+    if (result.status !== 'executed') {
+      return 'error';
+    }
+    if (result.exitCode === 0) {
+      return 'git';
+    }
+    const stderrText =
+      result.stderrPath && existsSync(result.stderrPath)
+        ? readFileSync(result.stderrPath, 'utf8')
+        : '';
+    if (/not a git repository/iu.test(stderrText)) {
+      return 'not_git';
+    }
+    return 'error';
   } catch {
-    return false;
+    return 'error';
   }
+}
+
+/**
+ * CD-09：探测目录是否位于 git 工作树内。
+ */
+export async function isGitRepository(
+  gateway: CommandGateway,
+  repoPath: string,
+): Promise<boolean> {
+  return (await probeGitRepositoryState(gateway, repoPath)) === 'git';
 }
 
 /** Whether a lease was recorded for this repository, after resolving links. */

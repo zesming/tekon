@@ -126,7 +126,6 @@ describe('M2 CLI real-process E2E: worker & tool commands', () => {
     mkdirSync(join(cliRepo, '.tekon'), { recursive: true });
     const projDb = openTekonDatabase({ filename: join(cliRepo, '.tekon', 'tekon.sqlite') });
     migrateDatabase(projDb);
-    projDb.exec('pragma foreign_keys = off');
 
     const db = openHubDatabase({ userHome: fakeHome });
     let unavailJobId = '';
@@ -156,11 +155,36 @@ describe('M2 CLI real-process E2E: worker & tool commands', () => {
         const now = new Date().toISOString();
         projDb
           .prepare(
+            `insert or ignore into projects (id, name, repo_path, created_at)
+             values ('prj_cli', 'CLI E2E Proj', ?, ?)`,
+          )
+          .run(cliRepo, now);
+        projDb
+          .prepare(
+            `insert or ignore into demands (id, title, body, created_at)
+             values (?, 'cli demand', 'cli demand', ?)`,
+          )
+          .run(`dem_${runId}`, now);
+        projDb
+          .prepare(
             `insert or ignore into workflow_instances
               (id, project_id, demand_id, status, created_at, updated_at)
              values (?, 'prj_cli', ?, 'running', ?, ?)`,
           )
           .run(runId, `dem_${runId}`, now, now);
+        projDb
+          .prepare(
+            `insert or ignore into phases (id, run_id, name, phase_order, status, created_at, updated_at)
+             values (?, ?, 'impl', 0, 'running', ?, ?)`,
+          )
+          .run(`ph_${runId}`, runId, now, now);
+        projDb
+          .prepare(
+            `insert or ignore into nodes
+              (id, run_id, phase_id, role, status, workspace, attempt_generation, node_order, gates, inputs, outputs, dependencies, created_at, updated_at)
+             values ('n1', ?, ?, 'coder', 'running', 'worktree', 1, 0, '[]', '[]', '[]', '[]', ?, ?)`,
+          )
+          .run(runId, `ph_${runId}`, now, now);
         projDb
           .prepare(
             `insert into external_tasks
@@ -330,7 +354,24 @@ describe('M2 CLI real-process E2E: worker & tool commands', () => {
       const wipProjDb = openTekonDatabase({ filename: join(cliRepo, '.tekon', 'tekon.sqlite') });
       try {
         const now = new Date().toISOString();
-        wipProjDb.exec('pragma foreign_keys = off');
+        wipProjDb
+          .prepare(`insert or ignore into projects (id, name, repo_path, created_at) values ('prj_cli', 'CLI E2E Proj', ?, ?)`)
+          .run(cliRepo, now);
+        wipProjDb
+          .prepare(`insert or ignore into demands (id, title, body, created_at) values ('dem_cli_wip', 'wip', 'wip', ?)`)
+          .run(now);
+        wipProjDb
+          .prepare(
+            `insert or ignore into workflow_instances (id, project_id, demand_id, status, created_at, updated_at)
+             values ('run_cli_wip', 'prj_cli', 'dem_cli_wip', 'running', ?, ?)`,
+          )
+          .run(now, now);
+        wipProjDb
+          .prepare(
+            `insert or ignore into phases (id, run_id, name, phase_order, status, created_at, updated_at)
+             values ('ph_wip', 'run_cli_wip', 'impl', 0, 'running', ?, ?)`,
+          )
+          .run(now, now);
         wipProjDb
           .prepare(
             `insert or ignore into nodes (id, run_id, phase_id, role, status, workspace, attempt_generation, node_order, gates, inputs, outputs, dependencies, created_at, updated_at)
@@ -536,7 +577,12 @@ describe('M2 CLI real-process E2E: worker & tool commands', () => {
     let reassJobId = '';
     try {
       const now = new Date().toISOString();
-      reassProjDb.exec('pragma foreign_keys = off');
+      reassProjDb
+        .prepare(`insert or ignore into projects (id, name, repo_path, created_at) values ('prj_cli', 'CLI E2E Proj', ?, ?)`)
+        .run(cliRepo, now);
+      reassProjDb
+        .prepare(`insert or ignore into demands (id, title, body, created_at) values ('dem_cli_reass', 'reass', 'reass', ?)`)
+        .run(now);
       reassProjDb
         .prepare(
           `insert or ignore into workflow_instances
@@ -594,7 +640,6 @@ describe('M2 CLI real-process E2E: worker & tool commands', () => {
     const db3 = openHubDatabase({ userHome: fakeHome });
     try {
       const now = new Date().toISOString();
-      projDbCancel.exec('pragma foreign_keys = off');
       projDbCancel
         .prepare(`insert into demands (id, title, body, created_at) values ('dem_cc', 'cc', 'cc', ?)`)
         .run(now);

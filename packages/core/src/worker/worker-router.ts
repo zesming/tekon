@@ -11,8 +11,12 @@ export interface WorkerRouteRequest {
   targetOs?: string;
   /** Optional executor/driver required (`claude-code`, `codex`, `agy`, `mock`). */
   driver?: string;
-  /** Optional preferred worker labels. */
+  /** Optional preferred worker labels (soft scoring in `prefer` mode). */
   preferredLabels?: string[];
+  /** Hard required worker labels (`pin` mode) — matched strictly against `worker.capabilities.labels`. */
+  requiredLabels?: string[];
+  /** Require `execution_token_v1` in `worker.capabilities.protocolFeatures` (M4-G4 engine/new tasks). */
+  requireExecutionTokenV1?: boolean;
   /** Whether the node needs write access to a worktree/workspace. */
   requiresWrite?: boolean;
   /** Whether the job requires incremental git bundle writeback (`writeback_v1`). */
@@ -76,49 +80,90 @@ export function isCrossTrustBoundaryWorker(
   return false;
 }
 
-export function workerSatisfiesRequest(
+function normalizeLabel(label: string): string {
+  return label.trim().toLowerCase();
+}
+
+export function workerSatisfiesStaticEligibility(
   db: TekonDatabase,
   worker: HubWorkerRecord,
   req: WorkerRouteRequest,
   nowMs = Date.now(),
-): { ok: boolean; reason?: string } {
+): { ok: boolean; reason?: string; code?: string } {
   if (worker.revokedAt || worker.status !== 'online') {
-    return { ok: false, reason: `Worker '${worker.name}' 状态为 ${worker.status}` };
+    return {
+      ok: false,
+      code: 'WORKER_OFFLINE',
+      reason: `Worker '${worker.name}' 状态为 ${worker.status}`,
+    };
   }
   if (Date.parse(worker.leaseExpiresAt) <= nowMs) {
-    return { ok: false, reason: `Worker '${worker.name}' 心跳租约已过期` };
-  }
-  if (worker.activeJobs >= worker.maxConcurrency) {
-    return { ok: false, reason: `Worker '${worker.name}' 已满载 (${worker.activeJobs}/${worker.maxConcurrency})` };
+    return {
+      ok: false,
+      code: 'WORKER_OFFLINE',
+      reason: `Worker '${worker.name}' 心跳租约已过期`,
+    };
   }
   if (!workerCanAccessProject(db, worker, req.projectId)) {
-    return { ok: false, reason: `Worker '${worker.name}' 未被授权访问项目 ${req.projectId}` };
+    return {
+      ok: false,
+      code: 'NO_MATCHING_WORKER',
+      reason: `Worker '${worker.name}' 未被授权访问项目 ${req.projectId}`,
+    };
   }
   if (req.requiresWrite && worker.policySummary.readOnly) {
-    return { ok: false, reason: `Worker '${worker.name}' 本地策略为只读模式，拒绝写任务` };
+    return {
+      ok: false,
+      code: 'CAPABILITY_OR_LABEL_MISMATCH',
+      reason: `Worker '${worker.name}' 本地策略为只读模式，拒绝写任务`,
+    };
   }
   if (req.targetOs && worker.os.toLowerCase() !== req.targetOs.toLowerCase()) {
-    return { ok: false, reason: `Worker '${worker.name}' 系统为 ${worker.os}，不匹配 ${req.targetOs}` };
+    return {
+      ok: false,
+      code: 'CAPABILITY_OR_LABEL_MISMATCH',
+      reason: `Worker '${worker.name}' 系统为 ${worker.os}，不匹配 ${req.targetOs}`,
+    };
   }
   // P1-07: Empty `allowedExecutors` means DENY ALL (never allow all!).
   if (worker.policySummary.allowedExecutors.length === 0) {
-    return { ok: false, reason: `Worker '${worker.name}' 本地策略未允许任何执行器` };
+    return {
+      ok: false,
+      code: 'CAPABILITY_OR_LABEL_MISMATCH',
+      reason: `Worker '${worker.name}' 本地策略未允许任何执行器`,
+    };
   }
   if (req.driver) {
     const allowedByPolicy = worker.policySummary.allowedExecutors.includes(req.driver);
     const hasExecutor =
       worker.capabilities.executors.includes(req.driver) || req.driver === 'mock';
     if (!allowedByPolicy || !hasExecutor) {
-      return { ok: false, reason: `Worker '${worker.name}' 不具备执行器 ${req.driver}` };
+      return {
+        ok: false,
+        code: 'CAPABILITY_OR_LABEL_MISMATCH',
+        reason: `Worker '${worker.name}' 不具备执行器 ${req.driver}`,
+      };
     }
     if (worker.capabilities.executorAuth?.[req.driver] === 'unauthenticated') {
-      return { ok: false, reason: `Worker '${worker.name}' 的执行器 ${req.driver} 未登录` };
+      return {
+        ok: false,
+        code: 'CAPABILITY_OR_LABEL_MISMATCH',
+        reason: `Worker '${worker.name}' 的执行器 ${req.driver} 未登录`,
+      };
     }
   }
   const features = worker.capabilities.protocolFeatures ?? [];
+  if (req.requireExecutionTokenV1 !== false && !features.includes('execution_token_v1')) {
+    return {
+      ok: false,
+      code: 'CAPABILITY_OR_LABEL_MISMATCH',
+      reason: `Worker '${worker.name}' 不支持执行令牌协议 (execution_token_v1)`,
+    };
+  }
   if (req.writebackRequired && !features.includes('writeback_v1')) {
     return {
       ok: false,
+      code: 'CAPABILITY_OR_LABEL_MISMATCH',
       reason: `Worker '${worker.name}' 不支持代码增量回写协议 (writeback_v1)`,
     };
   }
@@ -128,8 +173,25 @@ export function workerSatisfiesRequest(
   ) {
     return {
       ok: false,
+      code: 'CAPABILITY_OR_LABEL_MISMATCH',
       reason: `Worker '${worker.name}' 不支持实时进度上报协议 (progress_v1)`,
     };
+  }
+  const requiredLabels = (req.requiredLabels ?? [])
+    .map(normalizeLabel)
+    .filter((l) => l.length > 0);
+  if (requiredLabels.length > 0) {
+    // Strictly match against `worker.capabilities.labels` only (never mix with capabilities/tools!)
+    const workerLabels = new Set((worker.capabilities.labels ?? []).map(normalizeLabel));
+    for (const lbl of requiredLabels) {
+      if (!workerLabels.has(lbl)) {
+        return {
+          ok: false,
+          code: 'CAPABILITY_OR_LABEL_MISMATCH',
+          reason: `Worker '${worker.name}' 缺少必需标签 '${lbl}'`,
+        };
+      }
+    }
   }
   const required = req.requiresCapabilities ?? [];
   if (required.length > 0) {
@@ -142,9 +204,33 @@ export function workerSatisfiesRequest(
     ]);
     for (const cap of required) {
       if (!advertised.has(cap)) {
-        return { ok: false, reason: `Worker '${worker.name}' 缺少所需能力 '${cap}'` };
+        return {
+          ok: false,
+          code: 'CAPABILITY_OR_LABEL_MISMATCH',
+          reason: `Worker '${worker.name}' 缺少所需能力 '${cap}'`,
+        };
       }
     }
+  }
+  return { ok: true };
+}
+
+export function workerSatisfiesRequest(
+  db: TekonDatabase,
+  worker: HubWorkerRecord,
+  req: WorkerRouteRequest,
+  nowMs = Date.now(),
+): { ok: boolean; reason?: string; code?: string } {
+  const staticCheck = workerSatisfiesStaticEligibility(db, worker, req, nowMs);
+  if (!staticCheck.ok) {
+    return staticCheck;
+  }
+  if (worker.activeJobs >= worker.maxConcurrency) {
+    return {
+      ok: false,
+      code: 'WORKER_AT_CAPACITY',
+      reason: `Worker '${worker.name}' 已满载 (${worker.activeJobs}/${worker.maxConcurrency})`,
+    };
   }
   return { ok: true };
 }
@@ -214,10 +300,12 @@ export function routeToWorker(
     };
   }
 
-  const prefLabels = new Set(req.preferredLabels ?? []);
+  const prefLabels = new Set(
+    (req.preferredLabels ?? []).map(normalizeLabel).filter((l) => l.length > 0),
+  );
   eligible.sort((a, b) => {
-    const aLabelHits = a.capabilities.labels.filter((l) => prefLabels.has(l)).length;
-    const bLabelHits = b.capabilities.labels.filter((l) => prefLabels.has(l)).length;
+    const aLabelHits = a.capabilities.labels.filter((l) => prefLabels.has(normalizeLabel(l))).length;
+    const bLabelHits = b.capabilities.labels.filter((l) => prefLabels.has(normalizeLabel(l))).length;
     if (aLabelHits !== bLabelHits) return bLabelHits - aLabelHits;
     const aLoad = a.activeJobs / Math.max(1, a.maxConcurrency);
     const bLoad = b.activeJobs / Math.max(1, b.maxConcurrency);

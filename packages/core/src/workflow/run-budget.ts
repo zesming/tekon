@@ -1,16 +1,19 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 
 import { appendAuditEventTxn } from '../audit/logger.js';
 import type { TekonDatabase } from '../db/connection.js';
+import { parseJsonObjectStrict } from '../db/json-strict.js';
+import { buildCanonicalExecAttemptKeys } from '../hub/outbox-collision.js';
 import { lookupModelPrice } from '../runtime/model-pricing.js';
 import {
   SESSION_EVENT_SCHEMA_VERSION,
   sessionEventSchema,
   type SessionEvent,
 } from '../types/session-contract.js';
+import { TekonDomainError } from './errors.js';
 
-function estimateCostUsdFromPricing(
+export function estimateCostUsdFromPricing(
   driver: string,
   model: string,
   inputTokens: number,
@@ -99,15 +102,277 @@ export interface RunBudgetSnapshot {
   limits: RunBudgetLimits | null;
   usage: RunBudgetUsage;
   trip: RunBudgetTripRecord | null;
+  budgetFactVersion?: number;
+  budgetStopGeneration?: number;
+  budgetStopActive?: boolean;
+  acknowledgedUnknownTokensMaxRowid?: number;
+  acknowledgedUnknownCostMaxRowid?: number;
 }
 
-export type RunBudgetEventSource =
-  | 'local_invocation'
-  | 'failover'
-  | 'planning'
-  | 'followup'
-  | 'worker_job'
-  | 'worker_reassign';
+export const LOCAL_BUDGET_EVENT_SOURCES = [
+  'local_invocation',
+  'failover',
+  'planning',
+  'followup',
+] as const;
+
+export const WORKER_BUDGET_EVENT_SOURCES = [
+  'worker_job',
+  'worker_reassign',
+  'worker_usage_adjustment',
+] as const;
+
+export type LocalBudgetEventSource = (typeof LOCAL_BUDGET_EVENT_SOURCES)[number];
+export type WorkerBudgetEventSource = (typeof WORKER_BUDGET_EVENT_SOURCES)[number];
+
+export type RunBudgetEventSource = LocalBudgetEventSource | WorkerBudgetEventSource;
+
+export function isLocalBudgetEventSource(source: string): source is LocalBudgetEventSource {
+  return (LOCAL_BUDGET_EVENT_SOURCES as readonly string[]).includes(source);
+}
+
+export function isWorkerBudgetEventSource(source: string): source is WorkerBudgetEventSource {
+  return (WORKER_BUDGET_EVENT_SOURCES as readonly string[]).includes(source);
+}
+
+export type BudgetNotificationSourceKind =
+  | 'reserve_reject'
+  | 'settlement_event'
+  | 'limit_update'
+  | 'deferred_trip'
+  | 'legacy_v12';
+
+export interface FrozenTripNotification {
+  id: string;
+  runId: string;
+  decisionVersion: number;
+  trip: RunBudgetTripRecord;
+  sourceKind: BudgetNotificationSourceKind;
+  sourceId: string | null;
+  factDigestSha256: string | null;
+}
+
+export type TripNotificationResult =
+  | { kind: 'none' }
+  | { kind: 'present'; notification: FrozenTripNotification; deliveredAt: string | null }
+  | {
+      kind: 'unavailable';
+      notificationId: string | null;
+      reason:
+        | 'PROJECT_NOTIFICATION_ROW_MISSING'
+        | 'PROJECT_NOTIFICATION_CORRUPT'
+        | 'NOTIFICATION_LINK_MISMATCH';
+      candidateNotificationIds?: string[];
+      conflictDetail?: {
+        targetRunId: string;
+        targetSourceKind: string;
+        targetSourceId: string | null;
+      };
+    };
+
+function canonicalJsonValue(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonicalJsonValue);
+  if (v && typeof v === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(v as Record<string, unknown>).sort()) {
+      const val = (v as Record<string, unknown>)[key];
+      if (val !== undefined) out[key] = canonicalJsonValue(val);
+    }
+    return out;
+  }
+  return v;
+}
+
+export function computeBudgetNotificationDigest(input: {
+  notificationId: string;
+  runId: string;
+  decisionVersion: number;
+  trip: RunBudgetTripRecord;
+  sourceKind: BudgetNotificationSourceKind;
+  sourceId: string | null;
+}): string {
+  return createHash('sha256')
+    .update(JSON.stringify(canonicalJsonValue(input)))
+    .digest('hex');
+}
+
+const VALID_BUDGET_DIMENSIONS: ReadonlySet<string> = new Set([
+  'maxTokens',
+  'maxCostUsd',
+  'maxAttempts',
+  'maxReassignments',
+  'maxParallelFanout',
+]);
+
+export function parseValidRunBudgetTripRecord(raw: unknown): RunBudgetTripRecord | null {
+  if (typeof raw !== 'string') return null;
+  const parsed = parseJsonObjectStrict(raw);
+  if (!parsed.ok) return null;
+  const obj = parsed.value;
+  if (
+    typeof obj.dimension !== 'string' ||
+    !VALID_BUDGET_DIMENSIONS.has(obj.dimension) ||
+    typeof obj.reason !== 'string' ||
+    !obj.reason.trim() ||
+    typeof obj.limit !== 'number' ||
+    !Number.isFinite(obj.limit) ||
+    typeof obj.current !== 'number' ||
+    !Number.isFinite(obj.current) ||
+    typeof obj.projected !== 'number' ||
+    !Number.isFinite(obj.projected) ||
+    typeof obj.trippedAt !== 'string' ||
+    !obj.trippedAt.trim()
+  ) {
+    return null;
+  }
+  return obj as unknown as RunBudgetTripRecord;
+}
+
+export interface RunBudgetEventRowLite {
+  rowid: number;
+  idempotency_key: string;
+  run_id: string;
+  source: string;
+  attempt_units: number;
+  reassignment_units: number;
+  tokens: number;
+  cost_usd: number;
+  cost_known: number;
+  tokens_known: number;
+  identity_json: string | null;
+  reservation_id: string | null;
+  reservation_origin_version: number;
+  corrupt_identity_reason: string | null;
+  resolved_unknown_tokens: number;
+  resolved_unknown_cost: number;
+  reserved_driver: string | null;
+  reserved_model: string | null;
+  trip_notification_id: string | null;
+  created_at: string;
+}
+
+export function isValidAdjustmentDimension(
+  ev: Pick<
+    RunBudgetEventRowLite,
+    'idempotency_key' | 'resolved_unknown_tokens' | 'resolved_unknown_cost'
+  >,
+  tokensAdjKey: string,
+  costAdjKey: string,
+): boolean {
+  const rt = Number(ev.resolved_unknown_tokens);
+  const rc = Number(ev.resolved_unknown_cost);
+  return (
+    (ev.idempotency_key === tokensAdjKey && rt === 1 && rc === 0) ||
+    (ev.idempotency_key === costAdjKey && rt === 0 && rc === 1)
+  );
+}
+
+/**
+ * Shared attempt-scoped adjustment event reader.
+ * Constructs canonical string keys in TypeScript and binds them via `?` parameters
+ * (NEVER using SQL `||` numeric concatenation which turns JS numbers into `2.0`).
+ */
+export function readAttemptAdjustmentEvents(
+  db: TekonDatabase,
+  jobId: string,
+  attempt: number,
+): RunBudgetEventRowLite[] {
+  const keys = buildCanonicalExecAttemptKeys(jobId, attempt);
+  return db
+    .prepare(
+      `select rowid, idempotency_key, run_id, source, attempt_units, reassignment_units,
+              tokens, cost_usd, cost_known, tokens_known, identity_json,
+              reservation_id, reservation_origin_version, corrupt_identity_reason,
+              resolved_unknown_tokens, resolved_unknown_cost,
+              reserved_driver, reserved_model, trip_notification_id, created_at
+       from run_budget_events
+       where idempotency_key in (?, ?)`,
+    )
+    .all(keys.tokensAdjKey, keys.costAdjKey) as RunBudgetEventRowLite[];
+}
+
+export function queryUnresolvedUnknownEvents(
+  db: TekonDatabase,
+  runId: string,
+): {
+  unresolvedUnknownTokens: Array<{ rowid: number; idempotencyKey: string }>;
+  unresolvedUnknownCost: Array<{ rowid: number; idempotencyKey: string }>;
+  maxUnknownTokensRowid: number;
+  maxUnknownCostRowid: number;
+} {
+  const rows = db
+    .prepare(
+      `select rowid, idempotency_key, source, tokens_known, cost_known,
+              identity_json, resolved_unknown_tokens, resolved_unknown_cost
+       from run_budget_events
+       where run_id = ?
+       order by rowid asc`,
+    )
+    .all(runId) as Array<{
+    rowid: number;
+    idempotency_key: string;
+    source: string;
+    tokens_known: number;
+    cost_known: number;
+    identity_json: string | null;
+    resolved_unknown_tokens: number;
+    resolved_unknown_cost: number;
+  }>;
+
+  const resolvedTokensBases = new Set<string>();
+  const resolvedCostBases = new Set<string>();
+  for (const r of rows) {
+    if (r.source !== 'worker_usage_adjustment') continue;
+    const parsed = parseJsonObjectStrict(r.identity_json);
+    if (!parsed.ok) continue;
+    const jobId = parsed.value.workerJobId;
+    const attempt = parsed.value.workerAttempt;
+    const baseKey = parsed.value.baseIdempotencyKey;
+    if (
+      typeof jobId !== 'string' ||
+      !jobId ||
+      typeof attempt !== 'number' ||
+      !Number.isSafeInteger(attempt) ||
+      attempt < 1 ||
+      typeof baseKey !== 'string'
+    ) {
+      continue;
+    }
+    const keys = buildCanonicalExecAttemptKeys(jobId, attempt);
+    if (baseKey !== keys.execKey) continue;
+    if (!isValidAdjustmentDimension(r, keys.tokensAdjKey, keys.costAdjKey)) continue;
+    if (Number(r.resolved_unknown_tokens) === 1 && Number(r.resolved_unknown_cost) === 0) {
+      resolvedTokensBases.add(baseKey);
+    } else if (Number(r.resolved_unknown_tokens) === 0 && Number(r.resolved_unknown_cost) === 1) {
+      resolvedCostBases.add(baseKey);
+    }
+  }
+
+  const unresolvedUnknownTokens: Array<{ rowid: number; idempotencyKey: string }> = [];
+  const unresolvedUnknownCost: Array<{ rowid: number; idempotencyKey: string }> = [];
+  let maxUnknownTokensRowid = 0;
+  let maxUnknownCostRowid = 0;
+
+  for (const r of rows) {
+    if (r.source === 'worker_usage_adjustment') continue;
+    const rid = Number(r.rowid);
+    if (Number(r.tokens_known) === 0 && !resolvedTokensBases.has(r.idempotency_key)) {
+      unresolvedUnknownTokens.push({ rowid: rid, idempotencyKey: r.idempotency_key });
+      if (rid > maxUnknownTokensRowid) maxUnknownTokensRowid = rid;
+    }
+    if (Number(r.cost_known) === 0 && !resolvedCostBases.has(r.idempotency_key)) {
+      unresolvedUnknownCost.push({ rowid: rid, idempotencyKey: r.idempotency_key });
+      if (rid > maxUnknownCostRowid) maxUnknownCostRowid = rid;
+    }
+  }
+
+  return {
+    unresolvedUnknownTokens,
+    unresolvedUnknownCost,
+    maxUnknownTokensRowid,
+    maxUnknownCostRowid,
+  };
+}
 
 export type RunBudgetReservationKind =
   | 'local_invocation'
@@ -166,9 +431,7 @@ export function readRunBudgetUsage(db: TekonDatabase, runId: string): RunBudgetU
          coalesce(sum(tokens), 0) as tokens,
          coalesce(sum(cost_usd), 0) as cost_usd,
          coalesce(sum(attempt_units), 0) as attempts,
-         coalesce(sum(reassignment_units), 0) as reassignments,
-         coalesce(sum(case when tokens_known = 0 then 1 else 0 end), 0) as unknown_tokens_count,
-         coalesce(sum(case when cost_known = 0 then 1 else 0 end), 0) as unknown_cost_count
+         coalesce(sum(reassignment_units), 0) as reassignments
        from run_budget_events
        where run_id = ?`,
     )
@@ -177,9 +440,8 @@ export function readRunBudgetUsage(db: TekonDatabase, runId: string): RunBudgetU
     cost_usd: number;
     attempts: number;
     reassignments: number;
-    unknown_tokens_count: number;
-    unknown_cost_count: number;
   };
+  const unresolved = queryUnresolvedUnknownEvents(db, runId);
   const res = db
     .prepare(
       `select
@@ -209,8 +471,8 @@ export function readRunBudgetUsage(db: TekonDatabase, runId: string): RunBudgetU
     reservedCostUsd: Number(res?.reserved_cost_usd ?? 0),
     reservedAttempts: Number(res?.reserved_attempts ?? 0),
     reservedReassignments: Number(res?.reserved_reassignments ?? 0),
-    unknownTokensCount: Number(ev?.unknown_tokens_count ?? 0),
-    unknownCostCount: Number(ev?.unknown_cost_count ?? 0),
+    unknownTokensCount: unresolved.unresolvedUnknownTokens.length,
+    unknownCostCount: unresolved.unresolvedUnknownCost.length,
   };
 }
 
@@ -218,19 +480,38 @@ export function getRunBudgetSnapshot(
   db: TekonDatabase,
   runId: string,
 ): RunBudgetSnapshot | null {
-  const row = db
-    .prepare(
-      'select budget_json, budget_trip_json from workflow_instances where id = ?',
-    )
-    .get(runId) as
-    | { budget_json: string | null; budget_trip_json: string | null }
-    | undefined;
-  if (!row) return null;
-  return {
-    limits: parseRunBudgetLimits(row.budget_json),
-    usage: readRunBudgetUsage(db, runId),
-    trip: parseRunBudgetTrip(row.budget_trip_json),
+  const readSnap = (): RunBudgetSnapshot | null => {
+    const row = db
+      .prepare(
+        `select budget_json, budget_trip_json,
+                budget_fact_version, budget_stop_generation, budget_stop_active,
+                acknowledged_unknown_tokens_max_rowid, acknowledged_unknown_cost_max_rowid
+         from workflow_instances where id = ?`,
+      )
+      .get(runId) as
+      | {
+          budget_json: string | null;
+          budget_trip_json: string | null;
+          budget_fact_version: number | null;
+          budget_stop_generation: number | null;
+          budget_stop_active: number | null;
+          acknowledged_unknown_tokens_max_rowid: number | null;
+          acknowledged_unknown_cost_max_rowid: number | null;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      limits: parseRunBudgetLimits(row.budget_json),
+      usage: readRunBudgetUsage(db, runId),
+      trip: parseRunBudgetTrip(row.budget_trip_json),
+      budgetFactVersion: Number(row.budget_fact_version ?? 0),
+      budgetStopGeneration: Number(row.budget_stop_generation ?? 0),
+      budgetStopActive: Number(row.budget_stop_active ?? 0) === 1,
+      acknowledgedUnknownTokensMaxRowid: Number(row.acknowledged_unknown_tokens_max_rowid ?? 0),
+      acknowledgedUnknownCostMaxRowid: Number(row.acknowledged_unknown_cost_max_rowid ?? 0),
+    };
   };
+  return db.inTransaction ? readSnap() : db.transaction(readSnap).deferred();
 }
 
 function isTrustedZeroCostMock(
@@ -240,12 +521,84 @@ function isTrustedZeroCostMock(
   return driver === 'mock' && model === 'mock-default';
 }
 
+export interface CanonicalUsageTokensInput {
+  inputTokens?: unknown;
+  outputTokens?: unknown;
+  cachedTokens?: unknown;
+  cacheWriteTokens?: unknown;
+}
+
+/**
+ * Single authoritative token total calculator shared across base settlement,
+ * stop-ack validation, `pending_base` consumption, adjustment settlement, and
+ * full-history verification. Enforces non-negative safe integers on every field
+ * AND on the cumulative total (preventing IEEE-754 integer overflow!).
+ */
+export function computeCanonicalUsageTokens(
+  driver: string | null | undefined,
+  usage: CanonicalUsageTokensInput | null | undefined,
+): { ok: true; totalInputTokens: number; tokens: number } | { ok: false; reason: string } {
+  if (!usage || typeof usage !== 'object') {
+    return { ok: false, reason: 'USAGE_MISSING' };
+  }
+  const inp = usage.inputTokens;
+  const out = usage.outputTokens;
+  if (
+    typeof inp !== 'number' ||
+    !Number.isSafeInteger(inp) ||
+    inp < 0 ||
+    typeof out !== 'number' ||
+    !Number.isSafeInteger(out) ||
+    out < 0
+  ) {
+    return { ok: false, reason: 'INVALID_INPUT_OR_OUTPUT_TOKENS' };
+  }
+  const cached = usage.cachedTokens;
+  if (
+    cached !== undefined &&
+    cached !== null &&
+    (typeof cached !== 'number' || !Number.isSafeInteger(cached) || cached < 0)
+  ) {
+    return { ok: false, reason: 'INVALID_CACHED_TOKENS' };
+  }
+  const cacheWrite = usage.cacheWriteTokens;
+  if (
+    cacheWrite !== undefined &&
+    cacheWrite !== null &&
+    (typeof cacheWrite !== 'number' || !Number.isSafeInteger(cacheWrite) || cacheWrite < 0)
+  ) {
+    return { ok: false, reason: 'INVALID_CACHE_WRITE_TOKENS' };
+  }
+  let totalInput = inp;
+  if (driver === 'claude-code') {
+    const c1 = typeof cached === 'number' ? cached : 0;
+    const c2 = typeof cacheWrite === 'number' ? cacheWrite : 0;
+    const sum1 = totalInput + c1;
+    if (!Number.isSafeInteger(sum1)) {
+      return { ok: false, reason: 'TOKEN_SUM_OVERFLOW' };
+    }
+    const sum2 = sum1 + c2;
+    if (!Number.isSafeInteger(sum2)) {
+      return { ok: false, reason: 'TOKEN_SUM_OVERFLOW' };
+    }
+    totalInput = sum2;
+  }
+  const total = totalInput + out;
+  if (!Number.isSafeInteger(total)) {
+    return { ok: false, reason: 'TOKEN_SUM_OVERFLOW' };
+  }
+  return { ok: true, totalInputTokens: totalInput, tokens: total };
+}
+
 export function setRunBudgetLimits(
   db: TekonDatabase,
   runId: string,
   limits: RunBudgetLimits | null,
   options?: {
     expectedDecisionVersion?: number;
+    expectedBudgetFactVersion?: number;
+    acknowledgeUnknownTokens?: boolean;
+    acknowledgeUnknownCost?: boolean;
     bumpDecisionVersion?: boolean;
     auditEventType?: string;
   },
@@ -263,7 +616,10 @@ export function setRunBudgetLimits(
     const nowIso = new Date().toISOString();
     const existing = db
       .prepare(
-        'select id, status, pause_reason, budget_json, budget_trip_json, decision_version from workflow_instances where id = ?',
+        `select id, status, pause_reason, budget_json, budget_trip_json, decision_version,
+                budget_fact_version, budget_stop_active,
+                acknowledged_unknown_tokens_max_rowid, acknowledged_unknown_cost_max_rowid
+         from workflow_instances where id = ?`,
       )
       .get(runId) as
       | {
@@ -273,6 +629,10 @@ export function setRunBudgetLimits(
           budget_json: string | null;
           budget_trip_json: string | null;
           decision_version: number;
+          budget_fact_version: number;
+          budget_stop_active: number;
+          acknowledged_unknown_tokens_max_rowid: number;
+          acknowledged_unknown_cost_max_rowid: number;
         }
       | undefined;
     if (!existing) {
@@ -286,11 +646,34 @@ export function setRunBudgetLimits(
         `CHECKPOINT_STALE: 决策版本已变更（期望 ${options.expectedDecisionVersion}，当前 ${existing.decision_version}）。`,
       );
     }
+    if (
+      (options?.acknowledgeUnknownTokens === true || options?.acknowledgeUnknownCost === true) &&
+      options?.expectedBudgetFactVersion === undefined
+    ) {
+      throw new TekonDomainError(
+        'BUDGET_FACT_VERSION_REQUIRED',
+        'BUDGET_FACT_VERSION_REQUIRED: 确认未知消费必须携带页面展示时的 expectedBudgetFactVersion。',
+        409,
+      );
+    }
+    if (
+      options?.expectedBudgetFactVersion !== undefined &&
+      options.expectedBudgetFactVersion !== Number(existing.budget_fact_version ?? 0)
+    ) {
+      throw new TekonDomainError(
+        'BUDGET_FACT_VERSION_STALE',
+        `BUDGET_FACT_VERSION_STALE: 预算事实版本已变更（期望 ${options.expectedBudgetFactVersion}，当前 ${existing.budget_fact_version}）。`,
+        409,
+      );
+    }
     if (options?.bumpDecisionVersion) {
       const upd = db
         .prepare(
           `update workflow_instances
-           set budget_json = ?, decision_version = decision_version + 1, updated_at = ?
+           set budget_json = ?,
+               decision_version = decision_version + 1,
+               budget_fact_version = budget_fact_version + 1,
+               updated_at = ?
            where id = ? and decision_version = ?`,
         )
         .run(
@@ -305,20 +688,26 @@ export function setRunBudgetLimits(
     } else {
       db.prepare(
         `update workflow_instances
-         set budget_json = ?, updated_at = ?
+         set budget_json = ?,
+             budget_fact_version = budget_fact_version + 1,
+             updated_at = ?
          where id = ?`,
       ).run(normalized ? JSON.stringify(normalized) : null, nowIso, runId);
     }
 
+    const unresolved = queryUnresolvedUnknownEvents(db, runId);
+    const prevAckTokensRowid = Number(existing.acknowledged_unknown_tokens_max_rowid ?? 0);
+    const prevAckCostRowid = Number(existing.acknowledged_unknown_cost_max_rowid ?? 0);
+
     // If an approver explicitly updates/adjusts budget after an unknown-consumption trip,
-    // record operator acknowledgment in budget_trip_json (unless new limits are immediately violated).
+    // record operator acknowledgment in budget_trip_json + persistent rowid watermarks
+    // (unless new limits are immediately violated).
     if (normalized) {
       const usage = readRunBudgetUsage(db, runId);
       const effAttempts = usage.attempts + usage.reservedAttempts;
       const effReassign = usage.reassignments + usage.reservedReassignments;
       const effTokens = usage.tokens + usage.reservedTokens;
       const effCost = usage.costUsd + usage.reservedCostUsd;
-      // Check for active unbounded in-flight calls (started before metered budget existed) or unacknowledged unknown history
       const unboundedInFlight = (
         db
           .prepare(
@@ -350,10 +739,6 @@ export function setRunBudgetLimits(
         r === 'PRICING_OR_USAGE_UNKNOWN' ||
         r === 'REMOTE_USAGE_UNKNOWN_AFTER_INTERRUPT' ||
         r === 'UNBOUNDED_CALL_FOR_HARD_BUDGET';
-      // Cross-dimension isolation:
-      // - An unknown trip acknowledges `unknownTokensCount` ONLY if `maxTokens` was ALREADY active before this update!
-      // - An unknown trip acknowledges `unknownCostCount` ONLY if `maxCostUsd` was ALREADY configured before this update!
-      // Enabling EITHER dimension for the first time after a trip on the OTHER dimension NEVER masks unknown history!
       const wasUnknownTokensTrip = Boolean(
         prevTrip &&
           isUnknownReason(prevTrip.reason) &&
@@ -366,8 +751,16 @@ export function setRunBudgetLimits(
           (prevTrip.dimension === 'maxCostUsd' ||
             (prevTrip.dimension === 'maxTokens' && prevLimits?.maxCostUsd !== undefined)),
       );
-      const hasUnackedUnknownTokens = usage.unknownTokensCount > prevAckTokens && !wasUnknownTokensTrip;
-      const hasUnackedUnknownCost = usage.unknownCostCount > prevAckCost && !wasUnknownCostTrip;
+      const unackedUnknownTokens = unresolved.unresolvedUnknownTokens.filter(
+        (u) => u.rowid > prevAckTokensRowid,
+      );
+      const unackedUnknownCost = unresolved.unresolvedUnknownCost.filter(
+        (u) => u.rowid > prevAckCostRowid,
+      );
+      const hasUnackedUnknownTokens =
+        unackedUnknownTokens.length > 0 && !wasUnknownTokensTrip;
+      const hasUnackedUnknownCost =
+        unackedUnknownCost.length > 0 && !wasUnknownCostTrip;
       let violatedTrip: RunBudgetTripRecord | null = null;
       if (normalized.maxAttempts !== undefined && effAttempts > normalized.maxAttempts) {
         violatedTrip = {
@@ -438,47 +831,68 @@ export function setRunBudgetLimits(
         };
       }
       if (violatedTrip) {
-        // Preserve already-acknowledged counters across new trips so prior explicit acknowledgments are not lost,
-        // while NEVER prematurely acknowledging the newly violated dimension!
         const tripToSave: Record<string, unknown> = {
           ...violatedTrip,
           ...(prevAckTokens > 0 ? { acknowledgedUnknownTokensCount: prevAckTokens } : {}),
           ...(prevAckCost > 0 ? { acknowledgedUnknownCostCount: prevAckCost } : {}),
         };
-        const transitioned = persistBudgetTripInTx(
+        const res = persistBudgetTripWithNotificationInTx(
           db,
           runId,
           tripToSave as unknown as RunBudgetTripRecord,
           nowIso,
           {
             skipVersionBump: Boolean(options?.bumpDecisionVersion),
+            sourceKind: 'limit_update',
           },
         );
-        if (!transitioned) {
-          // Run was already paused for `budget_exceeded`: keep latest violated trip metadata
-          // without bumping decision_version or emitting a duplicate budget_trip notification!
-          db.prepare('update workflow_instances set budget_trip_json = ?, updated_at = ? where id = ?').run(
-            JSON.stringify(tripToSave),
-            nowIso,
-            runId,
-          );
+        if (!res.transitioned) {
+          db.prepare(
+            'update workflow_instances set budget_trip_json = ?, updated_at = ? where id = ?',
+          ).run(JSON.stringify(tripToSave), nowIso, runId);
         }
       } else if (prevTrip) {
-        const nextAckTokens = wasUnknownTokensTrip ? usage.unknownTokensCount : prevAckTokens;
-        const nextAckCost = wasUnknownCostTrip ? usage.unknownCostCount : prevAckCost;
-        db.prepare('update workflow_instances set budget_trip_json = ? where id = ?').run(
+        // Explicit per-dimension acknowledgment ONLY — never implicitly acknowledge unknown consumption (closes A-MF-20 / C-MF-16!)
+        const shouldAckTokens = options?.acknowledgeUnknownTokens === true;
+        const shouldAckCost = options?.acknowledgeUnknownCost === true;
+        const nextAckTokens = shouldAckTokens ? usage.unknownTokensCount : prevAckTokens;
+        const nextAckCost = shouldAckCost ? usage.unknownCostCount : prevAckCost;
+        const nextAckTokensRowid = shouldAckTokens
+          ? Math.max(prevAckTokensRowid, unresolved.maxUnknownTokensRowid)
+          : prevAckTokensRowid;
+        const nextAckCostRowid = shouldAckCost
+          ? Math.max(prevAckCostRowid, unresolved.maxUnknownCostRowid)
+          : prevAckCostRowid;
+        const ackedAny =
+          shouldAckTokens || shouldAckCost || (!wasUnknownTokensTrip && !wasUnknownCostTrip);
+        db.prepare(
+          `update workflow_instances
+           set budget_trip_json = ?,
+               acknowledged_unknown_tokens_max_rowid = ?,
+               acknowledged_unknown_cost_max_rowid = ?
+           where id = ?`,
+        ).run(
           JSON.stringify({
             ...prevTrip,
-            operatorAcknowledgedAt: nowIso,
+            ...(ackedAny ? { operatorAcknowledgedAt: nowIso } : {}),
             ...(nextAckTokens > 0 ? { acknowledgedUnknownTokensCount: nextAckTokens } : {}),
             ...(nextAckCost > 0 ? { acknowledgedUnknownCostCount: nextAckCost } : {}),
           }),
+          nextAckTokensRowid,
+          nextAckCostRowid,
           runId,
         );
       }
     } else {
-      // Budget explicitly cleared to null: clear stale trip metadata if paused for budget
-      db.prepare('update workflow_instances set budget_trip_json = null where id = ?').run(runId);
+      // Budget explicitly cleared to null:
+      // Clear stale trip metadata while PRESERVING existing unknown rowid watermarks
+      // (clearing limits NEVER silently acknowledges unknown consumption for future limits!)
+      // and PRESERVING `budget_stop_active` until explicit resume!
+      db.prepare(
+        `update workflow_instances
+         set budget_trip_json = null
+         where id = ?`,
+      ).run(runId);
     }
     const finalSnap = getRunBudgetSnapshot(db, runId)!;
     if (options?.auditEventType) {
@@ -506,6 +920,9 @@ export interface ReserveRunBudgetInput {
   workerJobId?: string | null;
   workerAttempt?: number | null;
   invocationId?: string | null;
+  localExecLeaseId?: string | null;
+  /** Server-controlled origin marker required when passing explicit `reservationId` if DB has corrupt legacy budget rows. */
+  serverControlledReservationOrigin?: 'local_uuid' | 'hub_v6_attempt' | 'hub_v6_reassign';
   attemptUnits?: number;
   reassignmentUnits?: number;
   fanoutSlots?: number;
@@ -520,21 +937,93 @@ export interface ReserveRunBudgetInput {
 
 export type ReserveRunBudgetResult =
   | { allowed: true; reservationId: string | null; usage: RunBudgetUsage }
-  | { allowed: false; trip: RunBudgetTripRecord; usage: RunBudgetUsage; newlyTripped: boolean };
+  | {
+      allowed: false;
+      trip: RunBudgetTripRecord;
+      usage: RunBudgetUsage;
+      newlyTripped: boolean;
+      tripNotification?: FrozenTripNotification | null;
+    };
 
-export function persistBudgetTripInTx(
+export function persistBudgetTripWithNotificationInTx(
   db: TekonDatabase,
   runId: string,
   trip: RunBudgetTripRecord,
   nowIso: string,
-  options?: { skipVersionBump?: boolean },
-): boolean {
+  options?: {
+    skipVersionBump?: boolean;
+    sourceKind?: BudgetNotificationSourceKind;
+    sourceId?: string | null;
+    allowDeferredOnFailed?: boolean;
+  },
+): { transitioned: boolean; notification: FrozenTripNotification | null } {
+  const sourceKind: BudgetNotificationSourceKind = options?.sourceKind ?? 'reserve_reject';
+  const sourceId = options?.sourceId ?? null;
+
+  const wf = db
+    .prepare(
+      `select status, pause_reason, decision_version, budget_stop_active
+       from workflow_instances where id = ?`,
+    )
+    .get(runId) as
+    | {
+        status: string;
+        pause_reason: string | null;
+        decision_version: number;
+        budget_stop_active: number;
+      }
+    | undefined;
+  if (!wf) {
+    return { transitioned: false, notification: null };
+  }
+
+  // Handle `failed` Run persistence without overwriting terminal `failed` status (T12)
+  if (wf.status === 'failed' && options?.allowDeferredOnFailed !== false) {
+    const alreadyStopped = Number(wf.budget_stop_active ?? 0) === 1;
+    if (alreadyStopped) {
+      return { transitioned: false, notification: null };
+    }
+    db.prepare(
+      `update workflow_instances
+       set budget_trip_json = ?,
+           budget_stop_generation = budget_stop_generation + 1,
+           budget_stop_active = 1,
+           budget_stop_requested_at = coalesce(budget_stop_requested_at, ?),
+           freeze_epoch = case when queue_freeze_since_at is null then freeze_epoch + 1 else freeze_epoch end,
+           queue_freeze_since_at = coalesce(queue_freeze_since_at, ?),
+           budget_fact_version = budget_fact_version + 1,
+           ${options?.skipVersionBump ? '' : 'decision_version = decision_version + 1,'}
+           updated_at = ?
+       where id = ? and status = 'failed' and budget_stop_active = 0`,
+    ).run(JSON.stringify(trip), nowIso, nowIso, nowIso, runId);
+    const verRow = db
+      .prepare('select decision_version from workflow_instances where id = ?')
+      .get(runId) as { decision_version: number } | undefined;
+    const decVer = Number(verRow?.decision_version ?? 0);
+    const notif = insertFrozenBudgetNotificationInTx(db, {
+      runId,
+      decisionVersion: decVer,
+      trip,
+      sourceKind: sourceKind === 'reserve_reject' ? 'deferred_trip' : sourceKind,
+      sourceId,
+      nowIso,
+    });
+    appendTripAuditInTx(db, runId, trip, nowIso);
+    return { transitioned: true, notification: notif };
+  }
+
   const upd = db
     .prepare(
       `update workflow_instances
        set status = 'paused',
            pause_reason = 'budget_exceeded',
            budget_trip_json = ?,
+           budget_stop_generation = case when budget_stop_active = 0 then budget_stop_generation + 1 else budget_stop_generation end,
+           budget_stop_active = 1,
+           budget_stop_requested_at = coalesce(budget_stop_requested_at, ?),
+           freeze_epoch = case when queue_freeze_since_at is null then freeze_epoch + 1 else freeze_epoch end,
+           queue_freeze_since_at = coalesce(queue_freeze_since_at, ?),
+           budget_fact_version = budget_fact_version + 1,
            ${options?.skipVersionBump ? '' : 'decision_version = decision_version + 1,'}
            paused_at = coalesce(paused_at, ?),
            updated_at = ?
@@ -542,31 +1031,154 @@ export function persistBudgetTripInTx(
          and status not in ('passed', 'failed', 'cancelled')
          and not (status = 'paused' and coalesce(pause_reason, '') = 'budget_exceeded')`,
     )
-    .run(JSON.stringify(trip), nowIso, nowIso, runId);
+    .run(JSON.stringify(trip), nowIso, nowIso, nowIso, nowIso, runId);
 
   if (upd.changes !== 1) {
-    return false;
+    return { transitioned: false, notification: null };
   }
 
-  // Persist a durable project-DB notification fact inside the SAME IMMEDIATE transaction as the
-  // budget trip (keyed by runId + decision_version) so crashes before Hub confirms NEVER lose notifications!
+  const verRow = db
+    .prepare('select decision_version from workflow_instances where id = ?')
+    .get(runId) as { decision_version: number } | undefined;
+  const decVer = Number(verRow?.decision_version ?? 0);
+  const notif = insertFrozenBudgetNotificationInTx(db, {
+    runId,
+    decisionVersion: decVer,
+    trip,
+    sourceKind,
+    sourceId,
+    nowIso,
+  });
+  appendTripAuditInTx(db, runId, trip, nowIso);
+  return { transitioned: true, notification: notif };
+}
+
+/**
+ * Deferred budget trip persistence: preserves a higher-priority status/pause_reason (e.g.
+ * active Git intent / `failed` / `confirm_checkpoint`) while durably recording `budget_trip_json`,
+ * incrementing `budget_stop_generation`, setting `budget_stop_active = 1`, and emitting a
+ * non-reusable `run_budget_notifications` row.
+ */
+export function persistDeferredBudgetTripInTx(
+  db: TekonDatabase,
+  runId: string,
+  trip: RunBudgetTripRecord,
+  nowIso: string,
+  options?: { sourceKind?: BudgetNotificationSourceKind; sourceId?: string | null },
+): { transitioned: boolean; notification: FrozenTripNotification | null } {
+  const wf = db
+    .prepare(
+      `select status, budget_stop_active, decision_version
+       from workflow_instances where id = ?`,
+    )
+    .get(runId) as
+    | { status: string; budget_stop_active: number; decision_version: number }
+    | undefined;
+  if (!wf || wf.status === 'cancelled' || wf.status === 'passed') {
+    return { transitioned: false, notification: null };
+  }
+  const alreadyStopped = Number(wf.budget_stop_active ?? 0) === 1;
+  if (alreadyStopped) {
+    db.prepare(
+      `update workflow_instances
+       set budget_trip_json = ?,
+           freeze_epoch = case when queue_freeze_since_at is null then freeze_epoch + 1 else freeze_epoch end,
+           queue_freeze_since_at = coalesce(queue_freeze_since_at, ?),
+           budget_fact_version = budget_fact_version + 1,
+           updated_at = ?
+       where id = ?`,
+    ).run(JSON.stringify(trip), nowIso, nowIso, runId);
+    return { transitioned: false, notification: null };
+  }
+  db.prepare(
+    `update workflow_instances
+     set budget_trip_json = ?,
+         budget_stop_generation = budget_stop_generation + 1,
+         budget_stop_active = 1,
+         budget_stop_requested_at = coalesce(budget_stop_requested_at, ?),
+         freeze_epoch = case when queue_freeze_since_at is null then freeze_epoch + 1 else freeze_epoch end,
+         queue_freeze_since_at = coalesce(queue_freeze_since_at, ?),
+         budget_fact_version = budget_fact_version + 1,
+         decision_version = decision_version + 1,
+         updated_at = ?
+     where id = ? and budget_stop_active = 0`,
+  ).run(JSON.stringify(trip), nowIso, nowIso, nowIso, runId);
+  const verRow = db
+    .prepare('select decision_version from workflow_instances where id = ?')
+    .get(runId) as { decision_version: number } | undefined;
+  const decVer = Number(verRow?.decision_version ?? 0);
+  const notif = insertFrozenBudgetNotificationInTx(db, {
+    runId,
+    decisionVersion: decVer,
+    trip,
+    sourceKind: options?.sourceKind ?? 'deferred_trip',
+    sourceId: options?.sourceId ?? null,
+    nowIso,
+  });
+  appendTripAuditInTx(db, runId, trip, nowIso);
+  return { transitioned: true, notification: notif };
+}
+
+function insertFrozenBudgetNotificationInTx(
+  db: TekonDatabase,
+  input: {
+    runId: string;
+    decisionVersion: number;
+    trip: RunBudgetTripRecord;
+    sourceKind: BudgetNotificationSourceKind;
+    sourceId: string | null;
+    nowIso: string;
+  },
+): FrozenTripNotification | null {
   const hasNotifTable = db
     .prepare("select 1 from sqlite_master where type = 'table' and name = 'run_budget_notifications'")
     .get();
-  if (hasNotifTable) {
-    const verRow = db
-      .prepare('select decision_version from workflow_instances where id = ?')
-      .get(runId) as { decision_version: number } | undefined;
-    const decVer = Number(verRow?.decision_version ?? 0);
-    const notifId = `budget_trip:${runId}:v${decVer}`;
-    db.prepare(
-      `insert or ignore into run_budget_notifications (
-         id, run_id, decision_version, trip_json, created_at, updated_at
-       ) values (?, ?, ?, ?, ?, ?)`,
-    ).run(notifId, runId, decVer, JSON.stringify(trip), nowIso, nowIso);
-  }
+  if (!hasNotifTable) return null;
 
-  // Record standard hash-chained audit_events row via appendAuditEventTxn ONLY when state actually transitioned!
+  // Non-reusable random notification ID decoupled from `decision_version` (strict INSERT, no INSERT OR IGNORE!)
+  const notifId = `budget_trip_${randomUUID()}`;
+  const digest = computeBudgetNotificationDigest({
+    notificationId: notifId,
+    runId: input.runId,
+    decisionVersion: input.decisionVersion,
+    trip: input.trip,
+    sourceKind: input.sourceKind,
+    sourceId: input.sourceId,
+  });
+  db.prepare(
+    `insert into run_budget_notifications (
+       id, run_id, decision_version, trip_json,
+       source_kind, source_id, fact_digest_sha256,
+       created_at, updated_at
+     ) values (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  ).run(
+    notifId,
+    input.runId,
+    input.decisionVersion,
+    JSON.stringify(input.trip),
+    input.sourceKind,
+    input.sourceId,
+    digest,
+    input.nowIso,
+    input.nowIso,
+  );
+  return {
+    id: notifId,
+    runId: input.runId,
+    decisionVersion: input.decisionVersion,
+    trip: input.trip,
+    sourceKind: input.sourceKind,
+    sourceId: input.sourceId,
+    factDigestSha256: digest,
+  };
+}
+
+function appendTripAuditInTx(
+  db: TekonDatabase,
+  runId: string,
+  trip: RunBudgetTripRecord,
+  nowIso: string,
+): void {
   const hasAudit = db
     .prepare("select 1 from sqlite_master where type = 'table' and name = 'audit_events'")
     .get();
@@ -578,7 +1190,20 @@ export function persistBudgetTripInTx(
       createdAt: nowIso,
     });
   }
-  return true;
+}
+
+export function persistBudgetTripInTx(
+  db: TekonDatabase,
+  runId: string,
+  trip: RunBudgetTripRecord,
+  nowIso: string,
+  options?: { skipVersionBump?: boolean },
+): boolean {
+  // Unify with persistDeferredBudgetTripInTx so failed Runs NEVER drop budget stop/freeze facts (closes A-MF-34!)
+  return persistBudgetTripWithNotificationInTx(db, runId, trip, nowIso, {
+    skipVersionBump: options?.skipVersionBump,
+    allowDeferredOnFailed: true,
+  }).transitioned;
 }
 
 export interface PendingBudgetNotificationRecord {
@@ -587,20 +1212,192 @@ export interface PendingBudgetNotificationRecord {
   decisionVersion: number;
   trip: RunBudgetTripRecord;
   sessionEventSeq: number | null;
+  sourceKind?: BudgetNotificationSourceKind;
+  sourceId?: string | null;
+  factDigestSha256?: string | null;
+}
+
+export interface RawProjectBudgetNotificationRow {
+  id: string;
+  run_id: string;
+  decision_version: number;
+  trip_json: string;
+  session_event_seq: number | null;
+  delivered_at: string | null;
+  source_kind: string | null;
+  source_id: string | null;
+  fact_digest_sha256: string | null;
+  corrupt_reason: string | null;
+  link_mismatch_reason: string | null;
+}
+
+export type ProjectBudgetNotificationValidationResult =
+  | {
+      kind: 'valid';
+      notification: FrozenTripNotification;
+      strayReferrers: Array<{ idempotencyKey: string; runId: string }>;
+    }
+  | {
+      kind: 'corrupt';
+      reason: 'PROJECT_NOTIFICATION_CORRUPT';
+      detail: string;
+    }
+  | {
+      kind: 'link_mismatch';
+      reason: 'NOTIFICATION_LINK_MISMATCH';
+      detail: string;
+      notification: FrozenTripNotification;
+    };
+
+/**
+ * Shared self-integrity & settlement-link validator for `run_budget_notifications`.
+ * Strictly separates irreversible row self-corruption (`corrupt_reason`) from recoverable
+ * source-event link mismatch (`link_mismatch_reason`) so a healthy notification is NEVER
+ * poisoned when another event mis-references it or when its source event is temporarily missing.
+ */
+export function validateProjectBudgetNotificationRow(
+  db: TekonDatabase,
+  row: RawProjectBudgetNotificationRow,
+): ProjectBudgetNotificationValidationResult {
+  if (row.corrupt_reason) {
+    return {
+      kind: 'corrupt',
+      reason: 'PROJECT_NOTIFICATION_CORRUPT',
+      detail: row.corrupt_reason,
+    };
+  }
+  const parsedTrip = parseValidRunBudgetTripRecord(row.trip_json);
+  if (!parsedTrip) {
+    return {
+      kind: 'corrupt',
+      reason: 'PROJECT_NOTIFICATION_CORRUPT',
+      detail: 'trip_json is not a valid RunBudgetTripRecord',
+    };
+  }
+  const decVer = Number(row.decision_version);
+  if (!Number.isInteger(decVer) || decVer < 0) {
+    return {
+      kind: 'corrupt',
+      reason: 'PROJECT_NOTIFICATION_CORRUPT',
+      detail: 'decision_version must be a non-negative integer',
+    };
+  }
+  const sourceKind = (row.source_kind ?? 'legacy_v12') as BudgetNotificationSourceKind;
+  const sourceId = row.source_id ?? null;
+
+  if (sourceKind === 'legacy_v12') {
+    const expectedLegacyId = `budget_trip:${row.run_id}:v${decVer}`;
+    if (row.id !== expectedLegacyId) {
+      return {
+        kind: 'corrupt',
+        reason: 'PROJECT_NOTIFICATION_CORRUPT',
+        detail: `legacy_v12 notification id mismatch: ${row.id}`,
+      };
+    }
+  } else {
+    if (!row.fact_digest_sha256) {
+      return {
+        kind: 'corrupt',
+        reason: 'PROJECT_NOTIFICATION_CORRUPT',
+        detail: 'v13 notification missing fact_digest_sha256',
+      };
+    }
+    if (sourceKind === 'settlement_event' && !sourceId) {
+      return {
+        kind: 'corrupt',
+        reason: 'PROJECT_NOTIFICATION_CORRUPT',
+        detail: 'settlement_event notification missing source_id',
+      };
+    }
+    const expectedDigest = computeBudgetNotificationDigest({
+      notificationId: row.id,
+      runId: row.run_id,
+      decisionVersion: decVer,
+      trip: parsedTrip,
+      sourceKind,
+      sourceId,
+    });
+    if (row.fact_digest_sha256 !== expectedDigest) {
+      return {
+        kind: 'corrupt',
+        reason: 'PROJECT_NOTIFICATION_CORRUPT',
+        detail: 'fact_digest_sha256 mismatch',
+      };
+    }
+  }
+
+  const frozen: FrozenTripNotification = {
+    id: row.id,
+    runId: row.run_id,
+    decisionVersion: decVer,
+    trip: parsedTrip,
+    sourceKind,
+    sourceId,
+    factDigestSha256: row.fact_digest_sha256 ?? null,
+  };
+
+  if (sourceKind === 'settlement_event' && sourceId) {
+    const sourceEv = db
+      .prepare(
+        'select idempotency_key, run_id, trip_notification_id from run_budget_events where idempotency_key = ?',
+      )
+      .get(sourceId) as
+      | { idempotency_key: string; run_id: string; trip_notification_id: string | null }
+      | undefined;
+    if (
+      !sourceEv ||
+      sourceEv.run_id !== row.run_id ||
+      sourceEv.trip_notification_id !== row.id
+    ) {
+      return {
+        kind: 'link_mismatch',
+        reason: 'NOTIFICATION_LINK_MISMATCH',
+        detail: !sourceEv
+          ? `source event '${sourceId}' missing`
+          : sourceEv.run_id !== row.run_id
+            ? `source event run_id '${sourceEv.run_id}' != '${row.run_id}'`
+            : `source event trip_notification_id '${sourceEv.trip_notification_id ?? 'null'}' != '${row.id}'`,
+        notification: frozen,
+      };
+    }
+    const strayRows = db
+      .prepare(
+        `select idempotency_key, run_id from run_budget_events
+         where trip_notification_id = ? and idempotency_key != ?`,
+      )
+      .all(row.id, sourceId) as Array<{ idempotency_key: string; run_id: string }>;
+    return {
+      kind: 'valid',
+      notification: frozen,
+      strayReferrers: strayRows.map((s) => ({
+        idempotencyKey: s.idempotency_key,
+        runId: s.run_id,
+      })),
+    };
+  }
+
+  return { kind: 'valid', notification: frozen, strayReferrers: [] };
 }
 
 /**
  * Atomically claims and delivers pending project-DB budget trip notifications with
- * single-owner CAS (`claimed_by` / `claimed_until`), preventing concurrent duplicate deliveries
- * AND surviving crashes between project DB commit and Hub outbox acknowledgement!
+ * single-owner CAS (`claimed_by` / `claimed_until`), anti-starvation exclusion of corrupt/link-mismatched
+ * rows, self-integrity validation, and optional `verifyBeforeSend` Hub gate.
  */
 export async function deliverPendingBudgetNotifications(
   db: TekonDatabase,
   options: {
     runId?: string;
+    notificationId?: string;
     claimOwner?: string;
     leaseMs?: number;
     limit?: number;
+    verifyBeforeSend?: (
+      notif: PendingBudgetNotificationRecord,
+    ) => Promise<
+      | { allow: true }
+      | { allow: false; markLinkMismatch?: boolean; reason?: string }
+    >;
     onDeliver: (
       notif: PendingBudgetNotificationRecord,
       helpers: { recordSessionEventSeq: (seq: number) => void },
@@ -617,74 +1414,109 @@ export async function deliverPendingBudgetNotifications(
   const limit = Math.max(1, Math.min(50, options.limit ?? 20));
   const renewIntervalMs = Math.max(500, Math.floor(leaseMs / 3));
 
-  // Claim ONE notification at a time so a slow delivery of item A can NEVER let item B's
-  // pre-claimed lease silently expire while waiting in a local batch array (R4-21)!
   const attemptedIds = new Set<string>();
   let claimed = 0;
   let delivered = 0;
   let failed = 0;
 
-  const claimOneTx = db.transaction((): PendingBudgetNotificationRecord | null => {
+  const claimOneTx = db.transaction((): {
+    item: PendingBudgetNotificationRecord | null;
+    quarantinedOne: boolean;
+  } => {
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
     const claimedUntil = new Date(nowMs + leaseMs).toISOString();
-    const whereRun = options.runId ? 'and run_id = ?' : '';
-    const params = options.runId ? [nowIso, options.runId, limit + attemptedIds.size] : [nowIso, limit + attemptedIds.size];
+
+    const whereParts: string[] = [
+      'delivered_at is null',
+      'corrupt_reason is null',
+      'link_mismatch_reason is null',
+      '(claimed_until is null or claimed_until <= ?)',
+    ];
+    const params: unknown[] = [nowIso];
+    if (options.runId) {
+      whereParts.push('run_id = ?');
+      params.push(options.runId);
+    }
+    if (options.notificationId) {
+      whereParts.push('id = ?');
+      params.push(options.notificationId);
+    }
+    params.push(limit + attemptedIds.size + 10);
+
     const rows = db
       .prepare(
-        `select id, run_id, decision_version, trip_json, session_event_seq
+        `select id, run_id, decision_version, trip_json, session_event_seq,
+                delivered_at, source_kind, source_id, fact_digest_sha256,
+                corrupt_reason, link_mismatch_reason
          from run_budget_notifications
-         where delivered_at is null
-           and (claimed_until is null or claimed_until <= ?)
-           ${whereRun}
+         where ${whereParts.join(' and ')}
          order by created_at asc
          limit ?`,
       )
-      .all(...params) as Array<{
-      id: string;
-      run_id: string;
-      decision_version: number;
-      trip_json: string;
-      session_event_seq: number | null;
-    }>;
+      .all(...params) as RawProjectBudgetNotificationRow[];
+
     for (const r of rows) {
       if (attemptedIds.has(r.id)) continue;
+      // Validate row integrity BEFORE claiming & delivering; invalid rows are persisted & skipped
+      // without consuming the delivery batch quota (anti-starvation!).
+      const validation = validateProjectBudgetNotificationRow(db, r);
+      if (validation.kind === 'corrupt') {
+        db.prepare(
+          `update run_budget_notifications
+           set corrupt_reason = ?, claimed_by = null, claimed_until = null, updated_at = ?
+           where id = ? and delivered_at is null`,
+        ).run('PROJECT_NOTIFICATION_CORRUPT', nowIso, r.id);
+        return { item: null, quarantinedOne: true };
+      }
+      if (validation.kind === 'link_mismatch') {
+        db.prepare(
+          `update run_budget_notifications
+           set link_mismatch_reason = ?, claimed_by = null, claimed_until = null, updated_at = ?
+           where id = ? and delivered_at is null`,
+        ).run('NOTIFICATION_LINK_MISMATCH', nowIso, r.id);
+        return { item: null, quarantinedOne: true };
+      }
+
       const upd = db
         .prepare(
           `update run_budget_notifications
            set claimed_by = ?, claimed_until = ?, updated_at = ?
            where id = ? and delivered_at is null
+             and corrupt_reason is null
+             and link_mismatch_reason is null
              and (claimed_until is null or claimed_until <= ?)`,
         )
         .run(claimOwner, claimedUntil, nowIso, r.id, nowIso);
       if (upd.changes !== 1) continue;
-      let parsedTrip: RunBudgetTripRecord;
-      try {
-        parsedTrip = JSON.parse(r.trip_json) as RunBudgetTripRecord;
-      } catch {
-        parsedTrip = {
-          dimension: 'maxAttempts',
-          reason: 'RUN_BUDGET_TRIPPED',
-          limit: 0,
-          current: 0,
-          projected: 0,
-          trippedAt: nowIso,
-        };
-      }
+
       return {
-        id: r.id,
-        runId: r.run_id,
-        decisionVersion: Number(r.decision_version),
-        trip: parsedTrip,
-        sessionEventSeq: r.session_event_seq !== null ? Number(r.session_event_seq) : null,
+        item: {
+          id: validation.notification.id,
+          runId: validation.notification.runId,
+          decisionVersion: validation.notification.decisionVersion,
+          trip: validation.notification.trip,
+          sessionEventSeq: r.session_event_seq !== null ? Number(r.session_event_seq) : null,
+          sourceKind: validation.notification.sourceKind,
+          sourceId: validation.notification.sourceId,
+          factDigestSha256: validation.notification.factDigestSha256,
+        },
+        quarantinedOne: false,
       };
     }
-    return null;
+    return { item: null, quarantinedOne: false };
   });
 
-  for (let i = 0; i < limit; i += 1) {
-    const item = claimOneTx.immediate();
-    if (!item) break;
+  let validAttempts = 0;
+  let guardLoops = 0;
+  while (validAttempts < limit && guardLoops < limit * 10 + 100) {
+    guardLoops += 1;
+    const { item, quarantinedOne } = claimOneTx.immediate();
+    if (!item) {
+      if (quarantinedOne) continue;
+      break;
+    }
+    validAttempts += 1;
     attemptedIds.add(item.id);
     claimed += 1;
 
@@ -715,17 +1547,54 @@ export async function deliverPendingBudgetNotifications(
       renewTimer.unref();
     }
     try {
-      // Re-verify active ownership immediately before invoking external delivery side-effects!
       const ownerRow = db
         .prepare(
-          `select claimed_by, delivered_at from run_budget_notifications where id = ?`,
+          `select claimed_by, delivered_at, corrupt_reason, link_mismatch_reason
+           from run_budget_notifications where id = ?`,
         )
-        .get(item.id) as { claimed_by: string | null; delivered_at: string | null } | undefined;
-      if (!ownerRow || ownerRow.claimed_by !== claimOwner || ownerRow.delivered_at !== null) {
+        .get(item.id) as
+        | {
+            claimed_by: string | null;
+            delivered_at: string | null;
+            corrupt_reason: string | null;
+            link_mismatch_reason: string | null;
+          }
+        | undefined;
+      if (
+        !ownerRow ||
+        ownerRow.claimed_by !== claimOwner ||
+        ownerRow.delivered_at !== null ||
+        ownerRow.corrupt_reason !== null ||
+        ownerRow.link_mismatch_reason !== null
+      ) {
         leaseLost = true;
         failed += 1;
         continue;
       }
+
+      if (options.verifyBeforeSend) {
+        const gate = await options.verifyBeforeSend(item);
+        if (!gate.allow) {
+          const gateIso = new Date().toISOString();
+          if (gate.markLinkMismatch) {
+            db.prepare(
+              `update run_budget_notifications
+               set link_mismatch_reason = coalesce(link_mismatch_reason, 'NOTIFICATION_LINK_MISMATCH'),
+                   claimed_by = null, claimed_until = null, updated_at = ?
+               where id = ? and claimed_by = ? and delivered_at is null`,
+            ).run(gateIso, item.id, claimOwner);
+          } else {
+            db.prepare(
+              `update run_budget_notifications
+               set claimed_by = null, claimed_until = null, updated_at = ?
+               where id = ? and claimed_by = ? and delivered_at is null`,
+            ).run(gateIso, item.id, claimOwner);
+          }
+          failed += 1;
+          continue;
+        }
+      }
+
       await options.onDeliver(item, {
         recordSessionEventSeq: (seq: number) => {
           const seqUpd = db
@@ -759,12 +1628,10 @@ export async function deliverPendingBudgetNotifications(
       if (markDone.changes === 1) {
         delivered += 1;
       } else {
-        // Lease expired and another worker took over (or already delivered) -> NEVER falsely report delivered!
         failed += 1;
       }
     } catch {
       failed += 1;
-      // Release claim immediately so next retry pass can re-claim and deliver cleanly!
       db.prepare(
         `update run_budget_notifications
          set claimed_by = null, claimed_until = null, updated_at = ?
@@ -834,7 +1701,8 @@ export function reserveRunBudgetSlot(
   const tx = db.transaction((): ReserveRunBudgetResult => {
     const row = db
       .prepare(
-        'select status, pause_reason, budget_json, budget_trip_json from workflow_instances where id = ?',
+        `select status, pause_reason, budget_json, budget_trip_json, budget_stop_active
+         from workflow_instances where id = ?`,
       )
       .get(input.runId) as
       | {
@@ -842,6 +1710,7 @@ export function reserveRunBudgetSlot(
           pause_reason: string | null;
           budget_json: string | null;
           budget_trip_json: string | null;
+          budget_stop_active: number | null;
         }
       | undefined;
     if (!row) {
@@ -849,8 +1718,12 @@ export function reserveRunBudgetSlot(
     }
     const limits = parseRunBudgetLimitsStrict(row.budget_json);
     const usage = readRunBudgetUsage(db, input.runId);
-    // Reject immediately if Run is ALREADY tripped/paused for budget_exceeded (never allow unresumed re-admission!)
-    if (row.pause_reason === 'budget_exceeded' || row.budget_trip_json) {
+    // Reject immediately if Run is ALREADY tripped/paused for budget_exceeded OR budget_stop_active=1
+    if (
+      row.pause_reason === 'budget_exceeded' ||
+      row.budget_trip_json ||
+      Number(row.budget_stop_active ?? 0) === 1
+    ) {
       const existingTrip = parseRunBudgetTrip(row.budget_trip_json) ?? {
         dimension: 'maxAttempts' as const,
         reason: 'RUN_BUDGET_ALREADY_TRIPPED',
@@ -862,9 +1735,25 @@ export function reserveRunBudgetSlot(
       return { allowed: false, trip: existingTrip, usage, newlyTripped: false };
     }
 
-    // Atomically forbid reusing ANY reservationId that is already active, durably settled, or durably released,
-    // AND forbid re-admitting an already-active or already-settled `worker_job` invocation triplet under a new reservationId!
-    const assertReservationIdFreshInTx = (resId: string): void => {
+    // Atomically forbid reusing ANY reservationId that is already active, durably settled (indexed relational column!),
+    // or durably released, AND guard caller-supplied reservationIds when corrupt legacy identity rows exist.
+    const assertReservationIdFreshInTx = (resId: string, callerProvided: boolean): void => {
+      if (callerProvided && !input.serverControlledReservationOrigin) {
+        const corruptLegacy = db
+          .prepare(
+            `select 1 from run_budget_events
+             where corrupt_identity_reason is not null and reservation_id is null
+             limit 1`,
+          )
+          .get();
+        if (corruptLegacy) {
+          throw new TekonDomainError(
+            'LEGACY_BUDGET_IDENTITY_UNKNOWN',
+            `LEGACY_BUDGET_IDENTITY_UNKNOWN: 存在历史损坏预算身份记录，禁止使用未经服务端认证的自定义预留标识 '${resId}'。`,
+            409,
+          );
+        }
+      }
       const activeDup = db
         .prepare('select 1 from run_budget_reservations where id = ? limit 1')
         .get(resId);
@@ -876,7 +1765,7 @@ export function reserveRunBudgetSlot(
       const settledDup = db
         .prepare(
           `select 1 from run_budget_events
-           where json_extract(identity_json, '$.reservationId') = ? limit 1`,
+           where reservation_id = ? limit 1`,
         )
         .get(resId);
       if (settledDup) {
@@ -890,6 +1779,14 @@ export function reserveRunBudgetSlot(
       if (releasedDup) {
         throw new Error(
           `BUDGET_RESERVATION_MISMATCH: 预留标识 '${resId}' 已存在历史释放证明，禁止重复预留。`,
+        );
+      }
+      const localReleasedDup = db
+        .prepare('select 1 from local_budget_releases where reservation_id = ? limit 1')
+        .get(resId);
+      if (localReleasedDup) {
+        throw new Error(
+          `BUDGET_RESERVATION_MISMATCH: 本机预留标识 '${resId}' 已存在永久释放证明，禁止重复预留。`,
         );
       }
       if (input.kind === 'worker_job' && input.workerJobId && input.workerAttempt != null && input.invocationId) {
@@ -917,18 +1814,20 @@ export function reserveRunBudgetSlot(
       }
     };
 
+    const callerProvidedResId = Boolean(input.reservationId?.trim());
     if (!limits) {
       // ALWAYS record active in-flight reservation even when limits === null so dynamically
       // adding limits mid-run sees ALL active in-flight invocations & their pricing identity!
       if (attemptUnits > 0 || reassignmentUnits > 0 || fanoutSlots > 0) {
         const reservationId = input.reservationId?.trim() || `bres_${randomUUID().slice(0, 12)}`;
-        assertReservationIdFreshInTx(reservationId);
+        assertReservationIdFreshInTx(reservationId, callerProvidedResId);
         db.prepare(
           `insert into run_budget_reservations (
              id, run_id, kind, worker_job_id, worker_attempt, invocation_id,
+             local_exec_lease_id, reservation_origin_version,
              attempt_units, reassignment_units, fanout_slots,
              reserved_tokens, reserved_cost_usd, driver, model, created_at
-           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?)`,
+           ) values (?, ?, ?, ?, ?, ?, ?, 13, ?, ?, ?, 0, 0, ?, ?, ?)`,
         ).run(
           reservationId,
           input.runId,
@@ -936,6 +1835,7 @@ export function reserveRunBudgetSlot(
           input.workerJobId ?? null,
           input.workerAttempt ?? null,
           input.invocationId ?? null,
+          input.localExecLeaseId ?? null,
           attemptUnits,
           reassignmentUnits,
           fanoutSlots,
@@ -943,13 +1843,16 @@ export function reserveRunBudgetSlot(
           input.model?.trim() || null,
           nowIso,
         );
+        db.prepare(
+          'update workflow_instances set budget_fact_version = budget_fact_version + 1 where id = ?',
+        ).run(input.runId);
         return { allowed: true, reservationId, usage: readRunBudgetUsage(db, input.runId) };
       }
       return { allowed: true, reservationId: null, usage };
     }
 
     const candidateReservationId = input.reservationId?.trim() || `bres_${randomUUID().slice(0, 12)}`;
-    assertReservationIdFreshInTx(candidateReservationId);
+    assertReservationIdFreshInTx(candidateReservationId, callerProvidedResId);
 
     const isPureReassignment =
       input.kind === 'worker_reassign' ||
@@ -970,8 +1873,16 @@ export function reserveRunBudgetSlot(
         projected,
         trippedAt: nowIso,
       };
-      const newlyTripped = persistBudgetTripInTx(db, input.runId, trip, nowIso);
-      return { allowed: false, trip, usage, newlyTripped };
+      const res = persistBudgetTripWithNotificationInTx(db, input.runId, trip, nowIso, {
+        sourceKind: 'reserve_reject',
+      });
+      return {
+        allowed: false,
+        trip,
+        usage,
+        newlyTripped: res.transitioned,
+        tripNotification: res.notification,
+      };
     };
 
     if (limits.maxAttempts !== undefined && attemptUnits > 0) {
@@ -1104,9 +2015,10 @@ export function reserveRunBudgetSlot(
     db.prepare(
       `insert into run_budget_reservations (
          id, run_id, kind, worker_job_id, worker_attempt, invocation_id,
+         local_exec_lease_id, reservation_origin_version,
          attempt_units, reassignment_units, fanout_slots,
          reserved_tokens, reserved_cost_usd, driver, model, created_at
-       ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) values (?, ?, ?, ?, ?, ?, ?, 13, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       reservationId,
       input.runId,
@@ -1114,6 +2026,7 @@ export function reserveRunBudgetSlot(
       input.workerJobId ?? null,
       input.workerAttempt ?? null,
       input.invocationId ?? null,
+      input.localExecLeaseId ?? null,
       attemptUnits,
       reassignmentUnits,
       fanoutSlots,
@@ -1123,6 +2036,9 @@ export function reserveRunBudgetSlot(
       input.model?.trim() || null,
       nowIso,
     );
+    db.prepare(
+      'update workflow_instances set budget_fact_version = budget_fact_version + 1 where id = ?',
+    ).run(input.runId);
 
     return {
       allowed: true,
@@ -1141,17 +2057,71 @@ export function releaseRunBudgetReservation(
   if (!reservationId) return false;
   const tx = db.transaction(() => {
     const row = db
-      .prepare('select kind from run_budget_reservations where id = ?')
-      .get(reservationId) as { kind: string } | undefined;
-    if (row && (row.kind === 'worker_job' || row.kind === 'worker_reassign')) {
+      .prepare('select id, run_id, kind, local_exec_lease_id from run_budget_reservations where id = ?')
+      .get(reservationId) as
+      | { id: string; run_id: string; kind: string; local_exec_lease_id: string | null }
+      | undefined;
+    if (!row) return false;
+    if (row.kind === 'worker_job' || row.kind === 'worker_reassign') {
       throw new Error(
         `BUDGET_RESERVATION_MISMATCH: Worker 预留 '${reservationId}' (${row.kind}) 必须通过带身份证明的 releaseWorkerBudgetReservationChecked 释放，禁止无证明直接删除。`,
       );
     }
+    const nowIso = new Date().toISOString();
+    const releaseKey = `local_release:${row.id}`;
+    // Persist immutable local release proof; if a row already exists for releaseKey, verify EXACT identity or fail closed!
+    const ins = db
+      .prepare(
+        `insert or ignore into local_budget_releases (
+           idempotency_key, run_id, reservation_id, kind, local_exec_lease_id, released_at
+         ) values (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        releaseKey,
+        row.run_id,
+        row.id,
+        row.kind,
+        row.local_exec_lease_id ?? null,
+        nowIso,
+      );
+    if (ins.changes === 0) {
+      const existingProof = db
+        .prepare(
+          `select run_id, reservation_id, kind, local_exec_lease_id
+           from local_budget_releases where idempotency_key = ?`,
+        )
+        .get(releaseKey) as
+        | {
+            run_id: string;
+            reservation_id: string;
+            kind: string;
+            local_exec_lease_id: string | null;
+          }
+        | undefined;
+      if (
+        !existingProof ||
+        existingProof.run_id !== row.run_id ||
+        existingProof.reservation_id !== row.id ||
+        existingProof.kind !== row.kind ||
+        (existingProof.local_exec_lease_id ?? null) !== (row.local_exec_lease_id ?? null)
+      ) {
+        throw new TekonDomainError(
+          'LOCAL_RELEASE_PROOF_CONFLICT',
+          `LOCAL_RELEASE_PROOF_CONFLICT: 本机释放证明键 '${releaseKey}' 已存在冲突身份记录，拒绝删除预留 '${row.id}'。`,
+          409,
+        );
+      }
+    }
     const res = db
       .prepare('delete from run_budget_reservations where id = ?')
       .run(reservationId);
-    return res.changes > 0;
+    if (res.changes > 0) {
+      db.prepare(
+        'update workflow_instances set budget_fact_version = budget_fact_version + 1 where id = ?',
+      ).run(row.run_id);
+      return true;
+    }
+    return false;
   });
   return tx.immediate();
 }
@@ -1280,21 +2250,31 @@ export function releaseWorkerBudgetReservationChecked(
         return { released: false, idempotentReplay: true };
       }
       if (input.allowAbsentIfNeverConfirmed) {
-        // Match BOTH the exact settlement key for THIS reservation kind / invocationId
-        // AND any settled event referencing THIS exact `reservationId` GLOBALLY across the entire project DB
-        // (matching `reservationId`'s global uniqueness scope so cross-run contradictory release proofs are forbidden!),
-        // while keeping distinct `reservationId`s (e.g. `wres:j:a2:reassign` vs `wres:j:a2:inv1`) independent!
+        // Use indexed relational `reservation_id` column!
+        // For reassign empty-release (`invocationId === 'reassign'`), narrow the key conflict query
+        // to `WHERE reservation_id = ? OR (idempotency_key = ? AND reservation_id IS NULL)` so a
+        // different reassign intent's successful settlement under another reservationId does not
+        // collide with releasing this aborted intent's reservation!
         const exactSettleKey =
           invocationId === 'reassign'
             ? `worker_reassign:${workerJobId}:${workerAttempt}`
             : `worker_job:${workerJobId}:${workerAttempt}:${invocationId}`;
-        const conflictEv = db
-          .prepare(
-            `select 1 from run_budget_events
-             where idempotency_key = ? or json_extract(identity_json, '$.reservationId') = ?
-             limit 1`,
-          )
-          .get(exactSettleKey, reservationId);
+        const conflictEv =
+          invocationId === 'reassign'
+            ? db
+                .prepare(
+                  `select 1 from run_budget_events
+                   where reservation_id = ? or (idempotency_key = ? and reservation_id is null)
+                   limit 1`,
+                )
+                .get(reservationId, exactSettleKey)
+            : db
+                .prepare(
+                  `select 1 from run_budget_events
+                   where idempotency_key = ? or reservation_id = ?
+                   limit 1`,
+                )
+                .get(exactSettleKey, reservationId);
         if (conflictEv) {
           throw new Error(
             `BUDGET_RESERVATION_MISMATCH: 任务 (${workerJobId}/${workerAttempt}/${invocationId}) 或预留 '${reservationId}' 已存在永久预算结算记录，拒绝无预留释放确认。`,
@@ -1302,9 +2282,13 @@ export function releaseWorkerBudgetReservationChecked(
         }
         db.prepare(
           `insert into run_budget_releases (
-             idempotency_key, run_id, reservation_id, worker_job_id, worker_attempt, invocation_id, released_at
-           ) values (?, ?, ?, ?, ?, ?, ?)`,
+             idempotency_key, run_id, reservation_id, worker_job_id, worker_attempt, invocation_id,
+             reservation_origin_version, released_at
+           ) values (?, ?, ?, ?, ?, ?, 13, ?)`,
         ).run(idempotencyKey, runId, reservationId, workerJobId, workerAttempt, invocationId, nowIso);
+        db.prepare(
+          'update workflow_instances set budget_fact_version = budget_fact_version + 1 where id = ?',
+        ).run(runId);
         return { released: false, idempotentReplay: false };
       }
       throw new Error(
@@ -1337,9 +2321,13 @@ export function releaseWorkerBudgetReservationChecked(
 
     db.prepare(
       `insert into run_budget_releases (
-         idempotency_key, run_id, reservation_id, worker_job_id, worker_attempt, invocation_id, released_at
-       ) values (?, ?, ?, ?, ?, ?, ?)`,
+         idempotency_key, run_id, reservation_id, worker_job_id, worker_attempt, invocation_id,
+         reservation_origin_version, released_at
+       ) values (?, ?, ?, ?, ?, ?, 13, ?)`,
     ).run(idempotencyKey, runId, reservationId, workerJobId, workerAttempt, invocationId, nowIso);
+    db.prepare(
+      'update workflow_instances set budget_fact_version = budget_fact_version + 1 where id = ?',
+    ).run(runId);
 
     return { released: true, idempotentReplay: false };
   });
@@ -1354,6 +2342,12 @@ export interface SettleRunBudgetInput {
   workerJobId?: string | null;
   workerAttempt?: number | null;
   invocationId?: string | null;
+  /** Required for `worker_usage_adjustment`: canonical base event key `worker_job:<jobId>:<attempt>:inv1`. */
+  baseIdempotencyKey?: string | null;
+  /** Required for `worker_usage_adjustment`: `'tokens' | 'cost'`. */
+  resolvedDimension?: 'tokens' | 'cost';
+  /** Optional cross-dimension effective pricing verified by caller for `worker_usage_adjustment`. */
+  sharedEffectivePricing?: { driver: string | null; model: string | null } | null;
   attemptUnits?: number;
   reassignmentUnits?: number;
   /** Actual observed usage; `null`/`undefined` means missing usage (fail-closed if maxTokens/maxCostUsd active). */
@@ -1378,6 +2372,103 @@ export interface SettleRunBudgetResult {
   usage: RunBudgetUsage;
   /** False when target runId was not found in workflow_instances (outbox MUST NOT mark settled!). */
   runFound?: boolean;
+  /** Three-state causal trip notification result (never guesses latest notification!). */
+  tripNotification?: TripNotificationResult;
+}
+
+export function resolveEventTripNotificationResultInTx(
+  db: TekonDatabase,
+  ev: {
+    idempotency_key: string;
+    run_id: string;
+    trip_notification_id: string | null;
+  },
+): TripNotificationResult {
+  const hasNotifTable = db
+    .prepare("select 1 from sqlite_master where type = 'table' and name = 'run_budget_notifications'")
+    .get();
+  if (!hasNotifTable) return { kind: 'none' };
+
+  if (ev.trip_notification_id === null) {
+    // Reverse lookup: never blindly return `none` if partial restore cleared the forward pointer!
+    const revNotifs = db
+      .prepare(
+        `select id from run_budget_notifications
+         where source_kind = 'settlement_event' and source_id = ?
+         order by created_at asc`,
+      )
+      .all(ev.idempotency_key) as Array<{ id: string }>;
+    if (revNotifs.length === 0) {
+      return { kind: 'none' };
+    }
+    return {
+      kind: 'unavailable',
+      notificationId: revNotifs.length === 1 ? revNotifs[0]!.id : null,
+      reason: 'NOTIFICATION_LINK_MISMATCH',
+      candidateNotificationIds: revNotifs.map((n) => n.id),
+    };
+  }
+
+  // Global PK lookup without run_id or corrupt_reason filter so mis-referenced or corrupt rows stay visible!
+  const projNotif = db
+    .prepare(
+      `select id, run_id, decision_version, trip_json, session_event_seq,
+              delivered_at, source_kind, source_id, fact_digest_sha256,
+              corrupt_reason, link_mismatch_reason
+       from run_budget_notifications
+       where id = ?`,
+    )
+    .get(ev.trip_notification_id) as RawProjectBudgetNotificationRow | undefined;
+
+  if (!projNotif) {
+    return {
+      kind: 'unavailable',
+      notificationId: ev.trip_notification_id,
+      reason: 'PROJECT_NOTIFICATION_ROW_MISSING',
+    };
+  }
+
+  // Context link check BEFORE poisoning target: if this event points to another run/source's healthy
+  // notification, NEVER mark the target corrupt — return NOTIFICATION_LINK_MISMATCH with conflictDetail!
+  const targetSourceKind = projNotif.source_kind ?? 'legacy_v12';
+  const targetSourceId = projNotif.source_id ?? null;
+  if (
+    targetSourceKind !== 'settlement_event' ||
+    targetSourceId !== ev.idempotency_key ||
+    projNotif.run_id !== ev.run_id
+  ) {
+    return {
+      kind: 'unavailable',
+      notificationId: ev.trip_notification_id,
+      reason: 'NOTIFICATION_LINK_MISMATCH',
+      conflictDetail: {
+        targetRunId: projNotif.run_id,
+        targetSourceKind,
+        targetSourceId,
+      },
+    };
+  }
+
+  const validation = validateProjectBudgetNotificationRow(db, projNotif);
+  if (validation.kind === 'corrupt') {
+    return {
+      kind: 'unavailable',
+      notificationId: ev.trip_notification_id,
+      reason: 'PROJECT_NOTIFICATION_CORRUPT',
+    };
+  }
+  if (validation.kind === 'link_mismatch') {
+    return {
+      kind: 'unavailable',
+      notificationId: ev.trip_notification_id,
+      reason: 'NOTIFICATION_LINK_MISMATCH',
+    };
+  }
+  return {
+    kind: 'present',
+    notification: validation.notification,
+    deliveredAt: projNotif.delivered_at ?? null,
+  };
 }
 
 /**
@@ -1406,6 +2497,23 @@ export function settleRunBudgetEvent(
       `BUDGET_INVALID_UNITS: worker_reassign 结算必须满足 reassignmentUnits >= 1 且 attemptUnits === 0 (实际 attempts=${attemptUnits}, reassignments=${reassignmentUnits})。`,
     );
   }
+  if (input.source === 'worker_usage_adjustment') {
+    if (attemptUnits !== 0 || reassignmentUnits !== 0 || input.reservationId != null) {
+      throw new Error(
+        `BUDGET_INVALID_UNITS: worker_usage_adjustment 必须满足 attemptUnits === 0、reassignmentUnits === 0 且 reservationId 为空。`,
+      );
+    }
+    if (
+      !input.workerJobId?.trim() ||
+      input.workerAttempt == null ||
+      !Number.isSafeInteger(input.workerAttempt) ||
+      input.workerAttempt < 1
+    ) {
+      throw new Error(
+        `BUDGET_RESERVATION_MISMATCH: worker_usage_adjustment 必须提供有效 (workerJobId, workerAttempt)。`,
+      );
+    }
+  }
 
   const tx = db.transaction((): SettleRunBudgetResult => {
     const row = db
@@ -1422,6 +2530,289 @@ export function settleRunBudgetEvent(
       };
     }
     const limits = parseRunBudgetLimitsStrict(row.budget_json);
+
+    // 0. Dedicated path for `worker_usage_adjustment` (per-dimension monotonic adjustment, delta >= 0)
+    if (input.source === 'worker_usage_adjustment') {
+      const jobId = input.workerJobId!.trim();
+      const attempt = input.workerAttempt!;
+      const keys = buildCanonicalExecAttemptKeys(jobId, attempt);
+      const dim: 'tokens' | 'cost' =
+        input.resolvedDimension ??
+        (input.idempotencyKey === keys.tokensAdjKey
+          ? 'tokens'
+          : input.idempotencyKey === keys.costAdjKey
+            ? 'cost'
+            : (() => {
+                throw new Error(
+                  `BUDGET_ADJUSTMENT_CONFLICT: 调整幂等键 '${input.idempotencyKey}' 不符合规范维度键。`,
+                );
+              })());
+      const expectedAdjKey = dim === 'tokens' ? keys.tokensAdjKey : keys.costAdjKey;
+      if (input.idempotencyKey !== expectedAdjKey) {
+        throw new Error(
+          `BUDGET_ADJUSTMENT_CONFLICT: 调整幂等键 '${input.idempotencyKey}' 与维度 '${dim}' 预期键 '${expectedAdjKey}' 不一致。`,
+        );
+      }
+      const baseKey = input.baseIdempotencyKey?.trim() || keys.execKey;
+      if (baseKey !== keys.execKey) {
+        throw new Error(
+          `BUDGET_ADJUSTMENT_CONFLICT: 基础事件键 '${baseKey}' 与标准键 '${keys.execKey}' 不一致。`,
+        );
+      }
+
+      const adjReportedDriver = input.usage?.driver?.trim() || null;
+      const adjReportedModel = input.usage?.model?.trim() || null;
+      const adjIdentity = JSON.stringify({
+        workerJobId: jobId,
+        workerAttempt: attempt,
+        invocationId: 'inv1',
+        baseIdempotencyKey: baseKey,
+        reservationId: null,
+        resolvedDimension: dim,
+        driver: adjReportedDriver,
+        model: adjReportedModel,
+        inputTokens: input.usage?.inputTokens ?? null,
+        outputTokens: input.usage?.outputTokens ?? null,
+        cachedTokens: input.usage?.cachedTokens ?? null,
+        cacheWriteTokens: input.usage?.cacheWriteTokens ?? null,
+        costUsd: input.usage?.costUsd ?? null,
+      });
+
+      const existingAdj = db
+        .prepare(
+          `select idempotency_key, run_id, source, attempt_units, reassignment_units,
+                  tokens, cost_usd, identity_json, resolved_unknown_tokens, resolved_unknown_cost,
+                  trip_notification_id
+           from run_budget_events where idempotency_key = ?`,
+        )
+        .get(input.idempotencyKey) as
+        | {
+            idempotency_key: string;
+            run_id: string;
+            source: string;
+            attempt_units: number;
+            reassignment_units: number;
+            tokens: number;
+            cost_usd: number;
+            identity_json: string | null;
+            resolved_unknown_tokens: number;
+            resolved_unknown_cost: number;
+            trip_notification_id: string | null;
+          }
+        | undefined;
+
+      if (existingAdj) {
+        const same =
+          existingAdj.run_id === input.runId &&
+          existingAdj.source === 'worker_usage_adjustment' &&
+          Number(existingAdj.attempt_units) === 0 &&
+          Number(existingAdj.reassignment_units) === 0 &&
+          existingAdj.identity_json === adjIdentity &&
+          isValidAdjustmentDimension(existingAdj, keys.tokensAdjKey, keys.costAdjKey);
+        if (!same) {
+          throw new Error(
+            `BUDGET_ADJUSTMENT_CONFLICT: 调整幂等键 '${input.idempotencyKey}' 已存在冲突事实，拒绝伪幂等重放。`,
+          );
+        }
+        return {
+          recorded: false,
+          tripped: false,
+          trip: null,
+          usage: readRunBudgetUsage(db, input.runId),
+          runFound: true,
+          tripNotification: resolveEventTripNotificationResultInTx(db, existingAdj),
+        };
+      }
+
+      const baseEv = db
+        .prepare(
+          `select idempotency_key, run_id, source, tokens, cost_usd, tokens_known, cost_known,
+                  reserved_driver, reserved_model, identity_json
+           from run_budget_events where idempotency_key = ?`,
+        )
+        .get(baseKey) as
+        | {
+            idempotency_key: string;
+            run_id: string;
+            source: string;
+            tokens: number;
+            cost_usd: number;
+            tokens_known: number;
+            cost_known: number;
+            reserved_driver: string | null;
+            reserved_model: string | null;
+            identity_json: string | null;
+          }
+        | undefined;
+      if (!baseEv || baseEv.source !== 'worker_job' || baseEv.run_id !== input.runId) {
+        throw new Error(
+          `BUDGET_ADJUSTMENT_BASE_MISSING: 找不到运行 '${input.runId}' 的基础事件 '${baseKey}'。`,
+        );
+      }
+
+      const effDriver =
+        input.sharedEffectivePricing?.driver ?? baseEv.reserved_driver ?? adjReportedDriver;
+      const effModel =
+        input.sharedEffectivePricing?.model ?? baseEv.reserved_model ?? adjReportedModel;
+      if (effDriver && adjReportedDriver && effDriver !== adjReportedDriver) {
+        throw new Error(
+          `BUDGET_ADJUSTMENT_CONFLICT: 调整驱动 '${adjReportedDriver}' 与有效驱动 '${effDriver}' 冲突。`,
+        );
+      }
+      if (effModel && adjReportedModel && effModel !== adjReportedModel) {
+        throw new Error(
+          `BUDGET_ADJUSTMENT_CONFLICT: 调整模型 '${adjReportedModel}' 与有效模型 '${effModel}' 冲突。`,
+        );
+      }
+
+      let deltaTokens = 0;
+      let deltaCostUsd = 0;
+      if (dim === 'tokens') {
+        const tokCalc = computeCanonicalUsageTokens(effDriver, input.usage);
+        if (!tokCalc.ok) {
+          throw new Error(
+            `BUDGET_ADJUSTMENT_CONFLICT: tokens 维度调整非法 (${tokCalc.reason})。`,
+          );
+        }
+        const reportedTotalTokens = tokCalc.tokens;
+        const baseTokens = Number(baseEv.tokens ?? 0);
+        if (reportedTotalTokens < baseTokens) {
+          throw new Error(
+            `BUDGET_ADJUSTMENT_CONFLICT: 上报 tokens (${reportedTotalTokens}) 小于基础事件基线 (${baseTokens})。`,
+          );
+        }
+        if (Number(baseEv.tokens_known) === 1 && reportedTotalTokens !== baseTokens) {
+          throw new Error(
+            `BUDGET_ADJUSTMENT_CONFLICT: 基础事件 tokens 已确知 (${baseTokens})，与补报值 (${reportedTotalTokens}) 矛盾。`,
+          );
+        }
+        deltaTokens = reportedTotalTokens - baseTokens;
+      } else {
+        let reportedCost: number | null =
+          typeof input.usage?.costUsd === 'number' &&
+          Number.isFinite(input.usage.costUsd) &&
+          input.usage.costUsd >= 0
+            ? input.usage.costUsd
+            : null;
+        if (
+          reportedCost === null &&
+          input.usage != null &&
+          typeof input.usage.inputTokens === 'number' &&
+          Number.isSafeInteger(input.usage.inputTokens) &&
+          input.usage.inputTokens >= 0 &&
+          typeof input.usage.outputTokens === 'number' &&
+          Number.isSafeInteger(input.usage.outputTokens) &&
+          input.usage.outputTokens >= 0 &&
+          effModel
+        ) {
+          const totalIn =
+            effDriver === 'claude-code'
+              ? input.usage.inputTokens +
+                (input.usage.cachedTokens ?? 0) +
+                (input.usage.cacheWriteTokens ?? 0)
+              : input.usage.inputTokens;
+          reportedCost = estimateCostUsdFromPricing(
+            effDriver ?? 'unknown',
+            effModel,
+            totalIn,
+            input.usage.outputTokens,
+          );
+        }
+        if (reportedCost === null && isTrustedZeroCostMock(effDriver, effModel)) {
+          reportedCost = 0;
+        }
+        if (reportedCost === null) {
+          throw new Error('BUDGET_ADJUSTMENT_CONFLICT: cost 维度调整无法确定有效非负费用。');
+        }
+        const baseCost = Number(baseEv.cost_usd ?? 0);
+        if (reportedCost + 1e-9 < baseCost) {
+          throw new Error(
+            `BUDGET_ADJUSTMENT_CONFLICT: 上报费用 (${reportedCost}) 小于基础事件基线 (${baseCost})。`,
+          );
+        }
+        if (Number(baseEv.cost_known) === 1 && Math.abs(reportedCost - baseCost) > 1e-9) {
+          throw new Error(
+            `BUDGET_ADJUSTMENT_CONFLICT: 基础事件费用已确知 (${baseCost})，与补报值 (${reportedCost}) 矛盾。`,
+          );
+        }
+        deltaCostUsd = Math.max(0, reportedCost - baseCost);
+      }
+
+      db.prepare(
+        `insert into run_budget_events (
+           idempotency_key, run_id, source, attempt_units, reassignment_units,
+           tokens, cost_usd, cost_known, tokens_known, identity_json,
+           reservation_id, reservation_origin_version,
+           resolved_unknown_tokens, resolved_unknown_cost,
+           reserved_driver, reserved_model, created_at
+         ) values (?, ?, 'worker_usage_adjustment', 0, 0, ?, ?, 1, 1, ?, null, 13, ?, ?, ?, ?, ?)`,
+      ).run(
+        input.idempotencyKey,
+        input.runId,
+        deltaTokens,
+        deltaCostUsd,
+        adjIdentity,
+        dim === 'tokens' ? 1 : 0,
+        dim === 'cost' ? 1 : 0,
+        effDriver,
+        effModel,
+        nowIso,
+      );
+      db.prepare(
+        'update workflow_instances set budget_fact_version = budget_fact_version + 1 where id = ?',
+      ).run(input.runId);
+
+      const adjUsage = readRunBudgetUsage(db, input.runId);
+      let adjTrip: RunBudgetTripRecord | null = null;
+      if (limits) {
+        if (limits.maxTokens !== undefined && adjUsage.tokens >= limits.maxTokens) {
+          adjTrip = {
+            dimension: 'maxTokens',
+            reason: 'RUN_BUDGET_TOKENS_EXCEEDED',
+            limit: limits.maxTokens,
+            current: adjUsage.tokens,
+            projected: adjUsage.tokens,
+            trippedAt: nowIso,
+          };
+        } else if (limits.maxCostUsd !== undefined && adjUsage.costUsd >= limits.maxCostUsd) {
+          adjTrip = {
+            dimension: 'maxCostUsd',
+            reason: 'RUN_BUDGET_COST_EXCEEDED',
+            limit: limits.maxCostUsd,
+            current: adjUsage.costUsd,
+            projected: adjUsage.costUsd,
+            trippedAt: nowIso,
+          };
+        }
+      }
+      let actuallyTripped = false;
+      let tripNotifResult: TripNotificationResult = { kind: 'none' };
+      if (adjTrip) {
+        const tripRes = persistBudgetTripWithNotificationInTx(db, input.runId, adjTrip, nowIso, {
+          sourceKind: 'settlement_event',
+          sourceId: input.idempotencyKey,
+        });
+        actuallyTripped = tripRes.transitioned;
+        if (tripRes.notification) {
+          db.prepare(
+            'update run_budget_events set trip_notification_id = ? where idempotency_key = ?',
+          ).run(tripRes.notification.id, input.idempotencyKey);
+          tripNotifResult = {
+            kind: 'present',
+            notification: tripRes.notification,
+            deliveredAt: null,
+          };
+        }
+      }
+      return {
+        recorded: true,
+        tripped: actuallyTripped,
+        trip: actuallyTripped ? adjTrip : null,
+        usage: adjUsage,
+        runFound: true,
+        tripNotification: tripNotifResult,
+      };
+    }
 
     // 1. Check idempotencyKey FIRST: legitimate replay MUST prove full settlement identity AND usage/pricing facts
     //    (runId, source, workerJobId, workerAttempt, invocationId, reservationId, units, driver, model, tokens, costUsd, unknownReason)!
@@ -1445,11 +2836,13 @@ export function settleRunBudgetEvent(
     });
     const existingEvent = db
       .prepare(
-        `select run_id, source, attempt_units, reassignment_units, tokens, cost_usd, cost_known, tokens_known, identity_json
+        `select idempotency_key, run_id, source, attempt_units, reassignment_units,
+                tokens, cost_usd, cost_known, tokens_known, identity_json, trip_notification_id
          from run_budget_events where idempotency_key = ?`,
       )
       .get(input.idempotencyKey) as
       | {
+          idempotency_key: string;
           run_id: string;
           source: string;
           attempt_units: number;
@@ -1459,6 +2852,7 @@ export function settleRunBudgetEvent(
           cost_known: number;
           tokens_known: number;
           identity_json: string | null;
+          trip_notification_id: string | null;
         }
       | undefined;
     if (existingEvent) {
@@ -1552,6 +2946,7 @@ export function settleRunBudgetEvent(
         trip: null,
         usage: readRunBudgetUsage(db, input.runId),
         runFound: true,
+        tripNotification: resolveEventTripNotificationResultInTx(db, existingEvent),
       };
     }
 
@@ -1694,38 +3089,17 @@ export function settleRunBudgetEvent(
     const effectiveDriver = reservedDriver ?? reportedDriver;
     const effectiveModel = reservedModel ?? reportedModel;
 
-    // Strictly require non-negative finite integers for token usage (never clamp negative or floor floats!)
-    const cachedOk =
-      input.usage?.cachedTokens == null ||
-      (typeof input.usage.cachedTokens === 'number' &&
-        Number.isInteger(input.usage.cachedTokens) &&
-        input.usage.cachedTokens >= 0);
-    const cacheWriteOk =
-      input.usage?.cacheWriteTokens == null ||
-      (typeof input.usage.cacheWriteTokens === 'number' &&
-        Number.isInteger(input.usage.cacheWriteTokens) &&
-        input.usage.cacheWriteTokens >= 0);
-    const hasTokenNumbers =
-      input.usage != null &&
-      typeof input.usage.inputTokens === 'number' &&
-      Number.isInteger(input.usage.inputTokens) &&
-      input.usage.inputTokens >= 0 &&
-      typeof input.usage.outputTokens === 'number' &&
-      Number.isInteger(input.usage.outputTokens) &&
-      input.usage.outputTokens >= 0 &&
-      cachedOk &&
-      cacheWriteOk;
-
-    // Match general-output.ts totalInputTokens semantics (R4-18):
-    // Claude reports base input + cached read + cache write separately; other providers include cached in inputTokens!
-    const totalInputTokens = hasTokenNumbers
-      ? effectiveDriver === 'claude-code'
-        ? input.usage!.inputTokens! +
-          (input.usage!.cachedTokens ?? 0) +
-          (input.usage!.cacheWriteTokens ?? 0)
-        : input.usage!.inputTokens!
-      : 0;
-    const tokens = hasTokenNumbers ? totalInputTokens + input.usage!.outputTokens! : 0;
+    const tokCalc = computeCanonicalUsageTokens(effectiveDriver, input.usage);
+    if (!tokCalc.ok && (tokCalc.reason === 'TOKEN_SUM_OVERFLOW' || tokCalc.reason === 'TOKEN_OVERFLOW')) {
+      throw new TekonDomainError(
+        'BUDGET_USAGE_OVERFLOW',
+        'BUDGET_USAGE_OVERFLOW: 上报累计 tokens 超出安全整数上限，拒绝按零值静默结算。',
+        422,
+      );
+    }
+    const hasTokenNumbers = tokCalc.ok;
+    const totalInputTokens = tokCalc.ok ? tokCalc.totalInputTokens : 0;
+    const tokens = tokCalc.ok ? tokCalc.tokens : 0;
 
     let costUsd = 0;
     let costKnown = true;
@@ -1778,8 +3152,10 @@ export function settleRunBudgetEvent(
       .prepare(
         `insert or ignore into run_budget_events (
            idempotency_key, run_id, source, attempt_units, reassignment_units,
-           tokens, cost_usd, cost_known, tokens_known, identity_json, created_at
-         ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           tokens, cost_usd, cost_known, tokens_known, identity_json,
+           reservation_id, reservation_origin_version,
+           reserved_driver, reserved_model, created_at
+         ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 13, ?, ?, ?)`,
       )
       .run(
         input.idempotencyKey,
@@ -1792,16 +3168,30 @@ export function settleRunBudgetEvent(
         costKnown ? 1 : 0,
         tokensKnown ? 1 : 0,
         canonicalIdentity,
+        input.reservationId ?? null,
+        effectiveDriver,
+        effectiveModel,
         nowIso,
       );
 
     // Duplicate idempotencyKey: return IMMEDIATELY with ZERO side effects (never false-trip budget on replay!)
     if (inserted.changes === 0) {
+      const dupEv = db
+        .prepare(
+          'select idempotency_key, run_id, trip_notification_id from run_budget_events where idempotency_key = ?',
+        )
+        .get(input.idempotencyKey) as
+        | { idempotency_key: string; run_id: string; trip_notification_id: string | null }
+        | undefined;
       return {
         recorded: false,
         tripped: false,
         trip: null,
         usage: readRunBudgetUsage(db, input.runId),
+        runFound: true,
+        tripNotification: dupEv
+          ? resolveEventTripNotificationResultInTx(db, dupEv)
+          : { kind: 'none' },
       };
     }
 
@@ -1817,9 +3207,20 @@ export function settleRunBudgetEvent(
       }
     }
 
+    db.prepare(
+      'update workflow_instances set budget_fact_version = budget_fact_version + 1 where id = ?',
+    ).run(input.runId);
+
     const usage = readRunBudgetUsage(db, input.runId);
     if (!limits) {
-      return { recorded: inserted.changes > 0, tripped: false, trip: null, usage };
+      return {
+        recorded: inserted.changes > 0,
+        tripped: false,
+        trip: null,
+        usage,
+        runFound: true,
+        tripNotification: { kind: 'none' },
+      };
     }
 
     let trip: RunBudgetTripRecord | null = null;
@@ -1903,8 +3304,23 @@ export function settleRunBudgetEvent(
     }
 
     let actuallyTripped = false;
+    let tripNotification: TripNotificationResult = { kind: 'none' };
     if (trip) {
-      actuallyTripped = persistBudgetTripInTx(db, input.runId, trip, nowIso);
+      const tripRes = persistBudgetTripWithNotificationInTx(db, input.runId, trip, nowIso, {
+        sourceKind: 'settlement_event',
+        sourceId: input.idempotencyKey,
+      });
+      actuallyTripped = tripRes.transitioned;
+      if (tripRes.notification) {
+        db.prepare(
+          'update run_budget_events set trip_notification_id = ? where idempotency_key = ?',
+        ).run(tripRes.notification.id, input.idempotencyKey);
+        tripNotification = {
+          kind: 'present',
+          notification: tripRes.notification,
+          deliveredAt: null,
+        };
+      }
     }
 
     return {
@@ -1913,6 +3329,7 @@ export function settleRunBudgetEvent(
       trip: actuallyTripped ? trip : null,
       usage,
       runFound: true,
+      tripNotification,
     };
   });
 
@@ -1924,17 +3341,130 @@ export function settleRunBudgetEvent(
  * Returns `{ ok: true }` only when all configured limits are strictly above current usage
  * AND any unknown-consumption trip/history has been explicitly acknowledged via operator budget update.
  */
+export function recoverLegacyV12LocalReservations(
+  db: TekonDatabase,
+  runId: string,
+): { recoveredCount: number } {
+  const now = new Date().toISOString();
+  const tx = db.transaction(() => {
+    const legacyRows = db
+      .prepare(
+        `select id, kind, attempt_units, reassignment_units
+         from run_budget_reservations
+         where run_id = ? and local_exec_lease_id = 'legacy_v12_pre_migration'`,
+      )
+      .all(runId) as Array<{
+      id: string;
+      kind: string;
+      attempt_units: number;
+      reassignment_units: number;
+    }>;
+    if (legacyRows.length === 0) return { recoveredCount: 0 };
+    for (const r of legacyRows) {
+      const leaseId = `llease_legacy_${r.id}`;
+      const attemptUnits = Number(r.attempt_units ?? 1);
+      const reassignUnits = Number(r.reassignment_units ?? 0);
+      db.prepare(
+        `insert or ignore into local_invocation_leases (
+           reservation_id, run_id, local_exec_lease_id, exit_status,
+           kind, attempt_units, reassignment_units, provider_started, created_at, updated_at
+         ) values (?, ?, ?, 'unverified_isolated', ?, ?, ?, 1, ?, ?)`,
+      ).run(
+        r.id,
+        runId,
+        leaseId,
+        r.kind,
+        attemptUnits,
+        reassignUnits,
+        now,
+        now,
+      );
+      // Settle unknown-consumption ledger event & delete the legacy reservation so fanout slots are not permanently leaked! (MF-13)
+      db.prepare(
+        `insert or ignore into run_budget_events (
+           idempotency_key, run_id, source, attempt_units, reassignment_units,
+           tokens, cost_usd, cost_known, tokens_known,
+           reservation_id, reservation_origin_version, created_at
+         ) values (?, ?, 'local_node', ?, ?, 0, 0, 0, 0, ?, 12, ?)`,
+      ).run(
+        `legacy_v12_recover:${r.id}`,
+        runId,
+        attemptUnits,
+        reassignUnits,
+        r.id,
+        now,
+      );
+      db.prepare(
+        `delete from run_budget_reservations
+         where id = ? and local_exec_lease_id = 'legacy_v12_pre_migration'`,
+      ).run(r.id);
+    }
+    db.prepare(
+      `update workflow_instances
+       set status = 'paused',
+           pause_reason = coalesce(pause_reason, 'worker_attention'),
+           run_attention_message = coalesce(run_attention_message, 'LEGACY_V12_RESERVATION_UNRECOVERED: v12 迁移遗留本机预占已隔离并入账未知消耗，请人工核查后重试。'),
+           budget_fact_version = coalesce(budget_fact_version, 0) + 1,
+           updated_at = ?
+       where id = ? and status not in ('cancelled', 'passed', 'failed')`,
+    ).run(now, runId);
+    return { recoveredCount: legacyRows.length };
+  });
+  return tx.immediate();
+}
+
+/**
+ * Scans ALL Runs (regardless of status) in a Project DB for unconverted v12 legacy local
+ * reservations (`legacy_v12_pre_migration`) and converts them into isolated v13 leases. (MF-13)
+ */
+export function recoverAllLegacyV12LocalReservations(
+  db: TekonDatabase,
+): { recoveredRuns: number; recoveredCount: number } {
+  const runRows = db
+    .prepare(
+      `select distinct run_id from run_budget_reservations
+       where local_exec_lease_id = 'legacy_v12_pre_migration'`,
+    )
+    .all() as Array<{ run_id: string }>;
+  let recoveredRuns = 0;
+  let recoveredCount = 0;
+  for (const r of runRows) {
+    const res = recoverLegacyV12LocalReservations(db, r.run_id);
+    if (res.recoveredCount > 0) {
+      recoveredRuns += 1;
+      recoveredCount += res.recoveredCount;
+    }
+  }
+  return { recoveredRuns, recoveredCount };
+}
+
 export function canResumeBudgetPausedRun(
   db: TekonDatabase,
   runId: string,
 ):
   | { ok: true }
   | { ok: false; dimension: RunBudgetDimension; limit: number; current: number; reason?: string } {
+  // Block resume whenever pre-v13 legacy local reservations remain unconverted (even when budget limits are null! A4-MF-24)
+  const legacyResRow = db
+    .prepare(
+      `select count(*) as cnt from run_budget_reservations
+       where run_id = ? and local_exec_lease_id = 'legacy_v12_pre_migration'`,
+    )
+    .get(runId) as { cnt: number } | undefined;
+  if (Number(legacyResRow?.cnt ?? 0) > 0) {
+    return {
+      ok: false,
+      dimension: 'maxAttempts',
+      limit: 0,
+      current: Number(legacyResRow!.cnt),
+      reason: 'LEGACY_V12_RESERVATION_UNRECOVERED',
+    };
+  }
   const snap = getRunBudgetSnapshot(db, runId);
   if (!snap || !snap.limits) return { ok: true };
   const { limits, usage, trip } = snap;
-  // Unknown-usage / unknown-pricing / interrupted remote trips AND unacknowledged historical unknown cost
-  // MUST NOT resume without explicit operator budget adjustment!
+  // Unbounded call cap trip requires explicit ack; unknown-consumption recovery is governed strictly
+  // by LIVE unresolved unknown events vs acknowledged rowid high-water marks (closes A4-MF-21!)
   const tripMeta = trip as
     | (RunBudgetTripRecord & {
         operatorAcknowledgedAt?: string;
@@ -1945,10 +3475,7 @@ export function canResumeBudgetPausedRun(
   if (
     tripMeta &&
     !tripMeta.operatorAcknowledgedAt &&
-    (tripMeta.reason === 'USAGE_UNKNOWN' ||
-      tripMeta.reason === 'PRICING_OR_USAGE_UNKNOWN' ||
-      tripMeta.reason === 'REMOTE_USAGE_UNKNOWN_AFTER_INTERRUPT' ||
-      tripMeta.reason === 'UNBOUNDED_CALL_FOR_HARD_BUDGET')
+    tripMeta.reason === 'UNBOUNDED_CALL_FOR_HARD_BUDGET'
   ) {
     return {
       ok: false,
@@ -1958,9 +3485,16 @@ export function canResumeBudgetPausedRun(
       reason: 'UNKNOWN_CONSUMPTION_REQUIRES_BUDGET_ACK',
     };
   }
-  const ackedUnknownTokens = tripMeta?.acknowledgedUnknownTokensCount ?? 0;
-  const ackedUnknownCost = tripMeta?.acknowledgedUnknownCostCount ?? 0;
-  if (limits.maxTokens !== undefined && usage.unknownTokensCount > ackedUnknownTokens) {
+  const unresolved = queryUnresolvedUnknownEvents(db, runId);
+  const ackedUnknownTokensRowid = snap.acknowledgedUnknownTokensMaxRowid ?? 0;
+  const ackedUnknownCostRowid = snap.acknowledgedUnknownCostMaxRowid ?? 0;
+  const unackedTokensByRowid = unresolved.unresolvedUnknownTokens.some(
+    (u) => u.rowid > ackedUnknownTokensRowid,
+  );
+  const unackedCostByRowid = unresolved.unresolvedUnknownCost.some(
+    (u) => u.rowid > ackedUnknownCostRowid,
+  );
+  if (limits.maxTokens !== undefined && unackedTokensByRowid) {
     return {
       ok: false,
       dimension: 'maxTokens',
@@ -1969,7 +3503,7 @@ export function canResumeBudgetPausedRun(
       reason: 'UNKNOWN_CONSUMPTION_REQUIRES_BUDGET_ACK',
     };
   }
-  if (limits.maxCostUsd !== undefined && usage.unknownCostCount > ackedUnknownCost) {
+  if (limits.maxCostUsd !== undefined && unackedCostByRowid) {
     return {
       ok: false,
       dimension: 'maxCostUsd',
@@ -2033,6 +3567,8 @@ export function ensureBudgetTripSessionEvent(
     runId: string;
     sessionId: string | null;
     budgetNotificationId?: string | null;
+    /** Explicit frozen trip notification (v13 callers pass this so we never guess latest notification!). */
+    tripNotification?: FrozenTripNotification | null;
     nowIso?: string;
   },
 ): EnsureBudgetTripSessionEventResult {
@@ -2040,11 +3576,12 @@ export function ensureBudgetTripSessionEvent(
     return {
       inserted: false,
       seq: null,
-      budgetNotificationId: input.budgetNotificationId ?? null,
+      budgetNotificationId: input.tripNotification?.id ?? input.budgetNotificationId ?? null,
       event: null,
     };
   }
   const nowIso = input.nowIso ?? new Date().toISOString();
+  const explicitNotifId = input.tripNotification?.id ?? input.budgetNotificationId ?? null;
   const tx = db.transaction((): EnsureBudgetTripSessionEventResult => {
     const hasNotifTable = Boolean(
       db
@@ -2053,15 +3590,14 @@ export function ensureBudgetTripSessionEvent(
     );
     let notifRow: { id: string; session_event_seq: number | null } | undefined;
     if (hasNotifTable) {
-      if (input.budgetNotificationId) {
+      if (explicitNotifId) {
         notifRow = db
           .prepare('select id, session_event_seq from run_budget_notifications where id = ?')
-          .get(input.budgetNotificationId) as
+          .get(explicitNotifId) as
           | { id: string; session_event_seq: number | null }
           | undefined;
       } else {
-        // Match the latest notification for this run REGARDLESS of `delivered_at` so a post-delivery
-        // Workbench callback recognizes the already-persisted event and NEVER emits a duplicate!
+        // Legacy fallback only when caller didn't supply an explicit frozen notification ID
         notifRow = db
           .prepare(
             `select id, session_event_seq from run_budget_notifications
@@ -2072,7 +3608,7 @@ export function ensureBudgetTripSessionEvent(
       }
     }
 
-    const resolvedNotifId = notifRow?.id ?? input.budgetNotificationId ?? null;
+    const resolvedNotifId = notifRow?.id ?? explicitNotifId;
     if (notifRow && notifRow.session_event_seq !== null) {
       return {
         inserted: false,

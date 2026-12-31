@@ -51,6 +51,7 @@ import {
   createStreamingLineRedactor,
   createWorkerEnrollment,
   createWorkerReassignIntent,
+  markWorkerReassignIntentReservationState,
   createWriteQueue,
   defaultWorkerLocalPolicy,
   enqueueWorkerBudgetSettlementInTx,
@@ -743,6 +744,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
           hasGui: false,
           computerUse: false,
           labels: ['linux'],
+          protocolFeatures: ['execution_token_v1'],
         },
         policySummary: policy,
         maxConcurrency: 1,
@@ -1029,6 +1031,19 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         expectedAttempt: 1,
         nextAttempt: 2,
       });
+      markWorkerReassignIntentReservationState(hubDb, c2ReassignResId, 1);
+      markWorkerReassignIntentReservationState(hubDb, c2ReassignResId, 2);
+      // Verify physical/operator exit is required before reassignment (MF-03)
+      expect(() =>
+        resumeInterruptedWorkerJob(hubDb, {
+          jobId: c2.jobId,
+          actor: owner,
+          reservationId: c2ReassignResId,
+        }),
+      ).toThrow(/WORKER_PROCESS_EXIT_UNVERIFIED/u);
+      hubDb
+        .prepare('update hub_worker_job_attempts set operator_exit_acked_at = ? where job_id = ? and attempt = 1')
+        .run(new Date().toISOString(), c2.jobId);
       const resumedC2 = resumeInterruptedWorkerJob(hubDb, {
         jobId: c2.jobId,
         actor: owner,
@@ -1254,11 +1269,13 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
       expect(wipRec2.wip).toBe(true);
 
       // 7. Inline document descriptor verification & tamper detection
+      const c2Live = getWorkerJob(hubDb, c2.jobId);
       const done2 = completeWorkerJob(hubDb, {
         jobId: c2.jobId,
         workerId: modern.worker.id,
         principalId: modern.worker.principalId,
         leaseId: c2.envelope.leaseId,
+        executionToken: c2Live?.activeExecutionToken,
         status: 'completed',
         result: { summary: 'done', documentContent: '# Report\nAll clean.' },
       });
@@ -1282,6 +1299,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
       // 8. Run cancel cascade & idempotent Hub migration re-run
       const j3 = enqueueWorkerJob(hubDb, {
         projectId: 'proj_1',
+        workspaceDbId: 'ws_cascade_test',
         runId: 'run_cascade',
         nodeId: 'n1',
         jobKind: 'node_exec',
@@ -1291,6 +1309,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
       const cascade = cancelWorkerJobsForRun(hubDb, {
         projectId: 'proj_1',
         runId: 'run_cascade',
+        workspaceDbId: 'ws_cascade_test',
         actor: owner,
       });
       expect(cascade.cancelledJobIds).toContain(j3.id);
@@ -2119,6 +2138,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
           sandboxModes: ['workspace-write'],
           maxConcurrency: 4,
           protocolVersion: 1,
+          protocolFeatures: [...WORKER_PROTOCOL_FEATURES],
           supportedFeatures: [...WORKER_PROTOCOL_FEATURES],
         },
         policySummary: summarizeWorkerPolicy(defaultWorkerLocalPolicy()),
@@ -2265,8 +2285,24 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         .prepare(`select id from run_budget_reservations where id = ?`)
         .get(`wres:${jProg.id}:a1000000:inv1`);
       expect(activeRes).toBeDefined();
+      // Remove any non-quarantined synthetic test rows before the next flush; quarantined collision
+      // keys remain immutable in `hub_worker_outbox_quarantined_keys` and are skipped automatically.
+      expect(
+        (
+          hubDb
+            .prepare(
+              `select count(*) as cnt from hub_worker_outbox_quarantined_keys
+               where idempotency_key in ('fake_res_mismatch', 'missing_run_outbox')`,
+            )
+            .get() as { cnt: number }
+        ).cnt,
+      ).toBeGreaterThanOrEqual(1);
       hubDb
-        .prepare(`delete from hub_worker_budget_outbox where idempotency_key in ('fake_res_mismatch', 'missing_run_outbox')`)
+        .prepare(
+          `delete from hub_worker_budget_outbox
+           where idempotency_key in ('fake_res_mismatch', 'missing_run_outbox')
+             and idempotency_key not in (select idempotency_key from hub_worker_outbox_quarantined_keys)`,
+        )
         .run();
 
       // 6. Revoking worker principal atomically enqueues outbox row and settles real project ledger!
@@ -2483,9 +2519,10 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         maxCallTokens: 1000, maxCallCostUsd: 0.5, driver: 'claude-code', model: 'claude-sonnet-4-5',
       }).allowed).toBe(true);
       markWorkerJobDispatchAdmitted(hDb, { jobId: jClaude.id, attempt: 1, leaseId: clC.envelope.leaseId, workerId: w.worker.id });
-      startWorkerJobLease(hDb, { jobId: jClaude.id, workerId: w.worker.id, principalId: w.worker.principalId, leaseId: clC.envelope.leaseId });
+      const stClaude = startWorkerJobLease(hDb, { jobId: jClaude.id, workerId: w.worker.id, principalId: w.worker.principalId, leaseId: clC.envelope.leaseId });
       completeWorkerJob(hDb, {
         jobId: jClaude.id, workerId: w.worker.id, principalId: w.worker.principalId, leaseId: clC.envelope.leaseId,
+        executionToken: stClaude.activeExecutionToken,
         status: 'completed',
         result: {
           summary: 'claude ok',
@@ -2512,10 +2549,11 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         maxCallTokens: 100, maxCallCostUsd: 0.0001, driver: 'mock', model: 'mock-default',
       }).allowed).toBe(true);
       markWorkerJobDispatchAdmitted(hDb, { jobId: jSpoof.id, attempt: 1, leaseId: clS.envelope.leaseId, workerId: w.worker.id });
-      startWorkerJobLease(hDb, { jobId: jSpoof.id, workerId: w.worker.id, principalId: w.worker.principalId, leaseId: clS.envelope.leaseId });
+      const stSpoof = startWorkerJobLease(hDb, { jobId: jSpoof.id, workerId: w.worker.id, principalId: w.worker.principalId, leaseId: clS.envelope.leaseId });
       expect(() =>
         completeWorkerJob(hDb, {
           jobId: jSpoof.id, workerId: w.worker.id, principalId: w.worker.principalId, leaseId: clS.envelope.leaseId,
+          executionToken: stSpoof.activeExecutionToken,
           status: 'completed',
           result: { summary: 'spoofed', usage: { inputTokens: 60, outputTokens: 40, driver: 'codex', model: 'gpt-5' } },
         }),
@@ -2549,7 +2587,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
       expect(getRunBudgetSnapshot(pDb, 'run_r6')!.usage.activeFanout).toBe(0);
 
       // 4c. Mismatched release_reservation outbox (wrong jobId/runId) MUST STILL fail with failed=1 and NOT delete real reservation!
-      pDb.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_r6'`).run();
+      pDb.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_r6'`).run();
       expect(reserveRunBudgetSlot(pDb, {
         reservationId: `wres:j_badrel_4c:a1:inv1`, runId: 'run_r6', kind: 'worker_job',
         workerJobId: 'j_badrel_4c', workerAttempt: 1, invocationId: 'inv1', attemptUnits: 1, fanoutSlots: 1,
@@ -2566,7 +2604,12 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
       const flBadRel = await flushPendingWorkerBudgetOutbox(hDb, { resolveProjectDb: async () => ({ db: pDb }) });
       expect(flBadRel.failed).toBe(1);
       expect(pDb.prepare(`select id from run_budget_reservations where id = ?`).get(`wres:j_badrel_4c:a1:inv1`)).toBeDefined();
-      hDb.prepare(`delete from hub_worker_budget_outbox where idempotency_key = 'bad_release_identity'`).run();
+      // `bad_release_identity` is automatically quarantined as immutable collision evidence and skipped by future flushes.
+      expect(
+        hDb
+          .prepare(`select idempotency_key from hub_worker_outbox_quarantined_keys where idempotency_key = 'bad_release_identity'`)
+          .get(),
+      ).toBeDefined();
 
       // 4d. Duplicate idempotencyKey with DIFFERENT jobId MUST fail with BUDGET_RESERVATION_MISMATCH!
       expect(() =>
@@ -2615,6 +2658,12 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
       });
       const clT = claimNextWorkerJob(hDb, { workerId: w.worker.id, principalId: w.worker.principalId, userHome: home })!;
       markWorkerJobDispatchAdmitted(hDb, { jobId: jTrans.id, attempt: 1, leaseId: clT.envelope.leaseId, workerId: w.worker.id });
+      startWorkerJobLease(hDb, {
+        jobId: jTrans.id,
+        workerId: w.worker.id,
+        principalId: w.worker.principalId,
+        leaseId: clT.envelope.leaseId,
+      });
       const moved = transitionInFlightJob(hDb, {
         jobId: jTrans.id, expectedAttempt: 1, to: 'interrupted', errorMessage: 'direct transition',
       });
@@ -2823,7 +2872,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
       });
       const clF = claimNextWorkerJob(hDb, { workerId: w.worker.id, principalId: w.worker.principalId, userHome: home })!;
       markWorkerJobDispatchAdmitted(hDb, { jobId: jFailSec.id, attempt: 1, leaseId: clF.envelope.leaseId, workerId: w.worker.id });
-      startWorkerJobLease(hDb, { jobId: jFailSec.id, workerId: w.worker.id, principalId: w.worker.principalId, leaseId: clF.envelope.leaseId });
+      const stFailSec = startWorkerJobLease(hDb, { jobId: jFailSec.id, workerId: w.worker.id, principalId: w.worker.principalId, leaseId: clF.envelope.leaseId });
       reserveRunBudgetSlot(pDb, {
         runId: 'run_r8',
         reservationId: `wres:${jFailSec.id}:a1:inv1`,
@@ -2838,6 +2887,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
       });
       const failedClean = completeWorkerJob(hDb, {
         jobId: jFailSec.id, workerId: w.worker.id, principalId: w.worker.principalId, leaseId: clF.envelope.leaseId,
+        executionToken: stFailSec.activeExecutionToken,
         status: 'failed',
         errorMessage: 'boom',
         result: {
@@ -3004,14 +3054,18 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         expectedAttempt: 1,
         nextAttempt: 2,
       });
+      markWorkerReassignIntentReservationState(hDb, resA, 1);
       reserveRunBudgetSlot(pDb, {
         runId: 'run_r8', reservationId: resA, kind: 'worker_reassign',
         workerJobId: jRea.id, workerAttempt: 2, invocationId: 'reassign', reassignmentUnits: 1,
       });
+      markWorkerReassignIntentReservationState(hDb, resA, 2);
+      markWorkerReassignIntentReservationState(hDb, resB, 1);
       reserveRunBudgetSlot(pDb, {
         runId: 'run_r8', reservationId: resB, kind: 'worker_reassign',
         workerJobId: jRea.id, workerAttempt: 2, invocationId: 'reassign', reassignmentUnits: 1,
       });
+      markWorkerReassignIntentReservationState(hDb, resB, 2);
       const wonA = resumeInterruptedWorkerJob(hDb, {
         jobId: jRea.id, actor: owner, expectedAttempt: 1, reservationId: resA,
       });
@@ -3424,7 +3478,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
     const hDb = openHubDatabase({ userHome: home });
     const projDbDir = join(repo, '.tekon');
     mkdirSync(projDbDir, { recursive: true });
-    const pDb = openTekonDatabase({ filename: join(projDbDir, 'tekon.db') });
+    const pDb = openTekonDatabase({ filename: join(projDbDir, 'tekon.sqlite') });
     migrateDatabase(pDb);
     const owner = createOwnerLocalPrincipal();
     const now = new Date().toISOString();
@@ -3768,6 +3822,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         ttlMs: 1_000,
         ownerPid: 999_999_999,
       });
+      markWorkerReassignIntentReservationState(hDb, abResId, 1);
       reserveRunBudgetSlot(pDb, {
         runId: 'run_r9',
         reservationId: abResId,
@@ -3777,11 +3832,14 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         invocationId: 'reassign',
         reassignmentUnits: 1,
       });
+      markWorkerReassignIntentReservationState(hDb, abResId, 2);
       expect(
         abortWorkerReassignIntent(hDb, abResId, { onlyIfDeadOrExpired: true, enqueueReleaseOutbox: true }),
       ).toBe(true);
       expect(getWorkerReassignIntentStatus(hDb, abResId)).toBe('aborted');
       // Even if immediate release had failed, flushing durable outbox releases reservation cleanly!
+      const pDbWsId = (pDb.prepare('select workspace_db_id from project_instance_meta where id = 1').get() as { workspace_db_id: string }).workspace_db_id;
+      hDb.prepare('update hub_worker_jobs set workspace_db_id = ?, owner_workspace_db_id = ? where id = ?').run(pDbWsId, pDbWsId, jNoRes.id);
       const flAb = await flushPendingWorkerBudgetOutbox(hDb, { resolveProjectDb: async () => ({ db: pDb }) });
       expect(flAb.failed).toBe(0);
       expect(getRunBudgetSnapshot(pDb, 'run_r9')!.usage.reservedReassignments).toBe(0);
@@ -3796,6 +3854,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         targetWorkerId: w.worker.id,
         crossBoundaryApproved: true,
         approvedWorkerId: w.worker.id,
+        workspaceDbId: pDbWsId,
         payload: { prompt: 'sync freeze' },
         actor: owner,
       });
@@ -3824,6 +3883,12 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         invocationId: 'inv1',
         attemptUnits: 1,
         fanoutSlots: 1,
+      });
+      startWorkerJobLease(hDb, {
+        jobId: jSync.id,
+        workerId: w.worker.id,
+        principalId: w.worker.principalId,
+        leaseId: clSync.envelope.leaseId,
       });
       settleInterruptedWorkerJobsBudget(hDb, [jSync.id]);
       // Simulate Hub ack lost before settled_at written, then tighten maxTokens=100 -> replay MUST succeed without mismatch!
@@ -4327,6 +4392,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         targetWorkerId: w.worker.id,
         crossBoundaryApproved: true,
         approvedWorkerId: w.worker.id,
+        workspaceDbId: pDbWsId,
         payload: { prompt: 'invalid usage model test' },
         actor: owner,
       });
@@ -4345,7 +4411,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         leaseId: clInv.envelope.leaseId,
       });
       pDb
-        .prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_json = null where id = 'run_r9'`)
+        .prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0, budget_json = null where id = 'run_r9'`)
         .run();
       const rInv = reserveRunBudgetSlot(pDb, {
         runId: 'run_r9',
@@ -4388,6 +4454,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         workerId: w.worker.id,
         principalId: w.worker.principalId,
         leaseId: stInv.leaseId!,
+        executionToken: stInv.activeExecutionToken,
         status: 'failed',
         errorMessage: 'invalid model fallback',
         result: { usage: { inputTokens: 50, outputTokens: 20, driver: 'mock', model: 'other-model' } },
@@ -4411,6 +4478,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         targetWorkerId: w.worker.id,
         crossBoundaryApproved: true,
         approvedWorkerId: w.worker.id,
+        workspaceDbId: pDbWsId,
         payload: { prompt: 'daemon post-exec error usage test' },
         actor: owner,
       });
@@ -4465,7 +4533,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
               principalId: w.worker.principalId,
               leaseId: clDaemon.envelope.leaseId,
             });
-            return new Response(JSON.stringify({ leaseExpiresAt: st.leaseExpiresAt }), { status: 200 });
+            return new Response(JSON.stringify({ leaseExpiresAt: st.leaseExpiresAt, executionToken: st.activeExecutionToken }), { status: 200 });
           }
           if (url.endsWith('/api/worker/job/complete')) {
             postedFailureBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
@@ -4474,6 +4542,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
               workerId: w.worker.id,
               principalId: w.worker.principalId,
               leaseId: clDaemon.envelope.leaseId,
+              executionToken: typeof postedFailureBody.executionToken === 'string' ? postedFailureBody.executionToken : undefined,
               status: 'failed',
               errorMessage: String(postedFailureBody.errorMessage ?? 'failed'),
               result: postedFailureBody.result as Record<string, unknown> | undefined,
@@ -4928,6 +4997,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         targetWorkerId: w.worker.id,
         crossBoundaryApproved: true,
         approvedWorkerId: w.worker.id,
+        workspaceDbId: pDbWsId,
         payload: { prompt: 'codex omitted model daemon failure' },
         actor: owner,
       });
@@ -4981,7 +5051,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
               principalId: w.worker.principalId,
               leaseId: clCodexOmit.envelope.leaseId,
             });
-            return new Response(JSON.stringify({ leaseExpiresAt: st.leaseExpiresAt }), { status: 200 });
+            return new Response(JSON.stringify({ leaseExpiresAt: st.leaseExpiresAt, executionToken: st.activeExecutionToken }), { status: 200 });
           }
           if (url.endsWith('/api/worker/job/complete')) {
             const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
@@ -4990,6 +5060,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
               workerId: w.worker.id,
               principalId: w.worker.principalId,
               leaseId: clCodexOmit.envelope.leaseId,
+              executionToken: typeof body.executionToken === 'string' ? body.executionToken : undefined,
               status: 'failed',
               errorMessage: String(body.errorMessage ?? 'failed'),
               result: body.result as Record<string, unknown> | undefined,
@@ -5022,6 +5093,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         targetWorkerId: w.worker.id,
         crossBoundaryApproved: true,
         approvedWorkerId: w.worker.id,
+        workspaceDbId: pDbWsId,
         payload: { prompt: 'claude omitted model completed' },
         actor: owner,
       });
@@ -5045,7 +5117,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
           driver: 'claude-code',
         }).allowed,
       ).toBe(true);
-      startWorkerJobLease(hDb, {
+      const stClaudeOmit = startWorkerJobLease(hDb, {
         jobId: jClaudeOmit.id,
         workerId: w.worker.id,
         principalId: w.worker.principalId,
@@ -5056,6 +5128,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
         workerId: w.worker.id,
         principalId: w.worker.principalId,
         leaseId: clClaudeOmit.envelope.leaseId,
+        executionToken: stClaudeOmit.activeExecutionToken,
         status: 'completed',
         result: { summary: 'claude ok', usage: { inputTokens: 50, outputTokens: 20 } },
       });
@@ -5809,6 +5882,8 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
           invocationId: 'reassign',
           reassignmentUnits: 1,
         });
+        markWorkerReassignIntentReservationState(hDb, resRaceA, 1);
+        markWorkerReassignIntentReservationState(hDb, resRaceA, 2);
         reserveRunBudgetSlot(pDb, {
           runId: 'run_r9',
           reservationId: resRaceB,
@@ -5818,6 +5893,12 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
           invocationId: 'reassign',
           reassignmentUnits: 1,
         });
+        markWorkerReassignIntentReservationState(hDb2, resRaceB, 1);
+        markWorkerReassignIntentReservationState(hDb2, resRaceB, 2);
+        // Mark prior attempt 1 exit verified so cross-process reassignment race exercises CAS contention cleanly
+        hDb
+          .prepare('update hub_worker_job_attempts set operator_exit_acked_at = ? where job_id = ? and attempt = 1')
+          .run(new Date().toISOString(), jRace22.id);
         // Now race TWO competing reassignment intents across TWO REAL OS CHILD PROCESSES
         // synchronized on a file barrier against the SAME file-backed hub.sqlite (TRUE cross-process lock contention)!
         const barrierDir22 = makeTmpDir('tekon-r22-xproc-rea-');
@@ -5847,6 +5928,7 @@ describe('Worker routing pin-block, TTL CAS, auth, cancel, progress, WIP & descr
                   actor: ${JSON.stringify(owner)},
                   expectedAttempt: 1,
                   reservationId: ${JSON.stringify(resId)},
+                  targetWorkerId: null,
                 });
                 process.stdout.write(JSON.stringify({ ok: true }));
               } catch (e) {

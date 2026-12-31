@@ -1,8 +1,32 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { openTekonDatabase, type TekonDatabase } from '../db/connection.js';
+import { parseJsonObjectStrict } from '../db/json-strict.js';
+import { getProjectWorkspaceDbId } from '../db/migrations.js';
+import {
+  isCrossTargetCollisionRow,
+  quarantineForeignOrCrossTargetRowsInTx,
+  type RawOutboxRowForCollision,
+} from '../hub/outbox-collision.js';
+import {
+  DEFAULT_ENGINE_WORKER_QUEUE_TTL_MS,
+  nodePlacementSchema,
+  normalizePlacementLabels,
+  type NodePlacement,
+  type WorkerAttentionReason,
+} from '../types/domain.js';
+import { TekonDomainError } from '../workflow/errors.js';
+import {
+  computeWorkerAttemptApprovalRequired,
+  markWorkerJobAttemptAdmittedInTx,
+  markWorkerJobAttemptExecutedInTx,
+  readWorkerJobAttempt,
+  requestWorkerJobAttemptStopInTx,
+  syncWorkerJobAttemptOnClaimInTx,
+  upsertWorkerJobAttemptOnEnqueueInTx,
+} from './worker-budget-accounting.js';
 import {
   assertArtifactDescriptorMatches,
   describeArtifactBytes,
@@ -19,6 +43,7 @@ import {
 import { assertRegisteredProjectRepoIdentity, getHubProject } from '../hub/project-registry.js';
 import { redactSecrets, scanTextForSecrets } from '../security/secrets.js';
 import {
+  computeCanonicalUsageTokens,
   deliverPendingBudgetNotifications,
   getRunBudgetSnapshot,
   releaseRunBudgetReservation,
@@ -43,6 +68,7 @@ import {
   getHubWorker,
 } from './worker-registry.js';
 import { isCrossTrustBoundaryWorker, workerSatisfiesRequest } from './worker-router.js';
+import { isJobBoundToWorkspace } from './worker-budget-accounting.js';
 
 export interface WorkerBudgetOutboxInput {
   idempotencyKey: string;
@@ -52,7 +78,7 @@ export interface WorkerBudgetOutboxInput {
   attempt: number;
   invocationId?: string | null;
   reservationId?: string | null;
-  source: 'worker_job' | 'worker_reassign' | 'release_reservation';
+  source: 'worker_job' | 'worker_reassign' | 'release_reservation' | 'worker_usage_adjustment';
   attemptUnits: number;
   reassignmentUnits?: number;
   usage?: {
@@ -160,19 +186,22 @@ export function extractWorkerJobUsageForOutbox(
     typeof rawUsage.outputTokens === 'number' && Number.isFinite(rawUsage.outputTokens)
       ? rawUsage.outputTokens
       : null;
-  if (inTok === null || outTok === null) return null;
+  const costUsd =
+    typeof rawUsage.costUsd === 'number' && Number.isFinite(rawUsage.costUsd) && rawUsage.costUsd >= 0
+      ? rawUsage.costUsd
+      : null;
+  const hasTokens = inTok !== null && outTok !== null;
+  if (!hasTokens && costUsd === null) return null;
   const cachedTok =
-    typeof rawUsage.cachedTokens === 'number' && Number.isFinite(rawUsage.cachedTokens)
+    hasTokens && typeof rawUsage.cachedTokens === 'number' && Number.isFinite(rawUsage.cachedTokens)
       ? rawUsage.cachedTokens
       : undefined;
   const cacheWriteTok =
-    typeof rawUsage.cacheWriteTokens === 'number' && Number.isFinite(rawUsage.cacheWriteTokens)
+    hasTokens &&
+    typeof rawUsage.cacheWriteTokens === 'number' &&
+    Number.isFinite(rawUsage.cacheWriteTokens)
       ? rawUsage.cacheWriteTokens
       : undefined;
-  const costUsd =
-    typeof rawUsage.costUsd === 'number' && Number.isFinite(rawUsage.costUsd)
-      ? rawUsage.costUsd
-      : null;
   const { driver: reportedDriver, model: reportedModel } = resolveEffectivePricingIdentity({
     usageDriver: rawUsage.driver,
     usageModel: rawUsage.model,
@@ -180,8 +209,7 @@ export function extractWorkerJobUsageForOutbox(
     jobPayloadModel: job.payload.model,
   });
   return {
-    inputTokens: inTok,
-    outputTokens: outTok,
+    ...(hasTokens ? { inputTokens: inTok, outputTokens: outTok } : {}),
     ...(cachedTok !== undefined ? { cachedTokens: cachedTok } : {}),
     ...(cacheWriteTok !== undefined ? { cacheWriteTokens: cacheWriteTok } : {}),
     costUsd,
@@ -414,10 +442,193 @@ export function enqueueWorkerBudgetSettlementInTx(
  * Flushes pending durable budget settlement outbox entries into their authoritative project DBs.
  * Retries idempotently across Hub restarts and temporary project DB unavailability.
  */
+/**
+ * Atomically promotes any `pending_base` stop-ack dimension adjustments stored on
+ * `hub_worker_job_attempts` once the base `worker_job` event is settled in Project DB.
+ * Shared by both async outbox flush and synchronous CLI/core settlement! (MF-01)
+ */
+function promotePendingBaseAdjustmentsInTx(
+  hubDb: TekonDatabase,
+  input: {
+    projectId: string;
+    runId: string;
+    jobId: string;
+    attempt: number;
+    settledBaseEv: {
+      tokens: number;
+      cost_usd: number;
+      tokens_known: number;
+      cost_known: number;
+      reserved_driver: string | null;
+    };
+    nowIso: string;
+  },
+): void {
+  const { projectId, runId, jobId, attempt, settledBaseEv, nowIso } = input;
+  const settledAtt = readWorkerJobAttempt(hubDb, jobId, attempt);
+  if (
+    !settledAtt ||
+    (settledAtt.stop_acked_tokens_state !== 'pending_base' &&
+      settledAtt.stop_acked_cost_state !== 'pending_base')
+  ) {
+    return;
+  }
+  const frozenPricing = settledAtt.stop_acked_pricing_json
+    ? parseJsonObjectStrict(settledAtt.stop_acked_pricing_json)
+    : null;
+  const pDriver =
+    frozenPricing?.ok && typeof frozenPricing.value.driver === 'string'
+      ? frozenPricing.value.driver
+      : (settledBaseEv.reserved_driver ?? undefined);
+  const pModel =
+    frozenPricing?.ok && typeof frozenPricing.value.model === 'string'
+      ? frozenPricing.value.model
+      : undefined;
+  const keysForAdj = {
+    tokensAdjKey: `worker_usage_adj:${jobId}:${attempt}:inv1:tokens`,
+    costAdjKey: `worker_usage_adj:${jobId}:${attempt}:inv1:cost`,
+  };
+  if (settledAtt.stop_acked_tokens_state === 'pending_base' && settledAtt.stop_acked_tokens_json) {
+    const pt = parseJsonObjectStrict(settledAtt.stop_acked_tokens_json);
+    const tokCalc = pt.ok ? computeCanonicalUsageTokens(pDriver, pt.value) : null;
+    if (pt.ok && tokCalc?.ok) {
+      const repTok = tokCalc.tokens;
+      if (Number(settledBaseEv.tokens_known) === 1) {
+        const nextSt = repTok === Number(settledBaseEv.tokens) ? 'base_already_known' : 'conflict';
+        hubDb
+          .prepare('update hub_worker_job_attempts set stop_acked_tokens_state = ?, updated_at = ? where job_id = ? and attempt = ?')
+          .run(nextSt, nowIso, jobId, attempt);
+      } else if (repTok >= Number(settledBaseEv.tokens)) {
+        const nextUsageObj = {
+          inputTokens: Number(pt.value.inputTokens),
+          outputTokens: Number(pt.value.outputTokens),
+          ...(pt.value.cachedTokens != null ? { cachedTokens: Number(pt.value.cachedTokens) } : {}),
+          ...(pt.value.cacheWriteTokens != null ? { cacheWriteTokens: Number(pt.value.cacheWriteTokens) } : {}),
+          ...(pDriver ? { driver: pDriver } : {}),
+          ...(pModel ? { model: pModel } : {}),
+        };
+        const nextUsageJson = JSON.stringify(nextUsageObj);
+        const existingAdj = hubDb
+          .prepare('select usage_json, project_id, run_id, job_id, attempt from hub_worker_budget_outbox where idempotency_key = ?')
+          .get(keysForAdj.tokensAdjKey) as
+          | { usage_json: string | null; project_id: string; run_id: string; job_id: string; attempt: number }
+          | undefined;
+        if (
+          existingAdj &&
+          (existingAdj.usage_json !== nextUsageJson ||
+            existingAdj.project_id !== projectId ||
+            existingAdj.run_id !== runId ||
+            existingAdj.job_id !== jobId ||
+            Number(existingAdj.attempt) !== attempt)
+        ) {
+          hubDb
+            .prepare(
+              `insert or ignore into hub_worker_outbox_quarantined_keys (idempotency_key, conflict_key, detected_at)
+               values (?, ?, ?)`,
+            )
+            .run(keysForAdj.tokensAdjKey, `pending_base_tokens_conflict:${jobId}:${attempt}`, nowIso);
+          hubDb
+            .prepare(`update hub_worker_job_attempts set stop_acked_tokens_state = 'conflict', updated_at = ? where job_id = ? and attempt = ?`)
+            .run(nowIso, jobId, attempt);
+        } else {
+          enqueueWorkerBudgetSettlementInTx(hubDb, {
+            idempotencyKey: keysForAdj.tokensAdjKey,
+            projectId,
+            runId,
+            jobId,
+            attempt,
+            invocationId: 'inv1',
+            source: 'worker_usage_adjustment',
+            attemptUnits: 0,
+            usage: nextUsageObj,
+            nowIso,
+          });
+          hubDb
+            .prepare(`update hub_worker_job_attempts set stop_acked_tokens_state = 'adjustment_enqueued', updated_at = ? where job_id = ? and attempt = ?`)
+            .run(nowIso, jobId, attempt);
+        }
+      } else {
+        hubDb
+          .prepare(`update hub_worker_job_attempts set stop_acked_tokens_state = 'conflict', updated_at = ? where job_id = ? and attempt = ?`)
+          .run(nowIso, jobId, attempt);
+      }
+    }
+  }
+  if (settledAtt.stop_acked_cost_state === 'pending_base' && settledAtt.stop_acked_cost_json) {
+    const pc = parseJsonObjectStrict(settledAtt.stop_acked_cost_json);
+    if (pc.ok && typeof pc.value.costUsd === 'number' && Number.isFinite(pc.value.costUsd)) {
+      const repCost = pc.value.costUsd;
+      if (Number(settledBaseEv.cost_known) === 1) {
+        const nextSt =
+          Math.abs(repCost - Number(settledBaseEv.cost_usd)) <= 1e-9
+            ? 'base_already_known'
+            : 'conflict';
+        hubDb
+          .prepare('update hub_worker_job_attempts set stop_acked_cost_state = ?, updated_at = ? where job_id = ? and attempt = ?')
+          .run(nextSt, nowIso, jobId, attempt);
+      } else if (repCost + 1e-9 >= Number(settledBaseEv.cost_usd)) {
+        const nextCostUsageObj = {
+          costUsd: repCost,
+          ...(pDriver ? { driver: pDriver } : {}),
+          ...(pModel ? { model: pModel } : {}),
+        };
+        const nextCostUsageJson = JSON.stringify(nextCostUsageObj);
+        const existingCostAdj = hubDb
+          .prepare('select usage_json, project_id, run_id, job_id, attempt from hub_worker_budget_outbox where idempotency_key = ?')
+          .get(keysForAdj.costAdjKey) as
+          | { usage_json: string | null; project_id: string; run_id: string; job_id: string; attempt: number }
+          | undefined;
+        if (
+          existingCostAdj &&
+          (existingCostAdj.usage_json !== nextCostUsageJson ||
+            existingCostAdj.project_id !== projectId ||
+            existingCostAdj.run_id !== runId ||
+            existingCostAdj.job_id !== jobId ||
+            Number(existingCostAdj.attempt) !== attempt)
+        ) {
+          hubDb
+            .prepare(
+              `insert or ignore into hub_worker_outbox_quarantined_keys (idempotency_key, conflict_key, detected_at)
+               values (?, ?, ?)`,
+            )
+            .run(keysForAdj.costAdjKey, `pending_base_cost_conflict:${jobId}:${attempt}`, nowIso);
+          hubDb
+            .prepare(`update hub_worker_job_attempts set stop_acked_cost_state = 'conflict', updated_at = ? where job_id = ? and attempt = ?`)
+            .run(nowIso, jobId, attempt);
+        } else {
+          enqueueWorkerBudgetSettlementInTx(hubDb, {
+            idempotencyKey: keysForAdj.costAdjKey,
+            projectId,
+            runId,
+            jobId,
+            attempt,
+            invocationId: 'inv1',
+            source: 'worker_usage_adjustment',
+            attemptUnits: 0,
+            usage: nextCostUsageObj,
+            nowIso,
+          });
+          hubDb
+            .prepare(`update hub_worker_job_attempts set stop_acked_cost_state = 'adjustment_enqueued', updated_at = ? where job_id = ? and attempt = ?`)
+            .run(nowIso, jobId, attempt);
+        }
+      } else {
+        hubDb
+          .prepare(`update hub_worker_job_attempts set stop_acked_cost_state = 'conflict', updated_at = ? where job_id = ? and attempt = ?`)
+          .run(nowIso, jobId, attempt);
+      }
+    }
+  }
+}
+
+const orphanPendingBaseCursorByScope = new Map<string, { jobId: string; attempt: number }>();
+
 export async function flushPendingWorkerBudgetOutbox(
   hubDb: TekonDatabase,
   options: {
     limit?: number;
+    projectId?: string;
+    runId?: string;
     resolveProjectDb?: (projectId: string) => Promise<{
       db: TekonDatabase;
       close?: () => void;
@@ -431,19 +642,93 @@ export async function flushPendingWorkerBudgetOutbox(
     }>;
   } = {},
 ): Promise<{ processed: number; settled: number; failed: number }> {
-  const limit = Math.max(1, Math.min(100, options.limit ?? 30));
+  const targeted = Boolean(options.projectId && options.runId);
+  const limit = targeted
+    ? Math.max(1, Math.min(100_000, options.limit ?? 10_000))
+    : Math.max(1, Math.min(100, options.limit ?? 30));
+  const scopeClauses: string[] = [];
+  const scopeParams: unknown[] = [];
+  if (options.projectId) {
+    scopeClauses.push('and project_id = ?');
+    scopeParams.push(options.projectId);
+  }
+  if (options.runId) {
+    scopeClauses.push('and run_id = ?');
+    scopeParams.push(options.runId);
+  }
+  const scopeSql = scopeClauses.join(' ');
+  const notifFilterSql = options.resolveProjectDb
+    ? `(
+             notification_pending = 1
+             and notification_exception_reason is null
+             and not exists (
+               select 1 from hub_worker_outbox_notification_blocks nb
+               where nb.idempotency_key = hub_worker_budget_outbox.idempotency_key
+             )
+           )`
+    : '0';
   const rows = hubDb
     .prepare(
-      `select * from hub_worker_budget_outbox
-       where settled_at is null or notification_pending = 1
-       order by updated_at asc
+      `select rowid, * from hub_worker_budget_outbox
+       where idempotency_key is not null
+         and accounting_exception_reason is null
+         ${scopeSql}
+         and not exists (
+           select 1 from hub_worker_outbox_quarantined_keys q
+           where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+         )
+         and (
+           settled_at is null
+           or ${notifFilterSql}
+         )
+       order by
+         case when settled_at is null then 0 else 1 end asc,
+         case when last_error is null then 0 else 1 end asc,
+         updated_at asc,
+         case source
+           when 'worker_job' then 0
+           when 'release_reservation' then 1
+           when 'worker_reassign' then 2
+           when 'worker_usage_adjustment' then 3
+           else 4
+         end asc
        limit ?`,
     )
-    .all(limit) as Array<Record<string, unknown>>;
+    .all(...scopeParams, limit) as Array<Record<string, unknown>>;
 
   let settledCount = 0;
   let failedCount = 0;
   for (const row of rows) {
+    // Step 0: Hub-only pre-check for cross-target collisions BEFORE workspace resolution or any error write!
+    const collisionCandidate: RawOutboxRowForCollision = {
+      rowid: Number(row.rowid),
+      idempotency_key: row.idempotency_key !== null && row.idempotency_key !== undefined ? String(row.idempotency_key) : null,
+      project_id: String(row.project_id),
+      run_id: String(row.run_id),
+      job_id: String(row.job_id),
+      attempt: Number(row.attempt ?? 1),
+      invocation_id: row.invocation_id ? String(row.invocation_id) : null,
+      reservation_id: row.reservation_id ? String(row.reservation_id) : null,
+      source: String(row.source),
+    };
+    if (isCrossTargetCollisionRow(hubDb, collisionCandidate)) {
+      hubDb.transaction(() => {
+        quarantineForeignOrCrossTargetRowsInTx(
+          hubDb,
+          [collisionCandidate],
+          {
+            projectId: collisionCandidate.project_id,
+            runId: collisionCandidate.run_id,
+            jobId: collisionCandidate.job_id,
+            attempt: collisionCandidate.attempt,
+          },
+          new Date().toISOString(),
+        );
+      }).immediate();
+      failedCount += 1;
+      continue;
+    }
+
     const idempotencyKey = String(row.idempotency_key);
     const projectId = String(row.project_id);
     const runId = String(row.run_id);
@@ -454,23 +739,70 @@ export async function flushPendingWorkerBudgetOutbox(
     const alreadySettled = row.settled_at !== null && row.settled_at !== undefined;
     const notifPending = Number(row.notification_pending ?? 0) === 1;
     const rawSource = String(row.source);
-    const source = (
-      rawSource === 'worker_reassign'
-        ? 'worker_reassign'
-        : rawSource === 'release_reservation'
-          ? 'release_reservation'
-          : 'worker_job'
-    ) as 'worker_job' | 'worker_reassign' | 'release_reservation';
+    if (
+      rawSource !== 'worker_job' &&
+      rawSource !== 'worker_reassign' &&
+      rawSource !== 'release_reservation' &&
+      rawSource !== 'worker_usage_adjustment'
+    ) {
+      // Permanently classify malformed outbox source so it never starves valid batches (closes A-MF-22!)
+      const nowErrIso = new Date().toISOString();
+      hubDb
+        .prepare(
+          `update hub_worker_budget_outbox
+           set accounting_exception_reason = 'INVALID_OUTBOX_SCHEMA',
+               last_error = ?,
+               updated_at = ?
+           where idempotency_key = ? and accounting_exception_reason is null`,
+        )
+        .run(`Unknown outbox source: ${rawSource.slice(0, 64)}`, nowErrIso, idempotencyKey);
+      failedCount += 1;
+      continue;
+    }
+    const source = rawSource;
     const attemptUnits = Number(row.attempt_units ?? 0);
     const reassignmentUnits = Number(row.reassignment_units ?? 0);
     const unknownReason = row.unknown_reason ? String(row.unknown_reason) : null;
     let parsedUsage: WorkerBudgetOutboxInput['usage'] = null;
-    if (row.usage_json) {
-      try {
-        parsedUsage = JSON.parse(String(row.usage_json)) as WorkerBudgetOutboxInput['usage'];
-      } catch {
-        parsedUsage = null;
+    if (row.usage_json !== null && row.usage_json !== undefined && String(row.usage_json).trim() !== '') {
+      const parsedU = parseJsonObjectStrict(String(row.usage_json));
+      let usageFieldsValid = parsedU.ok;
+      if (parsedU.ok) {
+        const u = parsedU.value;
+        const isOptSafeInt = (v: unknown) =>
+          v === undefined || v === null || (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0);
+        const isOptFiniteNum = (v: unknown) =>
+          v === undefined || v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
+        if (
+          !isOptSafeInt(u.inputTokens) ||
+          !isOptSafeInt(u.outputTokens) ||
+          !isOptSafeInt(u.cachedTokens) ||
+          !isOptSafeInt(u.cacheWriteTokens) ||
+          !isOptFiniteNum(u.costUsd)
+        ) {
+          usageFieldsValid = false;
+        }
       }
+      if (!parsedU.ok || !usageFieldsValid) {
+        const nowErrIso = new Date().toISOString();
+        hubDb
+          .prepare(
+            `update hub_worker_budget_outbox
+             set accounting_exception_reason = 'INVALID_OUTBOX_USAGE_JSON',
+                 last_error = 'Corrupt or mistyped usage_json in outbox row',
+                 updated_at = ?
+             where idempotency_key = ?
+               and accounting_exception_reason is null
+               and not exists (
+                 select 1 from hub_worker_outbox_quarantined_keys q
+                 where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+               )`,
+          )
+          .run(nowErrIso, idempotencyKey);
+        failedCount += 1;
+        continue;
+      }
+      parsedUsage = parsedU.value as WorkerBudgetOutboxInput['usage'];
     }
 
     let handle: {
@@ -495,6 +827,201 @@ export async function flushPendingWorkerBudgetOutbox(
         handle = { db: projDb, close: () => projDb.close() };
       }
       const projDb = handle.db;
+
+      // Re-verify Hub quarantine & FULL authoritative outbox row (including usage_json & units!) AFTER async resolveProjectDb()
+      const postAwaitQuarantined = hubDb
+        .prepare('select 1 from hub_worker_outbox_quarantined_keys where idempotency_key = ?')
+        .get(idempotencyKey);
+      if (postAwaitQuarantined) {
+        continue;
+      }
+      const postAwaitRow = hubDb
+        .prepare(
+          `select settled_at, notification_pending, notification_id,
+                  accounting_exception_reason, notification_exception_reason,
+                  project_id, run_id, job_id, attempt, invocation_id, reservation_id,
+                  source, attempt_units, reassignment_units, usage_json, unknown_reason
+           from hub_worker_budget_outbox where idempotency_key = ?`,
+        )
+        .get(idempotencyKey) as
+        | {
+            settled_at: string | null;
+            notification_pending: number;
+            notification_id: string | null;
+            accounting_exception_reason: string | null;
+            notification_exception_reason: string | null;
+            project_id: string;
+            run_id: string;
+            job_id: string;
+            attempt: number;
+            invocation_id: string | null;
+            reservation_id: string | null;
+            source: string;
+            attempt_units: number;
+            reassignment_units: number;
+            usage_json: string | null;
+            unknown_reason: string | null;
+          }
+        | undefined;
+      if (!postAwaitRow || postAwaitRow.accounting_exception_reason !== null) {
+        continue;
+      }
+      if (
+        postAwaitRow.project_id !== projectId ||
+        postAwaitRow.run_id !== runId ||
+        postAwaitRow.job_id !== jobId ||
+        Number(postAwaitRow.attempt ?? 1) !== attempt ||
+        postAwaitRow.source !== source
+      ) {
+        continue;
+      }
+      const freshAlreadySettled = Boolean(postAwaitRow.settled_at);
+      const freshNotifPending = Number(postAwaitRow.notification_pending ?? 0) === 1;
+      if (freshAlreadySettled && !freshNotifPending) {
+        continue;
+      }
+      // Re-parse usage_json & units from fresh post-await row so concurrent mutations never use stale pre-await payload!
+      const freshAttemptUnits = Number(postAwaitRow.attempt_units ?? 0);
+      const freshReassignmentUnits = Number(postAwaitRow.reassignment_units ?? 0);
+      const freshUnknownReason = postAwaitRow.unknown_reason ? String(postAwaitRow.unknown_reason) : null;
+      const freshReservationId = postAwaitRow.reservation_id ? String(postAwaitRow.reservation_id) : null;
+      const freshInvocationId = postAwaitRow.invocation_id ? String(postAwaitRow.invocation_id) : null;
+      let freshParsedUsage: WorkerBudgetOutboxInput['usage'] = null;
+      if (postAwaitRow.usage_json !== null && postAwaitRow.usage_json !== undefined && String(postAwaitRow.usage_json).trim() !== '') {
+        const parsedFreshU = parseJsonObjectStrict(String(postAwaitRow.usage_json));
+        let freshValid = parsedFreshU.ok;
+        if (parsedFreshU.ok) {
+          const u = parsedFreshU.value;
+          const isOptSafeInt = (v: unknown) =>
+            v === undefined || v === null || (typeof v === 'number' && Number.isSafeInteger(v) && v >= 0);
+          const isOptFiniteNum = (v: unknown) =>
+            v === undefined || v === null || (typeof v === 'number' && Number.isFinite(v) && v >= 0);
+          if (
+            !isOptSafeInt(u.inputTokens) ||
+            !isOptSafeInt(u.outputTokens) ||
+            !isOptSafeInt(u.cachedTokens) ||
+            !isOptSafeInt(u.cacheWriteTokens) ||
+            !isOptFiniteNum(u.costUsd)
+          ) {
+            freshValid = false;
+          }
+        }
+        if (!parsedFreshU.ok || !freshValid) {
+          const nowErrIso = new Date().toISOString();
+          hubDb
+            .prepare(
+              `update hub_worker_budget_outbox
+               set accounting_exception_reason = 'INVALID_OUTBOX_USAGE_JSON',
+                   last_error = 'Corrupt or mistyped usage_json in post-await outbox row',
+                   updated_at = ?
+               where idempotency_key = ?
+                 and accounting_exception_reason is null
+                 and not exists (
+                   select 1 from hub_worker_outbox_quarantined_keys q
+                   where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+                 )`,
+            )
+            .run(nowErrIso, idempotencyKey);
+          failedCount += 1;
+          continue;
+        }
+        freshParsedUsage = parsedFreshU.value as WorkerBudgetOutboxInput['usage'];
+      }
+
+      // Verify Project workspace_db_id matches Hub Job owner_workspace_db_id!
+      // Reject contradictory dual workspace columns, reject missing ownership on non-legacy v6 jobs,
+      // and NEVER permanently pollute legitimate foreign-workspace rows! (A4-MF-04)
+      const hubJobRow = hubDb
+        .prepare('select owner_workspace_db_id, workspace_db_id, legacy_migrated, payload_json from hub_worker_jobs where id = ?')
+        .get(jobId) as
+        | {
+            owner_workspace_db_id: string | null;
+            workspace_db_id: string | null;
+            legacy_migrated: number | null;
+            payload_json: string | null;
+          }
+        | undefined;
+      // Use canonical `isJobBoundToWorkspace` so single-null v6 columns & contradictory dual columns are ALWAYS rejected! (A5-MF-04)
+      if (hubJobRow) {
+        const isLegacyMigratedJob = Number(hubJobRow.legacy_migrated ?? 0) === 1;
+        const missingOwn = !hubJobRow.owner_workspace_db_id;
+        const missingWs = !isLegacyMigratedJob && !hubJobRow.workspace_db_id;
+        const contradictoryWs =
+          Boolean(hubJobRow.owner_workspace_db_id && hubJobRow.workspace_db_id) &&
+          hubJobRow.owner_workspace_db_id !== hubJobRow.workspace_db_id;
+        if (contradictoryWs || missingOwn || missingWs) {
+          const nowErrIso = new Date().toISOString();
+          if (isLegacyMigratedJob && !contradictoryWs) {
+            hubDb
+              .prepare(
+                `update hub_worker_budget_outbox
+                 set last_error = 'LEGACY_WORKSPACE_UNCLAIMED', updated_at = ?
+                 where idempotency_key = ?`,
+              )
+              .run(nowErrIso, idempotencyKey);
+          } else {
+            hubDb
+              .prepare(
+                `update hub_worker_budget_outbox
+                 set accounting_exception_reason = ?,
+                     last_error = ?,
+                     updated_at = ?
+                 where idempotency_key = ?
+                   and accounting_exception_reason is null
+                   and not exists (
+                     select 1 from hub_worker_outbox_quarantined_keys q
+                     where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+                   )`,
+              )
+              .run(
+                contradictoryWs ? 'WORKSPACE_OWNERSHIP_CONFLICT' : 'WORKSPACE_OWNERSHIP_MISSING',
+                `Invalid workspace ownership: owner=${hubJobRow.owner_workspace_db_id ?? 'null'}, ws=${hubJobRow.workspace_db_id ?? 'null'}`,
+                nowErrIso,
+                idempotencyKey,
+              );
+          }
+          failedCount += 1;
+          continue;
+        }
+        let actualWsId: string | null = null;
+        try {
+          actualWsId = getProjectWorkspaceDbId(projDb);
+        } catch {
+          actualWsId = null;
+        }
+        if (
+          !actualWsId ||
+          !isJobBoundToWorkspace(
+            {
+              ownerWorkspaceDbId: hubJobRow.owner_workspace_db_id,
+              workspaceDbId: hubJobRow.workspace_db_id,
+              legacyMigrated: isLegacyMigratedJob,
+            },
+            actualWsId,
+          )
+        ) {
+          const nowErrIso = new Date().toISOString();
+          hubDb
+            .prepare(
+              `update hub_worker_budget_outbox
+               set last_error = ?,
+                   updated_at = ?
+               where idempotency_key = ?
+                 and accounting_exception_reason is null
+                 and not exists (
+                   select 1 from hub_worker_outbox_quarantined_keys q
+                   where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+                 )`,
+            )
+            .run(
+              `FOREIGN_WORKSPACE_DEFERRED: expected ${hubJobRow.owner_workspace_db_id}, got ${actualWsId ?? 'null'}`,
+              nowErrIso,
+              idempotencyKey,
+            );
+          failedCount += 1;
+          continue;
+        }
+      }
 
       // Helper for single-layer claimed notification delivery without double-claiming or duplicate retries!
       const deliverRunNotificationSingleLayer = async (
@@ -551,59 +1078,315 @@ export async function flushPendingWorkerBudgetOutbox(
       };
 
       // Notification-only retry path: ledger is ALREADY settled, retry ONLY the tripped notification!
-      // NEVER clear `notification_pending` if no `onTripped` handler is supplied or another flush currently holds the claim!
-      if (alreadySettled && notifPending) {
+      // Verify exact frozen notification_id matches run_id & causal source (reject unrelated limit_update / foreign run!).
+      if (freshAlreadySettled && freshNotifPending) {
         if (!handle.onTripped) {
           continue;
         }
-        const notifState = await deliverRunNotificationSingleLayer(true);
+        const frozenNotifId = postAwaitRow.notification_id;
+        if (frozenNotifId) {
+          const exactNotif = projDb
+            .prepare('select id, run_id, source_kind, source_id, delivered_at from run_budget_notifications where id = ?')
+            .get(frozenNotifId) as
+            | {
+                id: string;
+                run_id: string;
+                source_kind: string | null;
+                source_id: string | null;
+                delivered_at: string | null;
+              }
+            | undefined;
+          // Positively require BIDIRECTIONAL causal match: settlement_event + source_id + source event trip_notification_id! (A5-MF-17)
+          const srcEvNotif = projDb
+            .prepare('select trip_notification_id from run_budget_events where idempotency_key = ?')
+            .get(idempotencyKey) as { trip_notification_id: string | null } | undefined;
+          const causalityMismatch =
+            !exactNotif ||
+            exactNotif.run_id !== runId ||
+            exactNotif.source_kind !== 'settlement_event' ||
+            exactNotif.source_id !== idempotencyKey ||
+            (srcEvNotif !== undefined && srcEvNotif.trip_notification_id !== frozenNotifId);
+          if (causalityMismatch) {
+            const nowErrIso = new Date().toISOString();
+            hubDb
+              .prepare(
+                `update hub_worker_budget_outbox
+                 set notification_exception_reason = ?,
+                     last_error = ?,
+                     updated_at = ?
+                 where idempotency_key = ?
+                   and not exists (
+                     select 1 from hub_worker_outbox_quarantined_keys q
+                     where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+                   )`,
+              )
+              .run(
+                exactNotif ? 'NOTIFICATION_CAUSALITY_MISMATCH' : 'PROJECT_NOTIFICATION_ROW_MISSING',
+                exactNotif
+                  ? `Frozen notification '${frozenNotifId}' belongs to run=${exactNotif.run_id}, source=${exactNotif.source_kind}/${exactNotif.source_id}`
+                  : 'Frozen notification_id missing in Project DB',
+                nowErrIso,
+                idempotencyKey,
+              );
+            failedCount += 1;
+            continue;
+          }
+          if (exactNotif.delivered_at) {
+            hubDb
+              .prepare(
+                `update hub_worker_budget_outbox
+                 set notification_pending = 0, last_error = null, updated_at = ?
+                 where idempotency_key = ?
+                   and not exists (
+                     select 1 from hub_worker_outbox_quarantined_keys q
+                     where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+                   )`,
+              )
+              .run(new Date().toISOString(), idempotencyKey);
+            continue;
+          }
+        }
+        const notifState = await deliverRunNotificationSingleLayer(!frozenNotifId);
         if (notifState === 'delivered') {
+          if (frozenNotifId) {
+            const verifyDeliv = projDb
+              .prepare('select delivered_at from run_budget_notifications where id = ? and run_id = ?')
+              .get(frozenNotifId, runId) as { delivered_at: string | null } | undefined;
+            if (!verifyDeliv?.delivered_at) {
+              continue;
+            }
+          }
           const nowIso = new Date().toISOString();
           hubDb
             .prepare(
               `update hub_worker_budget_outbox
                set notification_pending = 0, last_error = null, updated_at = ?
-               where idempotency_key = ?`,
+               where idempotency_key = ?
+                 and not exists (
+                   select 1 from hub_worker_outbox_quarantined_keys q
+                   where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+                 )`,
             )
             .run(nowIso, idempotencyKey);
         }
         continue;
       }
 
+      // Mutual exclusion guard: execution (`worker_job`) and release (`worker_release`) for the same (job, attempt)
+      // MUST NEVER both consume the reservation; quarantine both on conflict! (A5-MF-03)
+      if (
+        (source === 'worker_job' || source === 'release_reservation') &&
+        (freshInvocationId === 'inv1' || freshInvocationId === null)
+      ) {
+        const execKeyPair = `worker_job:${jobId}:${attempt}:inv1`;
+        const relKeyPair = `worker_release:${jobId}:${attempt}:inv1`;
+        const oppositeKey = source === 'worker_job' ? relKeyPair : execKeyPair;
+        const hasOpposite = Boolean(
+          hubDb
+            .prepare('select 1 from hub_worker_budget_outbox where idempotency_key = ?')
+            .get(oppositeKey),
+        );
+        if (hasOpposite) {
+          const qNow = new Date().toISOString();
+          hubDb
+            .transaction(() => {
+              hubDb
+                .prepare(
+                  `insert or ignore into hub_worker_outbox_quarantined_keys (idempotency_key, conflict_key, detected_at)
+                   values (?, ?, ?)`,
+                )
+                .run(execKeyPair, `exec_release_conflict:${jobId}:${attempt}`, qNow);
+              hubDb
+                .prepare(
+                  `insert or ignore into hub_worker_outbox_quarantined_keys (idempotency_key, conflict_key, detected_at)
+                   values (?, ?, ?)`,
+                )
+                .run(relKeyPair, `exec_release_conflict:${jobId}:${attempt}`, qNow);
+            })
+            .immediate();
+          failedCount += 1;
+          continue;
+        }
+      }
+
       // Dedicated durable reservation-release entry for undispatched poll failures / lease expiries / revocations:
       // strictly verify full 5-tuple identity & durable release proof inside project DB IMMEDIATE transaction!
       if (source === 'release_reservation') {
+        // Strict absent-reservation proof: reassign release REQUIRES intent.status === 'aborted' AND reservation_state === 1!
+        let allowAbsentVerified = false;
+        if (freshUnknownReason === 'MAYBE_UNPERSISTED') {
+          if (freshInvocationId === 'reassign') {
+            const intentRow = freshReservationId
+              ? (hubDb
+                  .prepare(
+                    `select status, reservation_state from hub_worker_reassign_intents
+                     where reservation_id = ? and job_id = ? and next_attempt = ?`,
+                  )
+                  .get(freshReservationId, jobId, attempt) as
+                  | { status: string; reservation_state: number }
+                  | undefined)
+              : undefined;
+            allowAbsentVerified = Boolean(
+              intentRow &&
+                intentRow.status === 'aborted' &&
+                Number(intentRow.reservation_state) === 1,
+            );
+          } else {
+            const attForRel = readWorkerJobAttempt(hubDb, jobId, attempt);
+            allowAbsentVerified = Boolean(
+              attForRel &&
+                attForRel.executed === 0 &&
+                Number(attForRel.reservation_state ?? 0) === 1,
+            );
+          }
+        }
         releaseWorkerBudgetReservationChecked(projDb, {
           idempotencyKey,
           runId,
-          reservationId: reservationId ?? '',
+          reservationId: freshReservationId ?? '',
           workerJobId: jobId,
           workerAttempt: attempt,
-          invocationId: invocationId ?? '',
-          allowAbsentIfNeverConfirmed: unknownReason === 'MAYBE_UNPERSISTED',
+          invocationId: freshInvocationId ?? '',
+          allowAbsentIfNeverConfirmed: allowAbsentVerified,
         });
         const nowIso = new Date().toISOString();
         hubDb
           .prepare(
-            `update hub_worker_budget_outbox set settled_at = ?, notification_pending = 0, last_error = null, updated_at = ? where idempotency_key = ?`,
+            `update hub_worker_budget_outbox set settled_at = ?, notification_pending = 0, last_error = null, updated_at = ?
+             where idempotency_key = ?
+               and not exists (
+                 select 1 from hub_worker_outbox_quarantined_keys q
+                 where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+               )`,
           )
           .run(nowIso, nowIso, idempotencyKey);
         settledCount += 1;
         continue;
       }
 
-      let effectiveUsage = parsedUsage;
+      if (source === 'worker_usage_adjustment') {
+        // Base permanent exception or quarantine MUST block ALL adjustment rows for the same (job, attempt)!
+        const baseKey = `worker_job:${jobId}:${attempt}:inv1`;
+        const baseBlocked = hubDb
+          .prepare(
+            `select accounting_exception_reason from hub_worker_budget_outbox
+             where idempotency_key = ? and accounting_exception_reason is not null`,
+          )
+          .get(baseKey) as { accounting_exception_reason: string } | undefined;
+        const baseQuarantined = hubDb
+          .prepare('select 1 from hub_worker_outbox_quarantined_keys where idempotency_key = ?')
+          .get(baseKey);
+        if (baseBlocked || baseQuarantined) {
+          const nowErrIso = new Date().toISOString();
+          hubDb
+            .prepare(
+              `update hub_worker_budget_outbox
+               set accounting_exception_reason = 'BASE_ACCOUNTING_EXCEPTION_BLOCKED',
+                   last_error = ?,
+                   updated_at = ?
+               where idempotency_key = ?
+                 and accounting_exception_reason is null
+                 and not exists (
+                   select 1 from hub_worker_outbox_quarantined_keys q
+                   where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+                 )`,
+            )
+            .run(
+              `Blocked by base outbox exception: ${baseBlocked?.accounting_exception_reason ?? 'QUARANTINED'}`,
+              nowErrIso,
+              idempotencyKey,
+            );
+          failedCount += 1;
+          continue;
+        }
+        // Independently verify adjustment payload against frozen attempt dimensions BEFORE writing to Project DB! (A5-MF-01)
+        const adjAttFreeze = readWorkerJobAttempt(hubDb, jobId, attempt);
+        if (adjAttFreeze) {
+          const isCostAdj = idempotencyKey.endsWith(':cost');
+          const isTokAdj = idempotencyKey.endsWith(':tokens');
+          let adjPayloadConflict = false;
+          if (isCostAdj && adjAttFreeze.stop_acked_cost_json) {
+            const pc = parseJsonObjectStrict(adjAttFreeze.stop_acked_cost_json);
+            if (
+              !pc.ok ||
+              typeof pc.value.costUsd !== 'number' ||
+              typeof freshParsedUsage?.costUsd !== 'number' ||
+              Math.abs(pc.value.costUsd - freshParsedUsage.costUsd) > 1e-9
+            ) {
+              adjPayloadConflict = true;
+            }
+          }
+          if (isTokAdj && adjAttFreeze.stop_acked_tokens_json) {
+            const pt = parseJsonObjectStrict(adjAttFreeze.stop_acked_tokens_json);
+            if (
+              !pt.ok ||
+              Number(pt.value.inputTokens) !== Number(freshParsedUsage?.inputTokens) ||
+              Number(pt.value.outputTokens) !== Number(freshParsedUsage?.outputTokens)
+            ) {
+              adjPayloadConflict = true;
+            }
+          }
+          if (adjPayloadConflict) {
+            const qNow = new Date().toISOString();
+            hubDb
+              .prepare(
+                `insert or ignore into hub_worker_outbox_quarantined_keys (idempotency_key, conflict_key, detected_at)
+                 values (?, ?, ?)`,
+              )
+              .run(idempotencyKey, `flush_adj_mismatch:${jobId}:${attempt}`, qNow);
+            failedCount += 1;
+            continue;
+          }
+        }
+        const res = settleRunBudgetEvent(projDb, {
+          runId,
+          idempotencyKey,
+          source: 'worker_usage_adjustment',
+          workerJobId: jobId,
+          workerAttempt: attempt,
+          invocationId: freshInvocationId ?? 'inv1',
+          attemptUnits: 0,
+          reassignmentUnits: 0,
+          usage: freshParsedUsage,
+        });
+        if (res.runFound === false) {
+          throw new Error(`RUN_NOT_FOUND: 运行 '${runId}' 不存在于项目库中。`);
+        }
+        const nowIso = new Date().toISOString();
+        const notifId =
+          res.tripNotification?.kind === 'present' ? res.tripNotification.notification.id : null;
+        const notifPendingNext =
+          res.tripNotification?.kind === 'present' && res.tripNotification.deliveredAt === null
+            ? 1
+            : 0;
+        hubDb
+          .prepare(
+            `update hub_worker_budget_outbox
+             set settled_at = ?,
+                 notification_id = coalesce(notification_id, ?),
+                 notification_pending = ?,
+                 last_error = null,
+                 updated_at = ?
+             where idempotency_key = ?
+               and accounting_exception_reason is null
+               and not exists (
+                 select 1 from hub_worker_outbox_quarantined_keys q
+                 where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+               )`,
+          )
+          .run(nowIso, notifId, notifPendingNext, nowIso, idempotencyKey);
+        settledCount += 1;
+        continue;
+      }
+
+      let effectiveUsage = freshParsedUsage;
       let effectiveUnknownReason = resolveAndFreezeInterruptReason(
         hubDb,
         projDb,
         idempotencyKey,
         runId,
-        unknownReason,
+        freshUnknownReason,
       );
-      // R4-18: Idempotent repair for legacy persisted `worker_job` outbox rows whose usage pricing
-      // identity (`driver`/`model`) disagrees with the job's reserved pricing identity — strictly
-      // distinct from task-identity mismatch (jobId/runId/attempt/reservationId/idempotencyKey),
-      // which MUST STILL fail with `BUDGET_RESERVATION_MISMATCH`!
       if (source === 'worker_job' && effectiveUsage !== null) {
         const jobRec = getWorkerJob(hubDb, jobId);
         if (
@@ -627,24 +1410,24 @@ export async function flushPendingWorkerBudgetOutbox(
           effectiveUnknownReason = 'INVALID_REPORTED_PRICING_IDENTITY';
         }
       }
-      // ALWAYS pass the frozen reservationId verbatim (NEVER strip it on !resExists!),
-      // and NEVER mark settled if target runId does not exist!
       const res = settleRunBudgetEvent(projDb, {
         idempotencyKey,
         runId,
         source,
-        ...(reservationId ? { reservationId } : {}),
+        ...(freshReservationId ? { reservationId: freshReservationId } : {}),
         workerJobId: jobId,
         workerAttempt: attempt,
-        invocationId,
-        attemptUnits,
-        reassignmentUnits,
+        invocationId: freshInvocationId,
+        attemptUnits: freshAttemptUnits,
+        reassignmentUnits: freshReassignmentUnits,
         usage: effectiveUsage,
         unknownConsumptionReason: effectiveUnknownReason,
       });
       if (res.runFound === false) {
         throw new Error(`RUN_NOT_FOUND: 项目库中不存在运行 '${runId}'，拒绝标记出箱已结算。`);
       }
+      const resNotifId =
+        res.tripNotification?.kind === 'present' ? res.tripNotification.notification.id : null;
       const hasPendingProjNotif = Boolean(
         projDb
           .prepare(
@@ -655,16 +1438,56 @@ export async function flushPendingWorkerBudgetOutbox(
       );
       const needsNotif = res.tripped || hasPendingProjNotif;
       const nowIso = new Date().toISOString();
-      // Persist ledger settlement AND durable `notification_pending` flag separately so a notification
-      // delivery failure retries ONLY notification delivery without ever double-settling the ledger!
+
+      // Atomic SINGLE Hub transaction: mark base settled_at AND consume any `pending_base` stop-ack adjustments together!
+      const settledBaseEv =
+        source === 'worker_job'
+          ? (projDb
+              .prepare('select tokens, cost_usd, tokens_known, cost_known, reserved_driver from run_budget_events where idempotency_key = ?')
+              .get(idempotencyKey) as
+              | {
+                  tokens: number;
+                  cost_usd: number;
+                  tokens_known: number;
+                  cost_known: number;
+                  reserved_driver: string | null;
+                }
+              | undefined)
+          : undefined;
       hubDb
-        .prepare(
-          `update hub_worker_budget_outbox
-           set settled_at = ?, notification_pending = ?, last_error = null, updated_at = ?
-           where idempotency_key = ?`,
-        )
-        .run(nowIso, needsNotif ? 1 : 0, nowIso, idempotencyKey);
+        .transaction(() => {
+          const baseUpd = hubDb
+            .prepare(
+              `update hub_worker_budget_outbox
+               set settled_at = ?,
+                   notification_id = coalesce(notification_id, ?),
+                   notification_pending = ?,
+                   last_error = null,
+                   updated_at = ?
+               where idempotency_key = ?
+                 and accounting_exception_reason is null
+                 and not exists (
+                   select 1 from hub_worker_outbox_quarantined_keys q
+                   where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+                 )`,
+            )
+            .run(nowIso, resNotifId, needsNotif ? 1 : 0, nowIso, idempotencyKey);
+          if (baseUpd.changes !== 1) return;
+
+          if (source === 'worker_job' && settledBaseEv) {
+            promotePendingBaseAdjustmentsInTx(hubDb, {
+              projectId,
+              runId,
+              jobId,
+              attempt,
+              settledBaseEv,
+              nowIso,
+            });
+          }
+        })
+        .immediate();
       settledCount += 1;
+
       if (needsNotif && handle.onTripped) {
         const notifState = await deliverRunNotificationSingleLayer(res.tripped);
         if (notifState === 'delivered') {
@@ -672,7 +1495,11 @@ export async function flushPendingWorkerBudgetOutbox(
             .prepare(
               `update hub_worker_budget_outbox
                set notification_pending = 0, last_error = null, updated_at = ?
-               where idempotency_key = ?`,
+               where idempotency_key = ?
+                 and not exists (
+                   select 1 from hub_worker_outbox_quarantined_keys q
+                   where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+                 )`,
             )
             .run(new Date().toISOString(), idempotencyKey);
         }
@@ -680,16 +1507,151 @@ export async function flushPendingWorkerBudgetOutbox(
     } catch (err) {
       failedCount += 1;
       const errMsg = (err instanceof Error ? err.message : String(err)).slice(0, 500);
-      hubDb
-        .prepare(
-          `update hub_worker_budget_outbox set last_error = ?, updated_at = ? where idempotency_key = ?`,
-        )
-        .run(errMsg, new Date().toISOString(), idempotencyKey);
+      const isPermanentOverflow =
+        (err instanceof TekonDomainError && err.code === 'BUDGET_USAGE_OVERFLOW') ||
+        errMsg.includes('BUDGET_USAGE_OVERFLOW');
+      if (isPermanentOverflow) {
+        // Record permanent accounting exception instead of infinite retry loop! (MF-02)
+        hubDb
+          .prepare(
+            `update hub_worker_budget_outbox
+             set accounting_exception_reason = 'BUDGET_USAGE_OVERFLOW',
+                 last_error = ?,
+                 updated_at = ?
+             where idempotency_key = ?
+               and accounting_exception_reason is null
+               and not exists (
+                 select 1 from hub_worker_outbox_quarantined_keys q
+                 where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+               )`,
+          )
+          .run(errMsg, new Date().toISOString(), idempotencyKey);
+      } else {
+        hubDb
+          .prepare(
+            `update hub_worker_budget_outbox set last_error = ?, updated_at = ?
+             where idempotency_key = ?
+               and accounting_exception_reason is null
+               and not exists (
+                 select 1 from hub_worker_outbox_quarantined_keys q
+                 where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+               )`,
+          )
+          .run(errMsg, new Date().toISOString(), idempotencyKey);
+      }
     } finally {
       handle?.close?.();
     }
   }
-  return { processed: rows.length, settled: settledCount, failed: failedCount };
+  // Sweep already-settled base `worker_job` attempts still having `pending_base` stop-ack adjustments,
+  // scoped by options.projectId/runId with rotating cursor pagination so stuck rows never starve subsequent ones! (MF-01)
+  const opConds: string[] = [
+    'o.settled_at is not null',
+    'o.accounting_exception_reason is null',
+    "(a.stop_acked_tokens_state = 'pending_base' or a.stop_acked_cost_state = 'pending_base')",
+  ];
+  const opParams: unknown[] = [];
+  if (options.projectId) {
+    opConds.push('j.project_id = ?');
+    opParams.push(options.projectId);
+  }
+  if (options.runId) {
+    opConds.push('j.run_id = ?');
+    opParams.push(options.runId);
+  }
+  const cursorScopeKey = `${options.projectId ?? '*'}::${options.runId ?? '*'}`;
+  const curCursor = orphanPendingBaseCursorByScope.get(cursorScopeKey);
+  const cursorCond = curCursor ? ' and (a.job_id > ? or (a.job_id = ? and a.attempt > ?))' : '';
+  const cursorParam = curCursor ? [curCursor.jobId, curCursor.jobId, curCursor.attempt] : [];
+  let orphanPendingBaseAttempts = hubDb
+    .prepare(
+      `select a.job_id, a.attempt, j.project_id, j.run_id
+       from hub_worker_job_attempts a
+       join hub_worker_jobs j on j.id = a.job_id
+       join hub_worker_budget_outbox o
+         on o.idempotency_key = ('worker_job:' || a.job_id || ':' || a.attempt || ':inv1')
+       where ${opConds.join(' and ')}${cursorCond}
+       order by a.job_id asc, a.attempt asc
+       limit ?`,
+    )
+    .all(...opParams, ...cursorParam, limit) as Array<{
+    job_id: string;
+    attempt: number;
+    project_id: string;
+    run_id: string;
+  }>;
+  if (orphanPendingBaseAttempts.length === 0 && curCursor) {
+    orphanPendingBaseCursorByScope.delete(cursorScopeKey);
+    orphanPendingBaseAttempts = hubDb
+      .prepare(
+        `select a.job_id, a.attempt, j.project_id, j.run_id
+         from hub_worker_job_attempts a
+         join hub_worker_jobs j on j.id = a.job_id
+         join hub_worker_budget_outbox o
+           on o.idempotency_key = ('worker_job:' || a.job_id || ':' || a.attempt || ':inv1')
+         where ${opConds.join(' and ')}
+         order by a.job_id asc, a.attempt asc
+         limit ?`,
+      )
+      .all(...opParams, limit) as Array<{
+      job_id: string;
+      attempt: number;
+      project_id: string;
+      run_id: string;
+    }>;
+  }
+  if (orphanPendingBaseAttempts.length >= limit) {
+    const lastOp = orphanPendingBaseAttempts[orphanPendingBaseAttempts.length - 1]!;
+    orphanPendingBaseCursorByScope.set(cursorScopeKey, {
+      jobId: lastOp.job_id,
+      attempt: Number(lastOp.attempt),
+    });
+  } else {
+    orphanPendingBaseCursorByScope.delete(cursorScopeKey);
+  }
+  for (const op of orphanPendingBaseAttempts) {
+    let opHandle: { db: TekonDatabase; close?: () => void } | null = null;
+    try {
+      const opJob = getWorkerJob(hubDb, op.job_id);
+      if (!opJob) continue;
+      opHandle = options.resolveProjectDb ? await options.resolveProjectDb(op.project_id) : null;
+      if (!opHandle) continue;
+      const liveWsId = getProjectWorkspaceDbId(opHandle.db);
+      if (!isJobBoundToWorkspace(opJob, liveWsId)) continue;
+      const baseKey = `worker_job:${op.job_id}:${op.attempt}:inv1`;
+      const baseEv = opHandle.db
+        .prepare('select tokens, cost_usd, tokens_known, cost_known, reserved_driver from run_budget_events where idempotency_key = ?')
+        .get(baseKey) as
+        | {
+            tokens: number;
+            cost_usd: number;
+            tokens_known: number;
+            cost_known: number;
+            reserved_driver: string | null;
+          }
+        | undefined;
+      if (!baseEv) continue;
+      const nowIso = new Date().toISOString();
+      hubDb
+        .transaction(() => {
+          promotePendingBaseAdjustmentsInTx(hubDb, {
+            projectId: op.project_id,
+            runId: op.run_id,
+            jobId: op.job_id,
+            attempt: Number(op.attempt),
+            settledBaseEv: baseEv,
+            nowIso,
+          });
+        })
+        .immediate();
+      settledCount += 1;
+    } catch {
+      // retry next flush
+    } finally {
+      opHandle?.close?.();
+    }
+  }
+  return { processed: rows.length + orphanPendingBaseAttempts.length, settled: settledCount, failed: failedCount };
 }
 
 export function settleInterruptedWorkerJobsBudget(
@@ -700,41 +1662,89 @@ export function settleInterruptedWorkerJobsBudget(
   for (const jobId of jobIds) {
     const j = getWorkerJob(hubDb, jobId);
     if (!j) continue;
-    // Only settle jobs that were ACTUALLY dispatch-admitted (or started) on a worker (R4-14)!
     if (j.payload.standaloneManual === true) continue;
-    if (!j.dispatchAdmitted) continue;
     if (!j.assignedWorkerId && !j.leaseId) continue;
-    enqueueWorkerBudgetSettlementInTx(hubDb, {
-      idempotencyKey: `worker_job:${j.id}:${j.attempt}:inv1`,
-      projectId: j.projectId,
-      runId: j.runId,
-      jobId: j.id,
-      attempt: j.attempt,
-      invocationId: 'inv1',
-      reservationId: `wres:${j.id}:a${j.attempt}:inv1`,
-      source: 'worker_job',
-      attemptUnits: 1,
-      usage: null,
-      unknownReason: '__INTERRUPT__',
-      nowIso,
-    });
+    // Classify strictly from frozen attempt execution fact (never bill unstarted leased jobs as executed!)
+    const att = readWorkerJobAttempt(hubDb, j.id, j.attempt);
+    const wasExecuted = att ? att.executed === 1 : j.status === 'running';
+    if (wasExecuted) {
+      enqueueWorkerBudgetSettlementInTx(hubDb, {
+        idempotencyKey: `worker_job:${j.id}:${j.attempt}:inv1`,
+        projectId: j.projectId,
+        runId: j.runId,
+        jobId: j.id,
+        attempt: j.attempt,
+        invocationId: 'inv1',
+        reservationId: `wres:${j.id}:a${j.attempt}:inv1`,
+        source: 'worker_job',
+        attemptUnits: 1,
+        usage: null,
+        unknownReason: '__INTERRUPT__',
+        nowIso,
+      });
+    } else if (j.budgetReservationAttempted || (att && Number(att.reservation_state ?? 0) >= 1)) {
+      const resState = att ? Number(att.reservation_state ?? 0) : j.budgetReservationState;
+      enqueueWorkerBudgetSettlementInTx(hubDb, {
+        idempotencyKey: `worker_release:${j.id}:${j.attempt}:inv1`,
+        projectId: j.projectId,
+        runId: j.runId,
+        jobId: j.id,
+        attempt: j.attempt,
+        invocationId: 'inv1',
+        reservationId: `wres:${j.id}:a${j.attempt}:inv1`,
+        source: 'release_reservation',
+        attemptUnits: 0,
+        usage: null,
+        unknownReason: resState === 1 ? 'MAYBE_UNPERSISTED' : null,
+        nowIso,
+      });
+    }
   }
-  // Best-effort synchronous local flush for CLI / direct core callers (durable outbox guarantees retry if offline!)
+  // Best-effort synchronous local flush for CLI / direct core callers (respecting workspace_db_id!)
   for (const jobId of jobIds) {
     const j = getWorkerJob(hubDb, jobId);
-    if (!j || j.payload.standaloneManual === true || !j.dispatchAdmitted) continue;
-    const key = `worker_job:${j.id}:${j.attempt}:inv1`;
+    if (!j || j.payload.standaloneManual === true) continue;
+    const att = readWorkerJobAttempt(hubDb, j.id, j.attempt);
+    const wasExecuted = att ? att.executed === 1 : j.status === 'running';
+    const key = wasExecuted
+      ? `worker_job:${j.id}:${j.attempt}:inv1`
+      : `worker_release:${j.id}:${j.attempt}:inv1`;
     const pending = hubDb
-      .prepare('select unknown_reason from hub_worker_budget_outbox where idempotency_key = ? and settled_at is null')
-      .get(key) as { unknown_reason: string | null } | undefined;
+      .prepare('select unknown_reason, source from hub_worker_budget_outbox where idempotency_key = ? and settled_at is null and accounting_exception_reason is null')
+      .get(key) as { unknown_reason: string | null; source: string } | undefined;
     if (!pending) continue;
+    const expectedWsId = j.ownerWorkspaceDbId ?? j.workspaceDbId ?? null;
+    if (!expectedWsId) continue;
     try {
       const verified = assertRegisteredProjectRepoIdentity(hubDb, j.projectId, {
         requireInitializedDb: true,
       });
       const projDb = openTekonDatabase({ filename: verified.dbPath });
       try {
-        // Freeze the interrupt reason BEFORE project settlement using the EXACT same helper as async flush (R4-19)!
+        const actualWsId = getProjectWorkspaceDbId(projDb);
+        if (actualWsId !== expectedWsId) continue;
+        const reservationId = `wres:${j.id}:a${j.attempt}:inv1`;
+        if (pending.source === 'release_reservation') {
+          releaseWorkerBudgetReservationChecked(projDb, {
+            idempotencyKey: key,
+            runId: j.runId,
+            reservationId,
+            workerJobId: j.id,
+            workerAttempt: j.attempt,
+            invocationId: 'inv1',
+            allowAbsentIfNeverConfirmed:
+              pending.unknown_reason === 'MAYBE_UNPERSISTED' &&
+              Boolean(att && att.executed === 0 && Number(att.reservation_state ?? 0) === 1),
+          });
+          hubDb
+            .prepare(
+              `update hub_worker_budget_outbox
+               set settled_at = ?, notification_pending = 0, last_error = null, updated_at = ?
+               where idempotency_key = ?`,
+            )
+            .run(nowIso, nowIso, key);
+          continue;
+        }
         const effectiveUnknownReason = resolveAndFreezeInterruptReason(
           hubDb,
           projDb,
@@ -742,7 +1752,6 @@ export function settleInterruptedWorkerJobsBudget(
           j.runId,
           pending.unknown_reason ?? '__INTERRUPT__',
         );
-        const reservationId = `wres:${j.id}:a${j.attempt}:inv1`;
         const res = settleRunBudgetEvent(projDb, {
           idempotencyKey: key,
           runId: j.runId,
@@ -763,13 +1772,44 @@ export function settleInterruptedWorkerJobsBudget(
             .prepare('select 1 from run_budget_notifications where run_id = ? and delivered_at is null limit 1')
             .get(j.runId),
         );
+        const settledBaseEvSync = projDb
+          .prepare('select tokens, cost_usd, tokens_known, cost_known, reserved_driver from run_budget_events where idempotency_key = ?')
+          .get(key) as
+          | {
+              tokens: number;
+              cost_usd: number;
+              tokens_known: number;
+              cost_known: number;
+              reserved_driver: string | null;
+            }
+          | undefined;
+        // Atomically mark base settled AND promote any `pending_base` stop-ack adjustments in ONE Hub tx! (MF-01)
         hubDb
-          .prepare(
-            `update hub_worker_budget_outbox
-             set settled_at = ?, notification_pending = ?, last_error = null, updated_at = ?
-             where idempotency_key = ?`,
-          )
-          .run(nowIso, res.tripped || hasPendingProjNotif ? 1 : 0, nowIso, key);
+          .transaction(() => {
+            const baseUpd = hubDb
+              .prepare(
+                `update hub_worker_budget_outbox
+                 set settled_at = ?, notification_pending = ?, last_error = null, updated_at = ?
+                 where idempotency_key = ?
+                   and accounting_exception_reason is null
+                   and not exists (
+                     select 1 from hub_worker_outbox_quarantined_keys q
+                     where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+                   )`,
+              )
+              .run(nowIso, res.tripped || hasPendingProjNotif ? 1 : 0, nowIso, key);
+            if (baseUpd.changes === 1 && settledBaseEvSync) {
+              promotePendingBaseAdjustmentsInTx(hubDb, {
+                projectId: j.projectId,
+                runId: j.runId,
+                jobId: j.id,
+                attempt: j.attempt,
+                settledBaseEv: settledBaseEvSync,
+                nowIso,
+              });
+            }
+          })
+          .immediate();
       } finally {
         projDb.close();
       }
@@ -1121,13 +2161,6 @@ export type WorkerJobStatus =
   | 'needs_worker_attention'
   | 'cancelled';
 
-export type WorkerAttentionReason =
-  | 'queue_ttl_expired'
-  | 'no_progress_timeout'
-  | 'executor_unauthenticated'
-  | 'policy_denied'
-  | 'writeback_conflict';
-
 export type WritebackCommitState =
   | 'pending'
   | 'project_recorded'
@@ -1209,6 +2242,26 @@ export interface WorkerJobRecord {
   wipPullOldOid: string | null;
   wipPullNewOid: string | null;
   wipPullArtifactId: string | null;
+  // Hub Schema v6 (M4-G4 First-Class Placement)
+  managedBy: 'manual' | 'engine';
+  legacyMigrated: boolean;
+  workspaceDbId: string | null;
+  ownerWorkspaceDbId: string | null;
+  anchorCommitted: boolean;
+  dispatchKey: string | null;
+  placement: NodePlacement | null;
+  placementCorrupted?: boolean;
+  requiredLabels: string[];
+  requiredLabelsCorrupted?: boolean;
+  expectedRunExecutionEpoch: number | null;
+  verifiedWriteScopeSha256: string | null;
+  queueTtlRemainingMs: number | null;
+  activeExecutionToken: string | null;
+  cancelSource: string | null;
+  stopAckedAttempt: number | null;
+  stopAckedLeaseId: string | null;
+  stopAckedStopGeneration: number | null;
+  stopAckedAt: string | null;
   createdByPrincipalId: string | null;
   createdAt: string;
   updatedAt: string;
@@ -1247,6 +2300,10 @@ export interface PublicWorkerJobView {
   writebackCommitState: WritebackCommitState | null;
   writebackTargetRef: string | null;
   writebackNewOid: string | null;
+  managedBy?: 'manual' | 'engine';
+  anchorCommitted?: boolean;
+  requiredLabels?: string[];
+  writebackAttemptGeneration?: number | null;
   createdAt: string;
   updatedAt: string;
   completedAt: string | null;
@@ -1396,6 +2453,95 @@ function mapJobRow(row: Record<string, unknown>): WorkerJobRecord {
     wipPullOldOid: row.wip_pull_old_oid ? String(row.wip_pull_old_oid) : null,
     wipPullNewOid: row.wip_pull_new_oid ? String(row.wip_pull_new_oid) : null,
     wipPullArtifactId: row.wip_pull_artifact_id ? String(row.wip_pull_artifact_id) : null,
+    managedBy: String(row.managed_by ?? 'manual') === 'engine' ? 'engine' : 'manual',
+    legacyMigrated: Number(row.legacy_migrated ?? 0) === 1,
+    workspaceDbId: row.workspace_db_id ? String(row.workspace_db_id) : null,
+    ownerWorkspaceDbId: row.owner_workspace_db_id ? String(row.owner_workspace_db_id) : null,
+    anchorCommitted: Number(row.anchor_committed ?? 1) === 1,
+    dispatchKey: row.dispatch_key ? String(row.dispatch_key) : null,
+    ...(() => {
+      let placement: NodePlacement | null = null;
+      let placementCorrupted = false;
+      if (row.placement_json) {
+        try {
+          const parsed = JSON.parse(String(row.placement_json));
+          const validated = nodePlacementSchema.safeParse(parsed);
+          if (!validated.success) {
+            placementCorrupted = true;
+          } else {
+            placement = validated.data;
+          }
+        } catch {
+          placementCorrupted = true;
+        }
+      }
+      let requiredLabels: string[] = [];
+      let requiredLabelsCorrupted = false;
+      if (row.required_labels_json) {
+        try {
+          const parsed = JSON.parse(String(row.required_labels_json));
+          if (
+            !Array.isArray(parsed) ||
+            parsed.some((item) => typeof item !== 'string' || item.trim().length === 0)
+          ) {
+            requiredLabelsCorrupted = true;
+          } else {
+            requiredLabels = normalizePlacementLabels(parsed);
+          }
+        } catch {
+          requiredLabelsCorrupted = true;
+        }
+      }
+      // Cross-validate frozen placement against target_worker_id, target_os, and required_labels_json
+      if (placement && !placementCorrupted && placement.mode === 'pin') {
+        const rowTarget = row.target_worker_id ? String(row.target_worker_id) : null;
+        if (placement.workerId && rowTarget !== placement.workerId) {
+          placementCorrupted = true;
+        }
+        const rowOs = row.target_os ? String(row.target_os) : null;
+        if (placement.targetOs && rowOs !== placement.targetOs) {
+          placementCorrupted = true;
+        }
+        const expectedPinLabels = normalizePlacementLabels(placement.preferredLabels ?? []);
+        if (!requiredLabelsCorrupted) {
+          const sameLabels =
+            expectedPinLabels.length === requiredLabels.length &&
+            expectedPinLabels.every((lbl, idx) => requiredLabels[idx] === lbl);
+          if (!sameLabels) {
+            requiredLabelsCorrupted = true;
+          }
+        }
+      }
+      return {
+        placement,
+        placementCorrupted,
+        requiredLabels,
+        requiredLabelsCorrupted,
+      };
+    })(),
+    expectedRunExecutionEpoch:
+      row.expected_run_execution_epoch !== null && row.expected_run_execution_epoch !== undefined
+        ? Number(row.expected_run_execution_epoch)
+        : null,
+    verifiedWriteScopeSha256: row.verified_write_scope_sha256
+      ? String(row.verified_write_scope_sha256)
+      : null,
+    queueTtlRemainingMs:
+      row.queue_ttl_remaining_ms !== null && row.queue_ttl_remaining_ms !== undefined
+        ? Number(row.queue_ttl_remaining_ms)
+        : null,
+    activeExecutionToken: row.active_execution_token ? String(row.active_execution_token) : null,
+    cancelSource: row.cancel_source ? String(row.cancel_source) : null,
+    stopAckedAttempt:
+      row.stop_acked_attempt !== null && row.stop_acked_attempt !== undefined
+        ? Number(row.stop_acked_attempt)
+        : null,
+    stopAckedLeaseId: row.stop_acked_lease_id ? String(row.stop_acked_lease_id) : null,
+    stopAckedStopGeneration:
+      row.stop_acked_stop_generation !== null && row.stop_acked_stop_generation !== undefined
+        ? Number(row.stop_acked_stop_generation)
+        : null,
+    stopAckedAt: row.stop_acked_at ? String(row.stop_acked_at) : null,
     createdByPrincipalId: row.created_by_principal_id ? String(row.created_by_principal_id) : null,
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
@@ -1436,6 +2582,10 @@ export function toPublicWorkerJobView(job: WorkerJobRecord): PublicWorkerJobView
     writebackCommitState: job.writebackCommitState,
     writebackTargetRef: job.writebackTargetRef,
     writebackNewOid: job.writebackNewOid,
+    managedBy: job.managedBy,
+    anchorCommitted: job.anchorCommitted,
+    requiredLabels: job.requiredLabels,
+    writebackAttemptGeneration: job.writebackAttemptGeneration,
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     completedAt: job.completedAt,
@@ -1479,6 +2629,8 @@ export function enqueueWorkerJob(
     writebackSourceCommit?: string | null;
     writebackWriteScope?: string[];
     writebackAttemptGeneration?: number | null;
+    /** Optional workspace DB ID frozen on project-bound manual/handoff jobs. */
+    workspaceDbId?: string | null;
     payload: Record<string, unknown>;
     actor: HubPrincipal;
     nowMs?: number;
@@ -1648,6 +2800,24 @@ export function enqueueWorkerJob(
       }
     }
 
+    // Resolve workspace_db_id automatically for non-standalone project-bound jobs so ownership is ALWAYS frozen at enqueue!
+    let frozenWsId: string | null = input.workspaceDbId?.trim() || null;
+    if (!frozenWsId && sanitizedPayload.standaloneManual !== true) {
+      try {
+        const verifiedProj = assertRegisteredProjectRepoIdentity(db, input.projectId, {
+          requireInitializedDb: true,
+        });
+        const roProj = openTekonDatabase({ filename: verifiedProj.dbPath, readonly: true, fileMustExist: true });
+        try {
+          frozenWsId = getProjectWorkspaceDbId(roProj);
+        } finally {
+          roProj.close();
+        }
+      } catch {
+        // Project DB may not be registered in synthetic hub-only unit tests
+      }
+    }
+
     db.prepare(
       `insert into hub_worker_jobs
         (id, project_id, run_id, node_id, request_id, job_kind, driver, target_worker_id,
@@ -1656,8 +2826,9 @@ export function enqueueWorkerJob(
          status, payload_json, internal_handoff_token, attempt,
          queue_ttl_ms, queue_deadline_at, no_progress_timeout_ms,
          writeback_required, writeback_source_commit, writeback_write_scope_json, writeback_attempt_generation,
+         workspace_db_id, owner_workspace_db_id,
          created_by_principal_id, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.projectId,
@@ -1683,10 +2854,28 @@ export function enqueueWorkerJob(
       writebackSourceCommit,
       normalizedWriteScope.length > 0 ? JSON.stringify(normalizedWriteScope) : null,
       input.writebackAttemptGeneration ?? null,
+      frozenWsId,
+      frozenWsId,
       input.actor.id,
       nowIso,
       nowIso,
     );
+
+    upsertWorkerJobAttemptOnEnqueueInTx(db, {
+      jobId: id,
+      attempt: 1,
+      requiresApproval:
+        !approved &&
+        Boolean(
+          input.targetWorkerId &&
+            computeWorkerAttemptApprovalRequired(db, {
+              targetWorkerId: input.targetWorkerId,
+              requiresWrite: Boolean(input.requiresWrite),
+            }),
+        ),
+      queueTtlMs: queueTtlMs ?? 0,
+      nowIso,
+    });
 
     appendHubAuditEvent(db, {
       type: 'hub.worker.job_enqueued',
@@ -1711,11 +2900,489 @@ export function enqueueWorkerJob(
   return tx.immediate();
 }
 
+/**
+ * M4-G4 Attach-First engine worker job creation:
+ * - Creates a `managed_by = 'engine'`, `anchor_committed = 0` job with idempotent `dispatch_key`.
+ * - Freezes `required_labels_json` when `placement.mode === 'pin'`, `workspace_db_id`,
+ *   `owner_workspace_db_id`, `expected_run_execution_epoch`, and `verified_write_scope_sha256`.
+ * - Never claimable by Workers until `commitEngineWorkerJobAnchor` flips `anchor_committed = 1`!
+ */
+export function enqueueEngineWorkerJob(
+  db: TekonDatabase,
+  input: {
+    projectId: string;
+    workspaceDbId: string;
+    runId: string;
+    nodeId: string;
+    attemptGeneration: number;
+    expectedRunExecutionEpoch: number;
+    driver?: string | null;
+    targetWorkerId?: string | null;
+    placement: NodePlacement;
+    requiresCapabilities?: string[];
+    requiresWrite?: boolean;
+    targetOs?: string | null;
+    crossBoundaryApproved?: boolean;
+    approvedWorkerId?: string | null;
+    queueTtlMs?: number | null;
+    noProgressTimeoutMs?: number | null;
+    writebackRequired?: boolean;
+    writebackSourceCommit?: string | null;
+    writebackWriteScope?: string[];
+    verifiedWriteScopeSha256?: string | null;
+    payload: Record<string, unknown>;
+    actor: HubPrincipal;
+    hubTrustZone?: string;
+    nowMs?: number;
+  },
+): { job: WorkerJobRecord; created: boolean } {
+  const dispatchKey = `engine:${input.workspaceDbId}:${input.projectId}:${input.runId}:${input.nodeId}:g${input.attemptGeneration}`;
+  const existing = findEngineWorkerJobByDispatchKey(db, dispatchKey);
+  if (existing) {
+    // Re-verify immutable placement, requiredLabels, targetOs & driver identity before reusing dispatch_key! (A5-MF-06)
+    const canonPlacement = nodePlacementSchema.parse(input.placement);
+    const reqTarget =
+      canonPlacement.mode === 'pin' && canonPlacement.workerId
+        ? canonPlacement.workerId
+        : (input.targetWorkerId ?? null);
+    const reqLabels =
+      canonPlacement.mode === 'pin'
+        ? normalizePlacementLabels(canonPlacement.preferredLabels ?? [])
+        : [];
+    const exLabels = normalizePlacementLabels(existing.requiredLabels ?? []);
+    const labelsDiffer =
+      reqLabels.length !== exLabels.length || reqLabels.some((l, idx) => l !== exLabels[idx]);
+    const reqOs =
+      canonPlacement.mode === 'pin' && canonPlacement.targetOs
+        ? canonPlacement.targetOs
+        : (canonPlacement.targetOs ?? input.targetOs ?? null);
+    if (
+      (reqTarget ?? null) !== (existing.targetWorkerId ?? null) ||
+      (input.driver ?? null) !== (existing.driver ?? null) ||
+      (reqOs ?? null) !== (existing.targetOs ?? null) ||
+      labelsDiffer
+    ) {
+      throw new TekonDomainError(
+        'DISPATCH_KEY_IDENTITY_CONFLICT',
+        `DISPATCH_KEY_IDENTITY_CONFLICT: 既有派发键 '${dispatchKey}' 的不可变身份或标签与新请求冲突。`,
+        409,
+      );
+    }
+    return { job: existing, created: false };
+  }
+
+  // Strictly validate placement schema & derive canonical targetWorkerId / requiredLabels (closes A-MF-13!)
+  const canonicalPlacement = nodePlacementSchema.parse(input.placement);
+  const canonicalTargetWorkerId =
+    canonicalPlacement.mode === 'pin' && canonicalPlacement.workerId
+      ? (() => {
+          if (input.targetWorkerId && input.targetWorkerId !== canonicalPlacement.workerId) {
+            throw new TekonDomainError(
+              'PIN_TARGET_MISMATCH',
+              `PIN_TARGET_MISMATCH: 顶层 targetWorkerId ('${input.targetWorkerId}') 与 placement.workerId ('${canonicalPlacement.workerId}') 不一致。`,
+              400,
+            );
+          }
+          return canonicalPlacement.workerId;
+        })()
+      : (input.targetWorkerId ?? null);
+
+  const canonicalTargetOs =
+    canonicalPlacement.mode === 'pin' && canonicalPlacement.targetOs
+      ? (() => {
+          if (input.targetOs && input.targetOs !== canonicalPlacement.targetOs) {
+            throw new TekonDomainError(
+              'PIN_TARGET_OS_MISMATCH',
+              `PIN_TARGET_OS_MISMATCH: 顶层 targetOs ('${input.targetOs}') 与 placement.targetOs ('${canonicalPlacement.targetOs}') 不一致。`,
+              400,
+            );
+          }
+          return canonicalPlacement.targetOs;
+        })()
+      : (canonicalPlacement.targetOs ?? input.targetOs ?? null);
+
+  const requiredLabels =
+    canonicalPlacement.mode === 'pin'
+      ? normalizePlacementLabels(canonicalPlacement.preferredLabels ?? [])
+      : [];
+  const queueTtlMs =
+    typeof input.queueTtlMs === 'number' && Number.isFinite(input.queueTtlMs) && input.queueTtlMs > 0
+      ? Math.max(MIN_QUEUE_TTL_MS, Math.min(MAX_QUEUE_TTL_MS, Math.floor(input.queueTtlMs)))
+      : DEFAULT_ENGINE_WORKER_QUEUE_TTL_MS;
+  const noProgressTimeoutMs =
+    typeof input.noProgressTimeoutMs === 'number' &&
+    Number.isFinite(input.noProgressTimeoutMs) &&
+    input.noProgressTimeoutMs > 0
+      ? Math.max(1_000, Math.min(MAX_QUEUE_TTL_MS, Math.floor(input.noProgressTimeoutMs)))
+      : 0;
+
+  const normalizedWriteScope = (input.writebackWriteScope ?? []).map((p) =>
+    normalizeWriteScopePattern(p),
+  );
+  const writebackRequired = Boolean(input.writebackRequired && input.requiresWrite);
+  const writebackSourceCommit = input.writebackSourceCommit?.trim() || null;
+  if (writebackRequired && (!writebackSourceCommit || !SAFE_COMMIT_OID_RE.test(writebackSourceCommit))) {
+    throw new TekonDomainError(
+      'WRITEBACK_SOURCE_COMMIT_INVALID',
+      'WRITEBACK_SOURCE_COMMIT_INVALID: 启用代码回写任务必须绑定合法的 40 位 sourceCommit OID。',
+      400,
+    );
+  }
+
+  const sanitizedPayload: Record<string, unknown> = { ...input.payload };
+  delete sanitizedPayload.handoffToken;
+  delete sanitizedPayload.standaloneManual;
+  if (writebackRequired) {
+    sanitizedPayload.writebackRequired = true;
+    sanitizedPayload.hasGitBundle = true;
+    sanitizedPayload.sourceCommit = writebackSourceCommit;
+    if (normalizedWriteScope.length > 0) {
+      sanitizedPayload.writeScope = normalizedWriteScope;
+    }
+  } else if (sanitizedPayload.hasGitBundle === true && writebackSourceCommit) {
+    sanitizedPayload.sourceCommit = writebackSourceCommit;
+  }
+  if (noProgressTimeoutMs > 0) {
+    sanitizedPayload.noProgressTimeoutMs = noProgressTimeoutMs;
+  }
+
+  // Strict dual-source driver consistency check (top-level driver vs payload.driver! Closes A-MF-32!)
+  const payloadDriverRaw =
+    typeof sanitizedPayload.driver === 'string' && sanitizedPayload.driver.trim()
+      ? sanitizedPayload.driver.trim()
+      : null;
+  const topDriverRaw =
+    typeof input.driver === 'string' && input.driver.trim() ? input.driver.trim() : null;
+  if (topDriverRaw && payloadDriverRaw && topDriverRaw !== payloadDriverRaw) {
+    throw new TekonDomainError(
+      'BUDGET_IDENTITY_CONFLICT',
+      `BUDGET_IDENTITY_CONFLICT: 引擎任务顶层 driver ('${topDriverRaw}') 与 payload.driver ('${payloadDriverRaw}') 冲突。`,
+      400,
+    );
+  }
+  const enqueueIdentity = resolveEffectivePricingIdentity({
+    jobDriver: topDriverRaw ?? payloadDriverRaw ?? undefined,
+    jobPayloadModel: sanitizedPayload.model,
+  });
+  if (enqueueIdentity.invalid) {
+    throw new TekonDomainError(
+      'BUDGET_INVALID_IDENTITY',
+      'BUDGET_INVALID_IDENTITY: 任务载荷中的 driver/model 格式非法。',
+      400,
+    );
+  }
+  const driver = enqueueIdentity.driver;
+  if (driver) {
+    sanitizedPayload.driver = driver;
+  }
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const queueDeadlineAt = new Date(nowMs + queueTtlMs).toISOString();
+  const id = `wjob_${randomUUID().slice(0, 12)}`;
+  const payloadJson = JSON.stringify(sanitizedPayload);
+  const reqCaps = [...new Set(input.requiresCapabilities ?? [])];
+  const approved = input.crossBoundaryApproved === true;
+  const approvedWorkerId = approved ? (input.approvedWorkerId ?? canonicalTargetWorkerId ?? null) : null;
+
+  const tx = db.transaction(() => {
+    const dup = db
+      .prepare('select * from hub_worker_jobs where dispatch_key = ?')
+      .get(dispatchKey) as Record<string, unknown> | undefined;
+    if (dup) {
+      return { job: mapJobRow(dup), created: false };
+    }
+
+    db.prepare(
+      `insert into hub_worker_jobs
+        (id, project_id, run_id, node_id, request_id, job_kind, driver, target_worker_id,
+         requires_capabilities_json, requires_write, target_os,
+         cross_boundary_approved, approved_worker_id, approved_trust_zone, approved_attempt,
+         status, payload_json, internal_handoff_token, attempt,
+         queue_ttl_ms, queue_deadline_at, no_progress_timeout_ms,
+         writeback_required, writeback_source_commit, writeback_write_scope_json, writeback_attempt_generation,
+         managed_by, legacy_migrated, workspace_db_id, owner_workspace_db_id,
+         anchor_committed, dispatch_key, placement_json, required_labels_json,
+         expected_run_execution_epoch, verified_write_scope_sha256,
+         created_by_principal_id, created_at, updated_at)
+       values (?, ?, ?, ?, null, 'node_exec', ?, ?, ?, ?, ?, ?, ?, null, ?, 'queued', ?, null, 1, ?, ?, ?, ?, ?, ?, ?, 'engine', 0, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      input.projectId,
+      input.runId,
+      input.nodeId,
+      driver,
+      canonicalTargetWorkerId,
+      JSON.stringify(reqCaps),
+      input.requiresWrite ? 1 : 0,
+      canonicalTargetOs,
+      approved ? 1 : 0,
+      approvedWorkerId,
+      approved ? 1 : null,
+      payloadJson,
+      queueTtlMs,
+      queueDeadlineAt,
+      noProgressTimeoutMs,
+      writebackRequired ? 1 : 0,
+      writebackSourceCommit,
+      normalizedWriteScope.length > 0 ? JSON.stringify(normalizedWriteScope) : null,
+      input.attemptGeneration,
+      input.workspaceDbId,
+      input.workspaceDbId,
+      dispatchKey,
+      JSON.stringify(canonicalPlacement),
+      requiredLabels.length > 0 ? JSON.stringify(requiredLabels) : null,
+      input.expectedRunExecutionEpoch,
+      input.verifiedWriteScopeSha256 ?? null,
+      input.actor.id,
+      nowIso,
+      nowIso,
+    );
+
+    const reqApproval =
+      !approved &&
+      computeWorkerAttemptApprovalRequired(
+        db,
+        {
+          targetWorkerId: canonicalTargetWorkerId,
+          requiresWrite: Boolean(input.requiresWrite),
+        },
+        input.hubTrustZone,
+      );
+    upsertWorkerJobAttemptOnEnqueueInTx(db, {
+      jobId: id,
+      attempt: 1,
+      requiresApproval: reqApproval,
+      queueTtlMs,
+      nowIso,
+    });
+
+    appendHubAuditEvent(db, {
+      type: 'hub.worker.engine_job_enqueued',
+      principalId: input.actor.id,
+      principalKind: input.actor.kind,
+      projectId: input.projectId,
+      payload: {
+        jobId: id,
+        runId: input.runId,
+        nodeId: input.nodeId,
+        dispatchKey,
+        attemptGeneration: input.attemptGeneration,
+        placementMode: input.placement.mode,
+        targetWorkerId: input.targetWorkerId ?? null,
+        requiredLabels,
+        requiresWrite: Boolean(input.requiresWrite),
+        requiresApproval: reqApproval,
+      },
+    });
+    return { job: getWorkerJob(db, id)!, created: true };
+  });
+  return tx.immediate();
+}
+
+export function findEngineWorkerJobByDispatchKey(
+  db: TekonDatabase,
+  dispatchKey: string,
+): WorkerJobRecord | null {
+  const row = db
+    .prepare('select * from hub_worker_jobs where dispatch_key = ?')
+    .get(dispatchKey) as Record<string, unknown> | undefined;
+  return row ? mapJobRow(row) : null;
+}
+
+export function commitEngineWorkerJobAnchor(
+  db: TekonDatabase,
+  input: { jobId: string; attempt: number; nowIso?: string },
+): boolean {
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  const tx = db.transaction(() => {
+    const upd = db
+      .prepare(
+        `update hub_worker_jobs
+         set anchor_committed = 1, updated_at = ?
+         where id = ? and attempt = ? and managed_by = 'engine' and anchor_committed = 0`,
+      )
+      .run(nowIso, input.jobId, input.attempt);
+    return upd.changes === 1;
+  });
+  return tx.immediate();
+}
+
+export function freezeQueuedWorkerJobsForRun(
+  db: TekonDatabase,
+  input: {
+    projectId: string;
+    runId: string;
+    freezeEpoch: number;
+    workspaceDbId?: string;
+    frozenAtIso?: string | null;
+    nowMs?: number;
+  },
+): string[] {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const parsedFrozenMs =
+    input.frozenAtIso && Number.isFinite(Date.parse(input.frozenAtIso))
+      ? Date.parse(input.frozenAtIso)
+      : null;
+  const freezeRefMs = parsedFrozenMs !== null ? Math.min(parsedFrozenMs, nowMs) : nowMs;
+  const tx = db.transaction(() => {
+    const wsFilterSql = input.workspaceDbId ? 'and owner_workspace_db_id = ?' : '';
+    const wsParams = input.workspaceDbId ? [input.workspaceDbId] : [];
+    const rows = db
+      .prepare(
+        `select id, attempt, queue_deadline_at, queue_ttl_ms
+         from hub_worker_jobs
+         where project_id = ? and run_id = ? and managed_by = 'engine'
+           ${wsFilterSql}
+           and status = 'queued' and queue_ttl_remaining_ms is null`,
+      )
+      .all(input.projectId, input.runId, ...wsParams) as Array<{
+      id: string;
+      attempt: number;
+      queue_deadline_at: string | null;
+      queue_ttl_ms: number | null;
+    }>;
+    const frozenIds: string[] = [];
+    for (const r of rows) {
+      // Measure remaining TTL from authoritative Project freeze timestamp (never charging cross-DB sync latency!)
+      const remaining = r.queue_deadline_at
+        ? Math.max(0, Date.parse(r.queue_deadline_at) - freezeRefMs)
+        : (r.queue_ttl_ms ?? DEFAULT_ENGINE_WORKER_QUEUE_TTL_MS);
+      const upd = db
+        .prepare(
+          `update hub_worker_jobs
+           set queue_ttl_remaining_ms = ?, updated_at = ?
+           where id = ? and attempt = ? and status = 'queued' and queue_ttl_remaining_ms is null`,
+        )
+        .run(remaining, nowIso, r.id, r.attempt);
+      if (upd.changes === 1) {
+        db.prepare(
+          `update hub_worker_job_attempts
+           set frozen_in_epoch = ?, updated_at = ?
+           where job_id = ? and attempt = ?`,
+        ).run(input.freezeEpoch, nowIso, r.id, r.attempt);
+        frozenIds.push(r.id);
+      }
+    }
+    return frozenIds;
+  });
+  return tx.immediate();
+}
+
+export function unfreezeQueuedWorkerJobsForRun(
+  db: TekonDatabase,
+  input: {
+    projectId: string;
+    runId: string;
+    freezeEpoch: number;
+    workspaceDbId?: string;
+    nowMs?: number;
+  },
+): string[] {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const tx = db.transaction(() => {
+    const wsFilterSql = input.workspaceDbId ? 'and j.owner_workspace_db_id = ?' : '';
+    const wsParams = input.workspaceDbId ? [input.workspaceDbId] : [];
+    const rows = db
+      .prepare(
+        `select j.id, j.attempt, j.queue_ttl_remaining_ms
+         from hub_worker_jobs j
+         left join hub_worker_job_attempts a on a.job_id = j.id and a.attempt = j.attempt
+         where j.project_id = ? and j.run_id = ? and j.managed_by = 'engine'
+           ${wsFilterSql}
+           and j.status = 'queued' and j.queue_ttl_remaining_ms is not null
+           and a.frozen_in_epoch = ?`,
+      )
+      .all(input.projectId, input.runId, ...wsParams, input.freezeEpoch) as Array<{
+      id: string;
+      attempt: number;
+      queue_ttl_remaining_ms: number;
+    }>;
+    const unfrozenIds: string[] = [];
+    for (const r of rows) {
+      const rem = Number(r.queue_ttl_remaining_ms);
+      if (rem <= 0) {
+        // Already expired before freeze -> transition directly to needs_worker_attention instead of resurrecting!
+        db.prepare(
+          `update hub_worker_jobs
+           set status = 'needs_worker_attention',
+               attention_reason = 'queue_ttl_expired',
+               queue_ttl_remaining_ms = null,
+               error_message = 'WORKER_PIN_QUEUE_TIMEOUT: 排队时限在冻结前已耗尽，已转为待人工处理。',
+               updated_at = ?
+           where id = ? and attempt = ? and status = 'queued' and queue_ttl_remaining_ms is not null`,
+        ).run(nowIso, r.id, r.attempt);
+        continue;
+      }
+      const newDeadlineIso = new Date(nowMs + rem).toISOString();
+      const upd = db
+        .prepare(
+          `update hub_worker_jobs
+           set queue_ttl_remaining_ms = null, queue_deadline_at = ?, updated_at = ?
+           where id = ? and attempt = ? and status = 'queued' and queue_ttl_remaining_ms is not null`,
+        )
+        .run(newDeadlineIso, nowIso, r.id, r.attempt);
+      if (upd.changes === 1) {
+        db.prepare(
+          `update hub_worker_job_attempts
+           set unfrozen_after_epoch = ?, updated_at = ?
+           where job_id = ? and attempt = ?`,
+        ).run(input.freezeEpoch, nowIso, r.id, r.attempt);
+        unfrozenIds.push(r.id);
+      }
+    }
+    return unfrozenIds;
+  });
+  return tx.immediate();
+}
+
 export function getWorkerJob(db: TekonDatabase, jobId: string): WorkerJobRecord | null {
   const row = db
     .prepare('select * from hub_worker_jobs where id = ?')
     .get(jobId) as Record<string, unknown> | undefined;
   return row ? mapJobRow(row) : null;
+}
+
+export function listAllWorkerJobsForRun(
+  db: TekonDatabase,
+  projectId: string,
+  runId: string,
+  options?: { workspaceDbId?: string },
+): WorkerJobRecord[] {
+  const wsSql = options?.workspaceDbId
+    ? 'and (owner_workspace_db_id is null or owner_workspace_db_id = ?)'
+    : '';
+  const wsParams = options?.workspaceDbId ? [options.workspaceDbId] : [];
+  const rows = db
+    .prepare(
+      `select * from hub_worker_jobs
+       where project_id = ? and run_id = ?
+         ${wsSql}
+       order by created_at asc, id asc`,
+    )
+    .all(projectId, runId, ...wsParams) as Array<Record<string, unknown>>;
+  return rows.map(mapJobRow);
+}
+
+export function listUnreconciledEngineRunKeys(
+  db: TekonDatabase,
+  limit = 100,
+): Array<{ projectId: string; runId: string }> {
+  const rows = db
+    .prepare(
+      `select distinct project_id, run_id
+       from hub_worker_jobs
+       where managed_by = 'engine'
+         and (
+           (status = 'queued' and anchor_committed = 0)
+           or status in ('completed', 'failed', 'interrupted', 'needs_worker_attention', 'cancelled')
+         )
+       order by updated_at desc
+       limit ?`,
+    )
+    .all(Math.max(1, Math.min(500, limit))) as Array<{ project_id: string; run_id: string }>;
+  return rows.map((r) => ({ projectId: r.project_id, runId: r.run_id }));
 }
 
 export function listWorkerJobs(
@@ -1763,7 +3430,12 @@ export function approveCrossBoundaryWorkerJob(
   db: TekonDatabase,
   jobId: string,
   actor: HubPrincipal,
-  options: { targetWorkerId?: string; trustZone?: string } = {},
+  options: {
+    targetWorkerId?: string;
+    trustZone?: string;
+    expectedAttempt?: number;
+    expectedNodeAttemptGeneration?: number;
+  } = {},
 ): WorkerJobRecord {
   if (actor.kind === 'worker' || (!hasScope(actor, 'approve') && !hasScope(actor, 'admin'))) {
     throw new Error('FORBIDDEN: 需要 approve 或 admin 权限批准跨信任边界任务。');
@@ -1779,13 +3451,69 @@ export function approveCrossBoundaryWorkerJob(
       throw new Error(`WORKER_JOB_STATE_INVALID: 仅 queued 任务可批准跨边界执行（当前 ${job.status}）。`);
     }
 
-    // P0-05: Worker-level approval and Trust-Zone-level approval are MUTUALLY EXCLUSIVE!
+    // M4-G4 Engine 3-element approval binding:
+    // Engine jobs MUST explicitly bind (expectedAttempt, expectedNodeAttemptGeneration, explicit targetWorkerId | trustZone)!
     const optWorker = options.targetWorkerId?.trim() || null;
     const optZone = options.trustZone?.trim() || null;
     if (optWorker && optZone) {
       throw new Error(
         'INVALID_APPROVAL_SCOPE: 不能同时指定 targetWorkerId 与 trustZone，请选择 Worker 级或信任域级审批。',
       );
+    }
+    if (job.managedBy === 'engine') {
+      if (options.expectedAttempt === undefined || options.expectedNodeAttemptGeneration === undefined) {
+        throw new TekonDomainError(
+          'ENGINE_APPROVAL_BINDING_REQUIRED',
+          'ENGINE_APPROVAL_BINDING_REQUIRED: 引擎远端审批必须显式提供 expectedAttempt 与 expectedNodeAttemptGeneration。',
+          400,
+        );
+      }
+      if (!optWorker && !optZone) {
+        throw new TekonDomainError(
+          'ENGINE_APPROVAL_TARGET_REQUIRED',
+          'ENGINE_APPROVAL_TARGET_REQUIRED: 引擎远端审批必须显式指定 targetWorkerId 或 trustZone。',
+          400,
+        );
+      }
+      if (options.expectedAttempt !== job.attempt) {
+        throw new TekonDomainError(
+          'APPROVAL_ATTEMPT_STALE',
+          `APPROVAL_ATTEMPT_STALE: 审批尝试次已过期（期望 ${options.expectedAttempt}，当前 ${job.attempt}）。`,
+          409,
+        );
+      }
+      if (options.expectedNodeAttemptGeneration !== job.writebackAttemptGeneration) {
+        throw new TekonDomainError(
+          'APPROVAL_GENERATION_STALE',
+          `APPROVAL_GENERATION_STALE: 审批节点代次已过期（期望 ${options.expectedNodeAttemptGeneration}，当前 ${job.writebackAttemptGeneration ?? 'null'}）。`,
+          409,
+        );
+      }
+      if (job.targetWorkerId && optWorker && optWorker !== job.targetWorkerId) {
+        throw new TekonDomainError(
+          'APPROVAL_TARGET_CONFLICT',
+          `APPROVAL_TARGET_CONFLICT: 审批目标 Worker '${optWorker}' 与任务绑定目标 '${job.targetWorkerId}' 冲突。`,
+          409,
+        );
+      }
+      if (job.targetWorkerId && !optWorker && optZone) {
+        const boundW = getHubWorker(db, job.targetWorkerId);
+        if (!boundW || boundW.trustZone !== optZone) {
+          throw new TekonDomainError(
+            'APPROVAL_TARGET_CONFLICT',
+            `APPROVAL_TARGET_CONFLICT: 审批信任域 '${optZone}' 与任务绑定 Worker '${job.targetWorkerId}' 所属信任域不一致。`,
+            409,
+          );
+        }
+      }
+    } else {
+      if (options.expectedAttempt !== undefined && options.expectedAttempt !== job.attempt) {
+        throw new TekonDomainError(
+          'APPROVAL_ATTEMPT_STALE',
+          `APPROVAL_ATTEMPT_STALE: 审批尝试次已过期（期望 ${options.expectedAttempt}，当前 ${job.attempt}）。`,
+          409,
+        );
+      }
     }
 
     let bindWorkerId: string | null = null;
@@ -1798,6 +3526,40 @@ export function approveCrossBoundaryWorkerJob(
       }
       if (!w.projectIds.includes('*') && !w.projectIds.includes(job.projectId)) {
         throw new Error(`FORBIDDEN: 目标 Worker '${bindWorkerId}' 未被授权访问项目 '${job.projectId}'。`);
+      }
+      // Enforce full protocol, OS, capability & label eligibility on approval (unified with poll/start! A4-MF-16)
+      const protoCheck = workerSatisfiesRequest(
+        db,
+        w,
+        {
+          projectId: job.projectId,
+          driver: job.driver ?? undefined,
+          requiresCapabilities: job.requiresCapabilities,
+          requiresWrite: job.requiresWrite,
+          writebackRequired: job.writebackRequired,
+          targetOs: job.targetOs ?? undefined,
+          requiredLabels: job.requiredLabels,
+          requireExecutionTokenV1: true,
+        },
+      );
+      if (!protoCheck.ok) {
+        throw new TekonDomainError(
+          'APPROVAL_TARGET_INELIGIBLE',
+          `APPROVAL_TARGET_INELIGIBLE: 目标 Worker '${w.name}' 不满足任务协议或能力要求 (${protoCheck.reason})。`,
+          409,
+        );
+      }
+      if (job.requiredLabels.length > 0) {
+        const wLabels = new Set(normalizePlacementLabels(w.capabilities.labels ?? []));
+        for (const reqLbl of job.requiredLabels) {
+          if (!wLabels.has(reqLbl)) {
+            throw new TekonDomainError(
+              'APPROVAL_TARGET_LABEL_MISMATCH',
+              `APPROVAL_TARGET_LABEL_MISMATCH: 目标 Worker '${w.name}' 缺少必需标签 '${reqLbl}'。`,
+              409,
+            );
+          }
+        }
       }
       bindTrustZone = null; // Strictly bound to this single Worker — NEVER widened to the whole trustZone!
     } else {
@@ -1907,6 +3669,8 @@ export function claimNextWorkerJob(
         .prepare(
           `select * from hub_worker_jobs
            where status = 'queued'
+             and anchor_committed = 1
+             and queue_ttl_remaining_ms is null
              and (queue_deadline_at is null or queue_deadline_at > ?)
              and (target_worker_id is null or target_worker_id = ?)
              and (target_os is null or lower(target_os) = ?)
@@ -1922,8 +3686,8 @@ export function claimNextWorkerJob(
 
       for (const row of candidates) {
         const job = mapJobRow(row);
-        if (job.writebackWriteScopeCorrupted) {
-          // Never allow a job with corrupted frozen writeScope to be claimed!
+        if (job.writebackWriteScopeCorrupted || job.placementCorrupted || job.requiredLabelsCorrupted) {
+          // Never allow a job with corrupted frozen writeScope/placement/requiredLabels to be claimed!
           continue;
         }
         const check = workerSatisfiesRequest(
@@ -1932,6 +3696,8 @@ export function claimNextWorkerJob(
           {
             projectId: job.projectId,
             requiresCapabilities: job.requiresCapabilities,
+            requiredLabels: job.requiredLabels,
+            requireExecutionTokenV1: true,
             requiresWrite: job.requiresWrite,
             targetOs: job.targetOs ?? undefined,
             driver: job.driver ?? undefined,
@@ -1989,10 +3755,20 @@ export function claimNextWorkerJob(
              set status = 'leased', assigned_worker_id = ?, lease_id = ?, lease_expires_at = ?,
                  envelope_signature = ?, updated_at = ?
              where id = ? and status = 'queued'
+               and anchor_committed = 1
+               and queue_ttl_remaining_ms is null
                and (queue_deadline_at is null or queue_deadline_at > ?)`,
           )
           .run(worker.id, leaseId, leaseExpiresAt, signatureBase64Url, nowIso, job.id, nowIso);
         if (claimed.changes !== 1) continue;
+
+        syncWorkerJobAttemptOnClaimInTx(db, {
+          jobId: job.id,
+          attempt: job.attempt,
+          workerId: worker.id,
+          leaseId,
+          nowIso,
+        });
 
         db.prepare(
           `update hub_workers
@@ -2055,6 +3831,13 @@ export function markWorkerJobDispatchAdmitted(
            and lease_expires_at is not null and lease_expires_at > ?`,
       )
       .run(nowIso, input.jobId, input.attempt, input.leaseId, input.workerId, nowIso);
+    if (res.changes === 1) {
+      markWorkerJobAttemptAdmittedInTx(db, {
+        jobId: input.jobId,
+        attempt: input.attempt,
+        nowIso,
+      });
+    }
     return res.changes === 1;
   });
   return tx.immediate();
@@ -2087,7 +3870,12 @@ function expireJobIfPastLease(
         `update hub_workers set active_jobs = max(0, active_jobs - 1), updated_at = ? where id = ?`,
       ).run(nowIso, workerId);
       if (existing && existing.payload.standaloneManual !== true) {
-        if (existing.dispatchAdmitted) {
+        const attExpire = readWorkerJobAttempt(db, existing.id, existing.attempt);
+        const wasExecuted =
+          attExpire && attExpire.executed !== null
+            ? attExpire.executed === 1
+            : existing.status === 'running' && existing.dispatchAdmitted;
+        if (wasExecuted) {
           enqueueWorkerBudgetSettlementInTx(db, {
             idempotencyKey: `worker_job:${existing.id}:${existing.attempt}:inv1`,
             projectId: existing.projectId,
@@ -2201,7 +3989,11 @@ export function transitionInFlightJob(
       ).run(nowIso, existing.assignedWorkerId);
     }
     if (existing.payload.standaloneManual !== true) {
-      if (existing.dispatchAdmitted || existing.status === 'running') {
+      // Base execution accounting STRICTLY on frozen `att.executed === 1` (or `running`), NEVER `dispatchAdmitted`! (Closes A-MF-09 / C-MF-13!)
+      const attForTrans = readWorkerJobAttempt(db, existing.id, existing.attempt);
+      const wasActuallyExecuted =
+        attForTrans ? attForTrans.executed === 1 : existing.status === 'running';
+      if (wasActuallyExecuted) {
         enqueueWorkerBudgetSettlementInTx(db, {
           idempotencyKey: `worker_job:${existing.id}:${existing.attempt}:inv1`,
           projectId: existing.projectId,
@@ -2216,7 +4008,8 @@ export function transitionInFlightJob(
           unknownReason: '__INTERRUPT__',
           nowIso,
         });
-      } else if (existing.budgetReservationAttempted) {
+      } else if (existing.budgetReservationAttempted || (attForTrans && Number(attForTrans.reservation_state ?? 0) >= 1)) {
+        const resState = attForTrans ? Number(attForTrans.reservation_state ?? 0) : existing.budgetReservationState;
         enqueueWorkerBudgetSettlementInTx(db, {
           idempotencyKey: `worker_release:${existing.id}:${existing.attempt}:inv1`,
           projectId: existing.projectId,
@@ -2228,7 +4021,7 @@ export function transitionInFlightJob(
           source: 'release_reservation',
           attemptUnits: 0,
           usage: null,
-          unknownReason: existing.budgetReservationState === 1 ? 'MAYBE_UNPERSISTED' : null,
+          unknownReason: resState === 1 ? 'MAYBE_UNPERSISTED' : null,
           nowIso,
         });
       }
@@ -2249,6 +4042,8 @@ export function startWorkerJobLease(
     principalId: string;
     leaseId: string;
     leaseTtlMs?: number;
+    /** Set true by /start when Project Run has budget limits configured, rejecting zero-reservation jobs! */
+    requireBudgetReservation?: boolean;
     nowMs?: number;
   },
 ): WorkerJobRecord {
@@ -2266,24 +4061,72 @@ export function startWorkerJobLease(
     }
     const existing = getWorkerJob(db, input.jobId);
     if (!existing) throw new Error('WORKER_JOB_NOT_FOUND: 找不到对应的远端任务。');
+    if (existing.placementCorrupted || existing.requiredLabelsCorrupted || existing.writebackWriteScopeCorrupted) {
+      throw new TekonDomainError(
+        'JOB_PLACEMENT_OR_SCOPE_CORRUPTED',
+        'JOB_PLACEMENT_OR_SCOPE_CORRUPTED: 任务冻结 placement/标签/写域损坏，拒绝启动执行。',
+        409,
+      );
+    }
     if (existing.status === 'cancelled') {
       throw new Error('WORKER_JOB_CANCELLED: 任务已被取消，拒绝启动执行。');
     }
     if (existing.status === 'running' && existing.leaseId === input.leaseId) {
       throw new Error('WORKER_LEASE_ALREADY_STARTED: 该租约已启动执行，拒绝重复启动。');
     }
+    const preAtt = readWorkerJobAttempt(db, existing.id, existing.attempt);
+    // Reject unconfirmed or missing budget reservation when Run has budget configured or reservation was attempted! (A5-MF-09)
+    if (existing.payload.standaloneManual !== true) {
+      const effectiveResState = preAtt ? Number(preAtt.reservation_state ?? 0) : existing.budgetReservationState;
+      const mustHaveReservation =
+        input.requireBudgetReservation === true ||
+        existing.budgetReservationAttempted ||
+        effectiveResState === 1;
+      if (mustHaveReservation && effectiveResState < 2) {
+        throw new TekonDomainError(
+          'MISSING_BUDGET_RESERVATION',
+          `MISSING_BUDGET_RESERVATION: 项目绑定任务 '${existing.id}' 尚未确认项目预算预占 (reservation_state=${effectiveResState})，禁止启动执行。`,
+          409,
+        );
+      }
+    }
+    const isLegacyPreUpgradeDrain =
+      preAtt !== null &&
+      preAtt.legacy_pre_upgrade_lease_id !== null &&
+      preAtt.legacy_pre_upgrade_lease_id === input.leaseId;
+    const workerFeatures = worker.capabilities.protocolFeatures ?? [];
+    if (!isLegacyPreUpgradeDrain && !workerFeatures.includes('execution_token_v1')) {
+      throw new TekonDomainError(
+        'WORKER_PROTOCOL_INCOMPATIBLE',
+        `WORKER_PROTOCOL_INCOMPATIBLE: Worker '${worker.name}' 不支持 execution_token_v1，拒绝启动新租约。`,
+        409,
+      );
+    }
+    const executionToken = isLegacyPreUpgradeDrain
+      ? null
+      : `exectok_${randomBytes(24).toString('hex')}`;
+    const executionTokenHash = executionToken
+      ? createHash('sha256').update(executionToken, 'utf8').digest('hex')
+      : null;
     const res = db
       .prepare(
         `update hub_worker_jobs
-         set status = 'running', dispatch_admitted = 1, lease_expires_at = ?, last_progress_at = ?, updated_at = ?
+         set status = 'running', dispatch_admitted = 1, active_execution_token = ?,
+             lease_expires_at = ?, last_progress_at = ?, updated_at = ?
          where id = ? and assigned_worker_id = ? and lease_id = ?
            and status = 'leased' and lease_expires_at > ?`,
       )
-      .run(nextExpiresAt, nowIso, nowIso, input.jobId, input.workerId, input.leaseId, nowIso);
+      .run(executionToken, nextExpiresAt, nowIso, nowIso, input.jobId, input.workerId, input.leaseId, nowIso);
     if (res.changes !== 1) {
       leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
       return null;
     }
+    markWorkerJobAttemptExecutedInTx(db, {
+      jobId: input.jobId,
+      attempt: existing.attempt,
+      executionTokenHash,
+      nowIso,
+    });
     db.prepare(
       `update hub_workers set last_heartbeat_at = ?, lease_expires_at = ?, updated_at = ? where id = ?`,
     ).run(nowIso, nextExpiresAt, nowIso, input.workerId);
@@ -2328,6 +4171,18 @@ export function renewWorkerJobLease(
     if (existing.status === 'cancelled') {
       throw new Error('WORKER_JOB_CANCELLED: 任务已被取消，请立即停止执行。');
     }
+    // Cap renewal deadline at writeback_deadline_at ONLY while actively in writeback pending phase! (A5-MF-13)
+    const deadlineRow = db
+      .prepare('select writeback_deadline_at, writeback_commit_state from hub_worker_jobs where id = ?')
+      .get(input.jobId) as { writeback_deadline_at: string | null; writeback_commit_state: string | null } | undefined;
+    let effectiveExpiresMs = now + leaseTtlMs;
+    if (deadlineRow?.writeback_commit_state === 'pending' && deadlineRow.writeback_deadline_at) {
+      const wbMs = Date.parse(deadlineRow.writeback_deadline_at);
+      if (Number.isFinite(wbMs)) {
+        effectiveExpiresMs = Math.min(effectiveExpiresMs, wbMs);
+      }
+    }
+    const effectiveLeaseExpiresAt = new Date(effectiveExpiresMs).toISOString();
     const res = db
       .prepare(
         `update hub_worker_jobs
@@ -2335,14 +4190,14 @@ export function renewWorkerJobLease(
          where id = ? and assigned_worker_id = ? and lease_id = ?
            and status = 'running' and lease_expires_at > ?`,
       )
-      .run(leaseExpiresAt, nowIso, input.jobId, input.workerId, input.leaseId, nowIso);
+      .run(effectiveLeaseExpiresAt, nowIso, input.jobId, input.workerId, input.leaseId, nowIso);
     if (res.changes !== 1) {
       leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
       return null;
     }
     db.prepare(
       `update hub_workers set last_heartbeat_at = ?, lease_expires_at = ?, updated_at = ? where id = ?`,
-    ).run(nowIso, leaseExpiresAt, nowIso, input.workerId);
+    ).run(nowIso, effectiveLeaseExpiresAt, nowIso, input.workerId);
     return getWorkerJob(db, input.jobId)!;
   });
   const renewed = tx.immediate();
@@ -2351,6 +4206,54 @@ export function renewWorkerJobLease(
     throw new Error('WORKER_LEASE_LOST: 任务租约已过期或被中断，请立即停止执行。');
   }
   return renewed;
+}
+
+/**
+ * Renews a running job lease AND returns any active budget stop generation requested for this attempt.
+ */
+export function renewWorkerJobLeaseWithStopCheck(
+  db: TekonDatabase,
+  input: {
+    jobId: string;
+    workerId: string;
+    principalId: string;
+    leaseId: string;
+    leaseTtlMs?: number;
+    nowMs?: number;
+  },
+): {
+  job: WorkerJobRecord;
+  stopRequested: boolean;
+  stopGeneration: number | null;
+} {
+  // Check budget stop BEFORE renewWorkerJobLease throws generic WORKER_JOB_CANCELLED (closes A-MF-15 / C-MF-06!)
+  const preJob = getWorkerJob(db, input.jobId);
+  if (
+    preJob &&
+    preJob.assignedWorkerId === input.workerId &&
+    preJob.leaseId === input.leaseId
+  ) {
+    const preAtt = readWorkerJobAttempt(db, preJob.id, preJob.attempt);
+    if (
+      preJob.status === 'cancelled' &&
+      preAtt?.stop_requested_generation !== null &&
+      preAtt?.stop_requested_generation !== undefined
+    ) {
+      return {
+        job: preJob,
+        stopRequested: true,
+        stopGeneration: preAtt.stop_requested_generation,
+      };
+    }
+  }
+  const job = renewWorkerJobLease(db, input);
+  const att = readWorkerJobAttempt(db, job.id, job.attempt);
+  const stopGen = att?.stop_requested_generation ?? null;
+  return {
+    job,
+    stopRequested: stopGen !== null,
+    stopGeneration: stopGen,
+  };
 }
 
 /**
@@ -2393,6 +4296,46 @@ export function assertWorkerJobRunningLease(
   return job;
 }
 
+export function verifyWorkerJobExecutionToken(
+  db: TekonDatabase,
+  input: {
+    jobId: string;
+    attempt: number;
+    leaseId?: string | null;
+    executionToken?: string | null;
+    required?: boolean;
+  },
+): void {
+  const att = readWorkerJobAttempt(db, input.jobId, input.attempt);
+  if (!att?.execution_token_hash) {
+    // Allow missing execution_token_hash ONLY for verified pre-upgrade drain leases (closes A-MF-12 / C-MF-02!)
+    const isLegacyDrain =
+      att !== null &&
+      att.legacy_pre_upgrade_lease_id !== null &&
+      input.leaseId !== undefined &&
+      input.leaseId !== null &&
+      att.legacy_pre_upgrade_lease_id === input.leaseId;
+    if (isLegacyDrain || input.required === false) return;
+    throw new TekonDomainError(
+      'EXECUTION_TOKEN_REQUIRED_OR_MISMATCH',
+      'EXECUTION_TOKEN_REQUIRED_OR_MISMATCH: 缺少有效执行令牌哈希且非合法升级前排空租约，拒绝写入。',
+      403,
+    );
+  }
+  if (input.executionToken === undefined && input.required === false) return;
+  const rawTok = typeof input.executionToken === 'string' ? input.executionToken : '';
+  const candHash = rawTok ? createHash('sha256').update(rawTok, 'utf8').digest('hex') : '';
+  const expBuf = Buffer.from(att.execution_token_hash, 'utf8');
+  const actBuf = Buffer.from(candHash, 'utf8');
+  if (expBuf.length !== actBuf.length || !timingSafeEqual(expBuf, actBuf)) {
+    throw new TekonDomainError(
+      'EXECUTION_TOKEN_REQUIRED_OR_MISMATCH',
+      'EXECUTION_TOKEN_REQUIRED_OR_MISMATCH: 完成提交的执行令牌缺失或不匹配，拒绝写入。',
+      403,
+    );
+  }
+}
+
 export function completeWorkerJob(
   db: TekonDatabase,
   input: {
@@ -2400,6 +4343,7 @@ export function completeWorkerJob(
     workerId: string;
     principalId: string;
     leaseId: string;
+    executionToken?: string | null;
     status: 'completed' | 'failed';
     result?: Record<string, unknown>;
     errorMessage?: string;
@@ -2407,6 +4351,8 @@ export function completeWorkerJob(
     allowHandoffCommitted?: boolean;
     /** Set ONLY by Hub immediately after verified Git writeback + project commit already landed. */
     allowWritebackCommitted?: boolean;
+    /** Set ONLY when handoff submission failed and reconcile proved `not_committed`, clearing pending commit intent atomically. */
+    rejectPendingHandoffCommitKey?: string;
     nowMs?: number;
   },
 ): WorkerJobRecord {
@@ -2468,7 +4414,16 @@ export function completeWorkerJob(
       ? validWritebackCommitted && (existing.jobKind !== 'handoff_claim' || validHandoffCommitted)
       : validHandoffCommitted || validWritebackCommitted;
 
-    if (!allowPostCommitConvergence && isWorkerJobCommitInProgress(existing)) {
+    // Dedicated convergence guard when handoff submission was rejected and reconcile confirmed `not_committed` (C3-MF-25)
+    const allowRejectedHandoffConvergence =
+      input.status === 'failed' &&
+      typeof input.rejectPendingHandoffCommitKey === 'string' &&
+      input.rejectPendingHandoffCommitKey.length > 0 &&
+      existing.handoffCommitState === 'pending' &&
+      existing.handoffCommitKey === input.rejectPendingHandoffCommitKey &&
+      !hasActiveWritebackState;
+
+    if (!allowPostCommitConvergence && !allowRejectedHandoffConvergence && isWorkerJobCommitInProgress(existing)) {
       throw new Error(
         'WORKER_JOB_COMMIT_PENDING: 任务存在进行中的提交意图，禁止直接覆盖终态。',
       );
@@ -2499,6 +4454,16 @@ export function completeWorkerJob(
     ) {
       throw new Error('FORBIDDEN: Worker 身份无效或已吊销。');
     }
+    // Verify executionToken BEFORE artifact validation on ALL started attempts (uniformly across all 4 job kinds! Closes A-MF-12 / C-MF-02!)
+    if (!allowPostCommitConvergence && existing.status === 'running') {
+      verifyWorkerJobExecutionToken(db, {
+        jobId: existing.id,
+        attempt: existing.attempt,
+        leaseId: input.leaseId,
+        executionToken: input.executionToken,
+        required: true,
+      });
+    }
     if (input.result?.artifactIds !== undefined) {
       verifyWorkerJobArtifactRefs(db, existing, input.result.artifactIds);
     }
@@ -2528,6 +4493,10 @@ export function completeWorkerJob(
     }
     if (validHandoffCommitted) {
       setClauses.push("handoff_commit_state = 'submitted'");
+    } else if (allowRejectedHandoffConvergence) {
+      setClauses.push('handoff_commit_state = null');
+      setClauses.push('handoff_commit_key = null');
+      setClauses.push('handoff_commit_result_json = null');
     }
     if (validWritebackCommitted) {
       setClauses.push("writeback_commit_state = 'landed'");
@@ -2554,26 +4523,60 @@ export function completeWorkerJob(
         `update hub_workers set active_jobs = max(0, active_jobs - 1), updated_at = ? where id = ?`,
       ).run(nowIso, input.workerId);
     }
+    // Persist verified physical exit on clean Worker completion/failure report (removes normal-terminal exemption! C5-MF-02)
+    db.prepare(
+      `update hub_worker_job_attempts
+       set stop_exit_verified = 1, updated_at = ?
+       where job_id = ? and attempt = ?`,
+    ).run(nowIso, existing.id, existing.attempt);
 
-    // Durably persist budget settlement in the SAME Hub transaction, preserving full cached tokens & reported pricing identity!
+    // Durably persist budget settlement in the SAME Hub transaction, classifying strictly by frozen `att.executed`!
+    // Unstarted `leased -> failed` MUST release reservation instead of billing an executed attempt!
     if (existing.payload.standaloneManual !== true) {
-      const resolvedOutbox = resolveTerminalWorkerJobOutboxUsage(existing, safeResult, {
-        precheckFailed: !usageCheck.ok,
-      });
-      enqueueWorkerBudgetSettlementInTx(db, {
-        idempotencyKey: `worker_job:${existing.id}:${existing.attempt}:inv1`,
-        projectId: existing.projectId,
-        runId: existing.runId,
-        jobId: existing.id,
-        attempt: existing.attempt,
-        invocationId: 'inv1',
-        reservationId: `wres:${existing.id}:a${existing.attempt}:inv1`,
-        source: 'worker_job',
-        attemptUnits: 1,
-        usage: resolvedOutbox.usage,
-        unknownReason: resolvedOutbox.unknownReason,
-        nowIso,
-      });
+      const attForComplete = readWorkerJobAttempt(db, existing.id, existing.attempt);
+      const wasActuallyExecuted = attForComplete
+        ? attForComplete.executed === 1
+        : existing.status === 'running';
+      if (wasActuallyExecuted || allowPostCommitConvergence) {
+        const resolvedOutbox = resolveTerminalWorkerJobOutboxUsage(existing, safeResult, {
+          precheckFailed: !usageCheck.ok,
+        });
+        enqueueWorkerBudgetSettlementInTx(db, {
+          idempotencyKey: `worker_job:${existing.id}:${existing.attempt}:inv1`,
+          projectId: existing.projectId,
+          runId: existing.runId,
+          jobId: existing.id,
+          attempt: existing.attempt,
+          invocationId: 'inv1',
+          reservationId: `wres:${existing.id}:a${existing.attempt}:inv1`,
+          source: 'worker_job',
+          attemptUnits: 1,
+          usage: resolvedOutbox.usage,
+          unknownReason: resolvedOutbox.unknownReason,
+          nowIso,
+        });
+      } else if (
+        existing.budgetReservationAttempted ||
+        (attForComplete && Number(attForComplete.reservation_state ?? 0) >= 1)
+      ) {
+        const resState = attForComplete
+          ? Number(attForComplete.reservation_state ?? 0)
+          : existing.budgetReservationState;
+        enqueueWorkerBudgetSettlementInTx(db, {
+          idempotencyKey: `worker_release:${existing.id}:${existing.attempt}:inv1`,
+          projectId: existing.projectId,
+          runId: existing.runId,
+          jobId: existing.id,
+          attempt: existing.attempt,
+          invocationId: 'inv1',
+          reservationId: `wres:${existing.id}:a${existing.attempt}:inv1`,
+          source: 'release_reservation',
+          attemptUnits: 0,
+          usage: null,
+          unknownReason: resState === 1 ? 'MAYBE_UNPERSISTED' : null,
+          nowIso,
+        });
+      }
     }
 
     appendHubAuditEvent(db, {
@@ -3319,7 +5322,7 @@ export function abortWorkerReassignIntent(
   const tx = hubDb.transaction(() => {
     const row = hubDb
       .prepare(
-        `select reservation_id, project_id, run_id, job_id, next_attempt, owner_pid, status, expires_at
+        `select reservation_id, project_id, run_id, job_id, next_attempt, owner_pid, status, expires_at, reservation_state
          from hub_worker_reassign_intents where reservation_id = ?`,
       )
       .get(reservationId) as
@@ -3332,6 +5335,7 @@ export function abortWorkerReassignIntent(
           owner_pid: number;
           status: string;
           expires_at: string;
+          reservation_state: number;
         }
       | undefined;
     if (!row || row.status !== 'pending') return false;
@@ -3348,7 +5352,9 @@ export function abortWorkerReassignIntent(
       )
       .run(nowIso, reservationId);
     if (upd.changes !== 1) return false;
-    if (options?.enqueueReleaseOutbox) {
+    const origResState = Number(row.reservation_state ?? 0);
+    // Stage 0 -> no Project reservation created; Stage 1 -> MAYBE_UNPERSISTED; Stage 2 -> requires real release! (A4-MF-12)
+    if (options?.enqueueReleaseOutbox && origResState >= 1) {
       enqueueWorkerBudgetSettlementInTx(hubDb, {
         idempotencyKey: `orphan_release:${row.reservation_id}`,
         projectId: row.project_id,
@@ -3360,12 +5366,31 @@ export function abortWorkerReassignIntent(
         source: 'release_reservation',
         attemptUnits: 0,
         usage: null,
+        unknownReason: origResState === 1 ? 'MAYBE_UNPERSISTED' : null,
         nowIso,
       });
     }
     return true;
   });
   return tx.immediate();
+}
+
+export function markWorkerReassignIntentReservationState(
+  hubDb: TekonDatabase,
+  reservationId: string,
+  state: 1 | 2,
+): boolean {
+  const nowIso = new Date().toISOString();
+  // Enforce strict monotonic step CAS 0 -> 1 -> 2 (forbid skipping 0 -> 2!)
+  const expectedPrev = state - 1;
+  const upd = hubDb
+    .prepare(
+      `update hub_worker_reassign_intents
+       set reservation_state = ?, updated_at = ?
+       where reservation_id = ? and status = 'pending' and reservation_state = ?`,
+    )
+    .run(state, nowIso, reservationId, expectedPrev);
+  return upd.changes === 1;
 }
 
 export function resumeInterruptedWorkerJob(
@@ -3429,6 +5454,47 @@ export function resumeInterruptedWorkerJob(
         'HANDOFF_RECONCILE_REQUIRED: handoff_claim 任务恢复前必须先经项目库三态核验（请使用 resumeOrReconcileWorkerJob）。',
       );
     }
+    if (job.placementCorrupted || job.requiredLabelsCorrupted || job.writebackWriteScopeCorrupted) {
+      throw new TekonDomainError(
+        'JOB_PLACEMENT_OR_SCOPE_CORRUPTED',
+        'JOB_PLACEMENT_OR_SCOPE_CORRUPTED: 任务冻结 placement/标签/写域损坏，拒绝改派。',
+        409,
+      );
+    }
+    // Enforce prior-attempt physical/operator exit proof on ALL jobs (standalone manual, CLI, and Web)! (MF-03)
+    const priorAttempts = db
+      .prepare(
+        `select attempt, executed, stop_exit_verified, operator_exit_acked_at,
+                stop_requested_generation, stop_acked_generation
+         from hub_worker_job_attempts
+         where job_id = ? and attempt <= ?
+         order by attempt asc`,
+      )
+      .all(job.id, job.attempt) as Array<{
+      attempt: number;
+      executed: number | null;
+      stop_exit_verified: number | null;
+      operator_exit_acked_at: string | null;
+      stop_requested_generation: number | null;
+      stop_acked_generation: number | null;
+    }>;
+    for (const pa of priorAttempts) {
+      if (pa.executed !== 0 && pa.stop_exit_verified !== 1 && !pa.operator_exit_acked_at) {
+        const isOnlineStop =
+          pa.attempt === job.attempt &&
+          pa.stop_requested_generation !== null &&
+          pa.stop_acked_generation !== pa.stop_requested_generation &&
+          job.leaseExpiresAt !== null &&
+          Date.parse(job.leaseExpiresAt) > Date.now();
+        throw new TekonDomainError(
+          isOnlineStop ? 'REMOTE_STOP_IN_FLIGHT' : 'WORKER_PROCESS_EXIT_UNVERIFIED',
+          isOnlineStop
+            ? `REMOTE_STOP_IN_FLIGHT: 任务 '${job.id}' 第 ${pa.attempt} 次尝试正在等待远端停止回执，禁止改派。`
+            : `WORKER_PROCESS_EXIT_UNVERIFIED: 任务 '${job.id}' 第 ${pa.attempt} 次已执行尝试缺少物理退出证明或人工退出确认，禁止改派。`,
+          409,
+        );
+      }
+    }
     if (job.payload.standaloneManual !== true) {
       if (!input.reservationId) {
         throw new Error(
@@ -3437,7 +5503,7 @@ export function resumeInterruptedWorkerJob(
       }
       const intentRow = db
         .prepare(
-          `select status, project_id, run_id, job_id, expected_attempt, next_attempt
+          `select status, project_id, run_id, job_id, expected_attempt, next_attempt, reservation_state
            from hub_worker_reassign_intents
            where reservation_id = ?`,
         )
@@ -3449,6 +5515,7 @@ export function resumeInterruptedWorkerJob(
             job_id: string;
             expected_attempt: number;
             next_attempt: number;
+            reservation_state: number;
           }
         | undefined;
       if (!intentRow) {
@@ -3468,11 +5535,18 @@ export function resumeInterruptedWorkerJob(
           `WORKER_REASSIGN_INTENT_ABORTED: 改派意图 '${input.reservationId}' 已失效、身份不匹配或已被回收 (status=${intentRow.status})，拒绝提交改派。`,
         );
       }
+      if (Number(intentRow.reservation_state ?? 0) !== 2) {
+        throw new TekonDomainError(
+          'WORKER_REASSIGN_RESERVATION_UNCONFIRMED',
+          `WORKER_REASSIGN_RESERVATION_UNCONFIRMED: 改派意图 '${input.reservationId}' 的项目预算预占尚未确认 (reservation_state=${intentRow.reservation_state})，拒绝提交改派。`,
+          409,
+        );
+      }
       const intentUpd = db
         .prepare(
           `update hub_worker_reassign_intents
            set status = 'committed', updated_at = ?
-           where reservation_id = ? and status = 'pending'`,
+           where reservation_id = ? and status = 'pending' and reservation_state = 2`,
         )
         .run(nowIso, input.reservationId);
       if (intentUpd.changes !== 1) {
@@ -3481,21 +5555,65 @@ export function resumeInterruptedWorkerJob(
         );
       }
     }
+    if (
+      job.managedBy === 'engine' &&
+      job.placement?.mode === 'pin' &&
+      job.placement.workerId &&
+      input.targetWorkerId !== undefined &&
+      input.targetWorkerId !== job.placement.workerId
+    ) {
+      throw new TekonDomainError(
+        'PIN_WORKER_IMMUTABLE',
+        `PIN_WORKER_IMMUTABLE: pin 绑定任务固定指向 Worker '${job.placement.workerId}'，改派禁止替换目标 Worker。`,
+        409,
+      );
+    }
     const nextTarget =
       input.targetWorkerId !== undefined ? input.targetWorkerId : job.targetWorkerId;
+    if (nextTarget) {
+      const targetWorkerRec = getHubWorker(db, nextTarget);
+      if (!targetWorkerRec || targetWorkerRec.revokedAt) {
+        throw new TekonDomainError(
+          'WORKER_NOT_FOUND',
+          `WORKER_NOT_FOUND: 改派目标 Worker '${nextTarget}' 不存在或已吊销。`,
+          404,
+        );
+      }
+      const targetCheck = workerSatisfiesRequest(db, targetWorkerRec, {
+        projectId: job.projectId,
+        driver: job.driver ?? undefined,
+        requiresCapabilities: job.requiresCapabilities,
+        requiresWrite: job.requiresWrite,
+        writebackRequired: job.writebackRequired,
+        targetOs: job.targetOs ?? undefined,
+        requiredLabels: job.requiredLabels,
+        requireExecutionTokenV1: true,
+      });
+      if (!targetCheck.ok) {
+        throw new TekonDomainError(
+          'REASSIGN_TARGET_INELIGIBLE',
+          `REASSIGN_TARGET_INELIGIBLE: 改派目标 Worker '${targetWorkerRec.name}' 不满足任务协议或能力要求 (${targetCheck.reason})。`,
+          409,
+        );
+      }
+    }
     const nextQueueDeadline = job.queueTtlMs
       ? new Date(Date.parse(nowIso) + job.queueTtlMs).toISOString()
       : null;
+    const nextAnchorCommitted = job.managedBy === 'engine' ? 0 : 1;
     // Invalidate prior cross-boundary approval, reset ALL writeback/handoff commit state, progress/attention/WIP deadline, dispatch_admitted, recompute queue TTL!
     const upd = db
       .prepare(
         `update hub_worker_jobs
          set status = 'queued', assigned_worker_id = null, lease_id = null, lease_expires_at = null,
              dispatch_admitted = 0, budget_reservation_attempted = 0,
+             anchor_committed = ?,
+             queue_ttl_remaining_ms = null,
+             active_execution_token = null,
              envelope_signature = null, target_worker_id = ?, attempt = attempt + 1,
              cross_boundary_approved = 0, approved_worker_id = null, approved_trust_zone = null, approved_attempt = null,
              handoff_commit_key = null, handoff_commit_state = null, handoff_commit_result_json = null,
-             writeback_commit_state = null, writeback_target_ref = null,
+             writeback_commit_state = null, writeback_deadline_at = null, writeback_target_ref = null,
              writeback_old_oid = null, writeback_new_oid = null,
              writeback_artifact_sha256 = null, writeback_handoff_payload_json = null,
              last_progress_at = null, attention_reason = null, wip_upload_deadline_at = null,
@@ -3504,12 +5622,23 @@ export function resumeInterruptedWorkerJob(
          where id = ? and attempt = ? and wip_pull_lock_id is null
            and status in ('interrupted', 'needs_worker_attention')`,
       )
-      .run(nextTarget, nextQueueDeadline, nowIso, job.id, job.attempt);
+      .run(nextAnchorCommitted, nextTarget, nextQueueDeadline, nowIso, job.id, job.attempt);
     if (upd.changes !== 1) {
       throw new Error(
         'WORKER_JOB_ATTEMPT_CONFLICT: 并发恢复或 WIP 锁定导致任务状态已变化，请刷新后重试。',
       );
     }
+
+    upsertWorkerJobAttemptOnEnqueueInTx(db, {
+      jobId: job.id,
+      attempt: job.attempt + 1,
+      requiresApproval: computeWorkerAttemptApprovalRequired(db, {
+        targetWorkerId: nextTarget,
+        requiresWrite: job.requiresWrite,
+      }),
+      queueTtlMs: job.queueTtlMs ?? 0,
+      nowIso,
+    });
 
     if (job.payload.standaloneManual !== true) {
       enqueueWorkerBudgetSettlementInTx(db, {
@@ -4319,6 +6448,8 @@ export function cancelWorkerJob(
     jobId: string;
     actor: HubPrincipal;
     reason?: string;
+    cancelSource?: 'operator' | 'budget';
+    stopGeneration?: number | null;
     nowMs?: number;
   },
 ): WorkerJobRecord {
@@ -4328,6 +6459,17 @@ export function cancelWorkerJob(
   const now = input.nowMs ?? Date.now();
   const nowIso = new Date(now).toISOString();
   const wipDeadlineIso = new Date(now + DEFAULT_WIP_UPLOAD_WINDOW_MS).toISOString();
+  const cancelSource = input.cancelSource ?? 'operator';
+  if (
+    cancelSource === 'budget' &&
+    (input.stopGeneration == null || !Number.isInteger(input.stopGeneration) || input.stopGeneration < 1)
+  ) {
+    throw new TekonDomainError(
+      'STOP_GENERATION_REQUIRED',
+      'STOP_GENERATION_REQUIRED: 预算熔断级联取消必须提供有效的正整数 stopGeneration。',
+      400,
+    );
+  }
   const safeReason = input.reason?.trim()
     ? redactSecrets(input.reason.trim()).content.slice(0, 500)
     : '已由操作者取消远端任务。';
@@ -4365,31 +6507,38 @@ export function cancelWorkerJob(
         }
         return refreshed;
       }
-      if (job.dispatchAdmitted && job.payload.standaloneManual !== true) {
-        enqueueWorkerBudgetSettlementInTx(db, {
-          idempotencyKey: `worker_job:${job.id}:${job.attempt}:inv1`,
-          projectId: job.projectId,
-          runId: job.runId,
+      db.prepare('update hub_worker_jobs set cancel_source = ? where id = ?').run(
+        cancelSource,
+        job.id,
+      );
+      if (cancelSource === 'budget' && input.stopGeneration != null) {
+        requestWorkerJobAttemptStopInTx(db, {
           jobId: job.id,
           attempt: job.attempt,
-          invocationId: 'inv1',
-          reservationId: `wres:${job.id}:a${job.attempt}:inv1`,
-          source: 'worker_job',
-          attemptUnits: 1,
-          usage: null,
-          unknownReason: '__INTERRUPT__',
+          stopGeneration: input.stopGeneration,
           nowIso,
         });
       }
+      // Note: transitionInFlightJob already classified and enqueued either worker_job (if executed=1)
+      // or release_reservation (if executed=0 & reserved) inside the same transaction!
     } else {
       db.prepare(
         `update hub_worker_jobs
          set status = 'cancelled',
+             cancel_source = ?,
              error_message = ?,
              completed_at = ?,
              updated_at = ?
          where id = ? and attempt = ? and status in ('queued', 'interrupted', 'needs_worker_attention')`,
-      ).run(safeReason, nowIso, nowIso, job.id, job.attempt);
+      ).run(cancelSource, safeReason, nowIso, nowIso, job.id, job.attempt);
+      if (cancelSource === 'budget' && input.stopGeneration != null) {
+        requestWorkerJobAttemptStopInTx(db, {
+          jobId: job.id,
+          attempt: job.attempt,
+          stopGeneration: input.stopGeneration,
+          nowIso,
+        });
+      }
     }
 
     appendHubAuditEvent(db, {
@@ -4421,7 +6570,11 @@ export function cancelWorkerJobsForRun(
     projectId: string;
     runId: string;
     actor: HubPrincipal;
+    workspaceDbId?: string;
+    jobIds?: string[];
     reason?: string;
+    cancelSource?: 'operator' | 'budget';
+    stopGeneration?: number | null;
     nowMs?: number;
   },
 ): { cancelledJobIds: string[]; skippedPendingJobIds: string[] } {
@@ -4434,11 +6587,29 @@ export function cancelWorkerJobsForRun(
   const now = input.nowMs ?? Date.now();
   const nowIso = new Date(now).toISOString();
   const wipDeadlineIso = new Date(now + DEFAULT_WIP_UPLOAD_WINDOW_MS).toISOString();
+  const cancelSource = input.cancelSource ?? 'operator';
+  if (
+    cancelSource === 'budget' &&
+    (input.stopGeneration == null || !Number.isInteger(input.stopGeneration) || input.stopGeneration < 1)
+  ) {
+    throw new TekonDomainError(
+      'STOP_GENERATION_REQUIRED',
+      'STOP_GENERATION_REQUIRED: 预算熔断级联取消必须提供有效的正整数 stopGeneration。',
+      400,
+    );
+  }
   const safeReason = input.reason?.trim()
     ? redactSecrets(input.reason.trim()).content.slice(0, 500)
     : '所属 Run 已取消，级联中止远端任务。';
 
   const tx = db.transaction(() => {
+    if (!input.workspaceDbId && !(input.jobIds && input.jobIds.length > 0)) {
+      throw new TekonDomainError(
+        'WORKSPACE_DB_ID_REQUIRED',
+        'WORKSPACE_DB_ID_REQUIRED: 项目级取消远端任务必须绑定已证明的 workspaceDbId 或精确 jobIds，禁止跨工作区误杀。',
+        400,
+      );
+    }
     const rows = db
       .prepare(
         `select * from hub_worker_jobs
@@ -4447,10 +6618,21 @@ export function cancelWorkerJobsForRun(
       )
       .all(input.projectId, input.runId) as Array<Record<string, unknown>>;
 
+    const explicitJobIdSet = input.jobIds ? new Set(input.jobIds) : null;
     const cancelledJobIds: string[] = [];
     const skippedPendingJobIds: string[] = [];
     for (const row of rows) {
       const job = mapJobRow(row);
+      if (explicitJobIdSet && !explicitJobIdSet.has(job.id)) {
+        continue;
+      }
+      if (input.workspaceDbId && !isJobBoundToWorkspace(job, input.workspaceDbId)) {
+        continue;
+      }
+      // Exclude standalone manual jobs from project/budget Run cascade cancellation (closes C-MF-21!)
+      if (job.payload.standaloneManual === true) {
+        continue;
+      }
       if (isWorkerJobCommitInProgress(job)) {
         skippedPendingJobIds.push(job.id);
         continue;
@@ -4465,19 +6647,15 @@ export function cancelWorkerJobsForRun(
           nowIso,
         });
         if (!moved.transitioned) continue;
-        if (job.dispatchAdmitted && job.payload.standaloneManual !== true) {
-          enqueueWorkerBudgetSettlementInTx(db, {
-            idempotencyKey: `worker_job:${job.id}:${job.attempt}:inv1`,
-            projectId: job.projectId,
-            runId: job.runId,
+        db.prepare('update hub_worker_jobs set cancel_source = ? where id = ?').run(
+          cancelSource,
+          job.id,
+        );
+        if (cancelSource === 'budget' && input.stopGeneration != null) {
+          requestWorkerJobAttemptStopInTx(db, {
             jobId: job.id,
             attempt: job.attempt,
-            invocationId: 'inv1',
-            reservationId: `wres:${job.id}:a${job.attempt}:inv1`,
-            source: 'worker_job',
-            attemptUnits: 1,
-            usage: null,
-            unknownReason: '__INTERRUPT__',
+            stopGeneration: input.stopGeneration,
             nowIso,
           });
         }
@@ -4485,11 +6663,19 @@ export function cancelWorkerJobsForRun(
         const upd = db
           .prepare(
             `update hub_worker_jobs
-             set status = 'cancelled', error_message = ?, completed_at = ?, updated_at = ?
+             set status = 'cancelled', cancel_source = ?, error_message = ?, completed_at = ?, updated_at = ?
              where id = ? and attempt = ? and status in ('queued', 'interrupted', 'needs_worker_attention')`,
           )
-          .run(safeReason, nowIso, nowIso, job.id, job.attempt);
+          .run(cancelSource, safeReason, nowIso, nowIso, job.id, job.attempt);
         if (upd.changes !== 1) continue;
+        if (cancelSource === 'budget' && input.stopGeneration != null) {
+          requestWorkerJobAttemptStopInTx(db, {
+            jobId: job.id,
+            attempt: job.attempt,
+            stopGeneration: input.stopGeneration,
+            nowIso,
+          });
+        }
       }
       cancelledJobIds.push(job.id);
       appendHubAuditEvent(db, {
@@ -5216,6 +7402,7 @@ export function markWorkerJobWritebackPending(
       .prepare(
         `update hub_worker_jobs
          set lease_expires_at = ?,
+             writeback_deadline_at = coalesce(writeback_deadline_at, ?),
              writeback_commit_state = 'pending',
              writeback_target_ref = ?,
              writeback_old_oid = ?,
@@ -5231,6 +7418,7 @@ export function markWorkerJobWritebackPending(
            and (handoff_commit_state is null or handoff_commit_state != 'pending')`,
       )
       .run(
+        nextExpiresAt,
         nextExpiresAt,
         input.targetRef,
         input.oldOid,

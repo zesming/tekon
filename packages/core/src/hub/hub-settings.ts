@@ -147,36 +147,8 @@ export function getHubSettings(db: TekonDatabase): HubSettings {
 }
 
 function runInWriteTransaction<T>(db: TekonDatabase, fn: () => T): T {
-  const alreadyInTx = Boolean(db.inTransaction);
-  if (alreadyInTx) {
-    db.exec('SAVEPOINT tekon_hub_settings_tx');
-    try {
-      const result = fn();
-      db.exec('RELEASE SAVEPOINT tekon_hub_settings_tx');
-      return result;
-    } catch (err) {
-      try {
-        db.exec('ROLLBACK TO SAVEPOINT tekon_hub_settings_tx');
-        db.exec('RELEASE SAVEPOINT tekon_hub_settings_tx');
-      } catch {
-        // ignore rollback errors
-      }
-      throw err;
-    }
-  }
-  db.exec('BEGIN IMMEDIATE');
-  try {
-    const result = fn();
-    db.exec('COMMIT');
-    return result;
-  } catch (err) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // ignore rollback errors
-    }
-    throw err;
-  }
+  const tx = db.transaction(fn);
+  return tx.immediate();
 }
 
 export function updateHubSettings(

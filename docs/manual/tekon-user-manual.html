@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="source-md" content="tekon-user-manual.md"/><meta name="source-sha256" content="bbd9287e209fe6d68fa9ac31d6db4d6d0dc15c926d4994a4da6020977348d89e"/><title>天工（Tekon）用户使用手册</title><style>body{margin:0;background:#f5f4ef;color:#202b33;font:17px/1.8 system-ui,-apple-system,"Noto Sans CJK SC",sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px 80px}h1,h2,h3{line-height:1.35}h1{border-bottom:3px solid #26756d;padding-bottom:20px}h2{margin-top:2.4em}a{color:#17635c;overflow-wrap:anywhere}code{background:#e8eae4;padding:2px 5px;border-radius:4px;font-size:.88em;overflow-wrap:anywhere}pre{overflow:auto;padding:16px;background:#e8eae4;border-radius:8px}pre code{background:none;padding:0}table{border-collapse:collapse;display:block;overflow:auto;margin:16px 0}td,th{border:1px solid #bdc9c4;padding:10px;text-align:left;min-width:100px}th{background:#e9f1ee}blockquote{border-left:4px solid #26756d;margin:24px 0;padding:0 20px;color:#465b57}footer{margin-top:48px;padding-top:16px;border-top:1px solid #bdc9c4;font-size:13px;color:#5c6b70;overflow-wrap:anywhere}@media(max-width:480px){main{padding:24px 16px}body{font-size:16px}}@media print{body{background:white}main{max-width:none;padding:0}}</style></head><body><main><h1>天工（Tekon）用户使用手册</h1>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><meta name="source-md" content="tekon-user-manual.md"/><meta name="source-sha256" content="3e8285b91ef6f177c8240fb66b8932d9e9b105186ebeddbac7b6b38c43a94c7a"/><title>天工（Tekon）用户使用手册</title><style>body{margin:0;background:#f5f4ef;color:#202b33;font:17px/1.8 system-ui,-apple-system,"Noto Sans CJK SC",sans-serif}main{max-width:1000px;margin:auto;padding:36px 24px 80px}h1,h2,h3{line-height:1.35}h1{border-bottom:3px solid #26756d;padding-bottom:20px}h2{margin-top:2.4em}a{color:#17635c;overflow-wrap:anywhere}code{background:#e8eae4;padding:2px 5px;border-radius:4px;font-size:.88em;overflow-wrap:anywhere}pre{overflow:auto;padding:16px;background:#e8eae4;border-radius:8px}pre code{background:none;padding:0}table{border-collapse:collapse;display:block;overflow:auto;margin:16px 0}td,th{border:1px solid #bdc9c4;padding:10px;text-align:left;min-width:100px}th{background:#e9f1ee}blockquote{border-left:4px solid #26756d;margin:24px 0;padding:0 20px;color:#465b57}footer{margin-top:48px;padding-top:16px;border-top:1px solid #bdc9c4;font-size:13px;color:#5c6b70;overflow-wrap:anywhere}@media(max-width:480px){main{padding:24px 16px}body{font-size:16px}}@media print{body{background:white}main{max-width:none;padding:0}}</style></head><body><main><h1>天工（Tekon）用户使用手册</h1>
 <p>适用版本：<strong>v0.43.0</strong>（当前版本以根 <code>package.json</code> 为准）。固定入口：<a href="../README.md">文档总索引</a> · <a href="../product/tekon-current-product-scope.md">产品范围</a> · <a href="../technical/tekon-runtime-contract.md">运行时合同</a> · <a href="../design/tekon-run-control-design.md">运行控制设计</a> · <a href="#13-多-agent-工作台与部署指南">部署指南</a>。在目标项目根目录执行示例命令；跨仓库操作时追加 <code>--repo /path/to/project</code>。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。</p>
 <h2>1. 天工是什么</h2>
 <p>天工（Tekon）是本地 Agent workflow 框架。它把研发需求拆成角色任务，在隔离 worktree 中执行，运行验证关卡（Gate），并集中保存产物、日志、审批和交付证据。</p>
@@ -534,18 +534,13 @@ WantedBy=default.target</code></pre>
 <p>启用服务：<code>systemctl --user daemon-reload &amp;&amp; systemctl --user enable --now tekon-ui.service</code>。</p>
 <h3>13.6 安全边界与远程访问建议</h3>
 <ol><li>**默认仅绑定回环地址（<code>127.0.0.1</code>）**：Tekon UI 可驱动本机 Agent 执行工作流，严禁直接绑定 <code>0.0.0.0</code> 暴露在不可信网络。如需在远程开发机上使用，请通过 <strong>SSH 本地端口转发</strong>安全访问：</li></ol>
-<pre><code>   ssh -N -L 4173:127.0.0.1:4173 user@remote-host</code></pre>
+<p>   ``<code>bash    ssh -N -L 4173:127.0.0.1:4173 user@remote-host    </code>``</p>
 <ol><li><strong>会话鉴权与 CSRF 防护</strong>：全部工作台写操作与上下文/配置读取接口强制 <code>x-session-token</code> 校验、本地 Host 白名单及 Origin/<code>Sec-Fetch-Site</code> 校验。</li><li><strong>凭据与文件安全</strong>：参考附件、通用交接摘要与固化文档均经过敏感凭据扫描/脱敏；节点输出目录严格拒绝符号链接与目录逃逸。</li><li><strong>常用工作台快捷键与视图调节</strong>：</li></ol>
 <ul><li>顶栏 <code>[↔]</code> 切换内容宽度（<strong>正常 760px / 宽 1080px / 全宽 100%</strong>），窗口小于设定宽度时自动收窄并保证零横向滚动条，切换不丢失表单草稿；</li><li>侧栏底部一键切换 <strong>浅色 / 深色模式</strong> 并持久化；</li><li>流程进度默认以 <strong>顶部点线</strong> 收起展示，可一键展开或切换为 <strong>右侧竖向进度轨</strong>（窄屏 ≤900px 自动回落顶部点线）；</li><li><code>Esc</code> 按层级关闭弹窗与抽屉（宽度菜单 → 终止确认条 → 右侧文档/上下文抽屉 → 窄屏左侧栏）。</li></ul>
 <h3>13.7 跨 Agent 能力交接、执行回溯与只读沙箱（v0.42.0+）</h3>
 <ol><li>**跨 Agent 能力交接（<code>tekon handoff</code> 与 Web 交接卡片）**：</li></ol>
 <ul><li>当模板节点声明 <code>executionTarget: external</code> 或 <code>requires: [computer_use]</code> 等本机 Agent 未具备的能力时，Tekon 按「本机确定性模拟器 CLI（<code>xcrun</code>/<code>idb</code>/<code>adb</code>/<code>hdc</code>） &gt; 本机 Agent 能力 &gt; 外部任务交接」路由；缺少本地能力时自动在 <code>.tekon/runs/&lt;runId&gt;/handoffs/&lt;requestId&gt;/</code> 生成交接包（<code>task.md</code>、<code>handoff-request.json</code>、<code>context-manifest.json</code>）并暂停在 <code>awaiting_external</code>。</li><li>可在 Web 节点卡片一键复制 <code>task.md</code> 粘贴至 ChatGPT Desktop 等外部端执行，或通过 CLI 管理：</li></ul>
-<pre><code>     tekon handoff show &lt;runId&gt;
-     tekon handoff export &lt;runId&gt; --out ./handoff-bundle
-     tekon handoff submit &lt;runId&gt; --request &lt;reqId&gt; --token &lt;handoffToken&gt; \
-       --executor &quot;chatgpt-desktop&quot; --summary &quot;实测通过&quot; \
-       --doc ./report.md --evidence ./screenshot.png
-     tekon handoff reject &lt;runId&gt; --request &lt;reqId&gt; --reason &quot;环境不可用&quot;</code></pre>
+<p>     ``<code>bash      tekon handoff show &lt;runId&gt;      tekon handoff export &lt;runId&gt; --out ./handoff-bundle      tekon handoff submit &lt;runId&gt; --request &lt;reqId&gt; --token &lt;handoffToken&gt; \        --executor &quot;chatgpt-desktop&quot; --summary &quot;实测通过&quot; \        --doc ./report.md --evidence ./screenshot.png      tekon handoff reject &lt;runId&gt; --request &lt;reqId&gt; --reason &quot;环境不可用&quot;      </code>``</p>
 <ul><li>回传结果强制校验 <code>handoffToken</code>、有效期、输入指纹/代码提交绑定、幂等键与敏感凭据扫描；二进制证据按 SHA-256 归档在 <code>.tekon/runs/&lt;runId&gt;/evidence/</code>（单文件 ≤20MB、单次 ≤50MB、拒绝软链与越界），入库后自动续跑下游节点。</li></ul>
 <ol><li><strong>上下文效率与只读沙箱</strong>：</li></ol>
 <ul><li>同角色复用默认无状态（<code>auto</code> 走稳定前缀以利用 Provider Prompt Cache）；仅显式 <code>contextMode: reuse</code> 且满足匹配键一致、非 <code>worktree</code>、5 分钟 TTL 与无中途压缩/返工四条件时走增量 Delta Prompt。</li><li><code>workspace: none</code> 节点强制只读沙箱（Codex <code>--sandbox read-only</code>，Claude 禁用 <code>Edit/Write/NotebookEdit</code>）；上游 <code>worktree</code> 节点提升提交后，下游只读节点（如 <code>quick-dev</code> 评审）自动挂载 <code>sourceCommit</code> 的独立 detached 只读快照，不受主工作区未提交脏改动干扰。</li></ul>
@@ -554,18 +549,11 @@ WantedBy=default.target</code></pre>
 <h3>13.8 M1a ADE 核心闭环：多项目 Hub、统一工具链、自动容灾、Code Diff 与并行 DAG（v0.44.0）</h3>
 <ol><li><strong>多项目 Hub 与作用域令牌（CLI + Web）</strong>：</li></ol>
 <ul><li>启动 <code>tekon ui</code> 即启用单进程本地 Hub（元数据库 <code>~/.tekon/hub/hub.sqlite</code>）。可通过 Web 左下角项目切换器或 CLI 管理纳管仓库与作用域令牌：</li></ul>
-<pre><code>     tekon project list
-     tekon project add /path/to/repo --name my-app
-     tekon project remove &lt;projectId&gt;
-     tekon token list
-     tekon token create --label ci-reader --scopes read,operate --projects &lt;projectId&gt; --ttl-days 30
-     tekon token revoke &lt;principalId&gt;</code></pre>
+<p>     ``<code>bash      tekon project list      tekon project add /path/to/repo --name my-app      tekon project remove &lt;projectId&gt;      tekon token list      tekon token create --label ci-reader --scopes read,operate --projects &lt;projectId&gt; --ttl-days 30      tekon token revoke &lt;principalId&gt;      </code>``</p>
 <ul><li>令牌吊销立即返回 <code>401</code> 并切断关联 SSE；逃生舱与高危设置固定要求 <code>ownerSessionOnly</code>。</li></ul>
 <ol><li><strong>统一 L1 工具链（Skills/MCP）与角色 Persona</strong>：</li></ol>
 <ul><li>全局工具锁文件位于 <code>~/.tekon/tools/tools.lock.json</code>，可通过 Web「设置 → 工具」或 CLI 统一维护：</li></ul>
-<pre><code>     tekon skill list | add &lt;path-or-url&gt; | update &lt;id&gt; | remove &lt;id&gt;
-     tekon mcp list | add &lt;id&gt; --command &lt;bin&gt; [--arg=&lt;val&gt;] | remove &lt;id&gt;
-     tekon role save &lt;id&gt; --global</code></pre>
+<p>     ``<code>bash      tekon skill list | add &lt;path-or-url&gt; | update &lt;id&gt; | remove &lt;id&gt;      tekon mcp list | add &lt;id&gt; --command &lt;bin&gt; [--arg=&lt;val&gt;] | remove &lt;id&gt;      tekon role save &lt;id&gt; --global      </code>``</p>
 <ul><li>角色 Persona 支持绑定专属 Skills/MCP 与备选模型链（<code>fallbacks</code>、<code>fallbackPolicy</code>、<code>maxCostMultiplier</code>）；内置 <code>architect</code> 角色与 <code>devflow</code> 模板开箱可用。</li></ul>
 <ol><li><strong>自动容灾与无损脏工作树重置</strong>：</li></ol>
 <ul><li>当主模型返回 429/503/限额或不可用时，熔断器按策略自动切换符合只读与成本约束的备选模型（Web 顶栏显示熔断状态横幅并支持手动重置）。</li><li>切换前自动执行脏工作树字节级严格 UTF-8 校验（保留 BOM 与 POSIX 权限位，遇二进制/软链/非 UTF-8 路径或人工接管改动 fail-closed 保留现场），脱敏归档后写入 <code>0o600</code> 本地无损恢复快照（<code>.recovery.local.json</code>）再安全重置。</li></ul>
@@ -574,62 +562,33 @@ WantedBy=default.target</code></pre>
 <h3>13.9 M1b 随身控制面：移动 PWA、设备配对、Web Push、Passkey 与飞书 IM（v0.45.0）</h3>
 <ol><li><strong>安全远程启动（私网 TLS 优先 / 反向代理）</strong>：</li></ol>
 <ul><li>默认仍仅绑定回环 <code>127.0.0.1</code>。若要在局域网或 Tailscale 私网直接远程访问，<strong>必须同时提供 TLS 证书与私钥</strong>；若前置 HTTPS 反向代理（如 Tailscale Serve / Caddy），仅允许回环监听并显式声明 <code>https://</code> 公网地址：</li></ul>
-<pre><code>     # 方式 A：直接原生 TLS 监听私网 IP
-     tekon ui --host 100.64.0.10 --tls-cert ./cert.pem --tls-key ./key.pem --public-url https://tekon.tailnet.ts.net
-     # 方式 B：回环监听 + HTTPS 反向代理
-     tekon ui --host 127.0.0.1 --trust-proxy --public-url https://tekon.tailnet.ts.net</code></pre>
+<p>     ``<code>bash      # 方式 A：直接原生 TLS 监听私网 IP      tekon ui --host 100.64.0.10 --tls-cert ./cert.pem --tls-key ./key.pem --public-url https://tekon.tailnet.ts.net      # 方式 B：回环监听 + HTTPS 反向代理      tekon ui --host 127.0.0.1 --trust-proxy --public-url https://tekon.tailnet.ts.net      </code>``</p>
 <ol><li><strong>零信任设备配对与响应式移动 PWA</strong>：</li></ol>
 <ul><li>在 Web「设置 → 设备与 IM」或 CLI 生成 5 分钟内单次有效的防提权配对链接（<code>#pair=</code>），手机打开后自动兑换独立可吊销令牌并从地址栏清除 hash；iOS Safari（16.4+）可通过「分享 → 添加到主屏幕」以独立 PWA 运行并启用底部导航与 Web Push：</li></ul>
-<pre><code>     tekon pair create --label &quot;iPhone PWA&quot; --scopes read,operate,approve --projects &quot;*&quot; --ttl-days 30
-     tekon device list
-     tekon device revoke &lt;deviceId&gt;</code></pre>
+<p>     ``<code>bash      tekon pair create --label &quot;iPhone PWA&quot; --scopes read,operate,approve --projects &quot;*&quot; --ttl-days 30      tekon device list      tekon device revoke &lt;deviceId&gt;      </code>``</p>
 <ul><li>吊销设备后原子清理对应 Principal 与 Web Push 订阅，并在 1 秒内切断活跃 SSE 连接。</li></ul>
 <ol><li><strong>Passkey 二次强认证与 RFC 8291 Web Push</strong>：</li></ol>
 <ul><li>远程已配对设备触发高危动作（如任务页或交付页点击「创建 PR」）时，系统自动要求完成绑定具体 <code>(projectId, action, resourceId)</code> 的 W3C WebAuthn Passkey 二次强认证。</li><li>Web Push 载荷经 RFC 8291 <code>aes128gcm</code> 端到端加密且<strong>绝不携带代码、Prompt 或密钥</strong>（仅含任务标题、枚举状态与同源跳转路径）；推送网络层强制校验公开 IPv4/IPv6 CIDR 与单次独立连接 DNS 钉扎防 SSRF。</li></ul>
 <ol><li><strong>飞书（Lark）纯出站长连接 IM 双向控制</strong>：</li></ol>
 <ul><li>基于本机已登录的 <code>lark-cli</code>（纯出站 WebSocket，<strong>无需暴露公网 Webhook 端口</strong>），支持持久化配置与快捷启动：</li><li><strong>Web 快捷配置（推荐）</strong>：打开 Web「设置 → 设备与 IM」，在「飞书 IM 网关」卡片中直接从本机 <code>lark-cli</code> Profile 下拉列表选择目标机器人（例如隔离 Profile <code>tekon</code>，避免干扰宿主机原有默认助手），勾选「启动 <code>tekon ui</code> 时自动连接」并保存即可热生效（运行中会自动等待旧机器人出站消息完成后无缝热切换，无需重启 Hub）。</li><li><strong>CLI 精简命令</strong>：首次持久化配置或临时覆盖均支持短参数，配置自动连接后日常启动仅需 <code>tekon ui</code>：</li></ul>
-<pre><code>       # 一次配置持久化（保存到 ~/.tekon/hub/hub.sqlite）
-       tekon im config --profile tekon --auto-start
-       # 之后日常直接启动（自动按已保存 Profile 连接飞书）
-       tekon ui
-
-       # 也支持单次覆盖或临时跳过自动连接（同时向后兼容 --im-lark / --im-lark-profile）
-       tekon ui --lark                 # 使用已保存或默认 Profile 立即连接
-       tekon ui --lark tekon           # 单次指定 Profile（亦支持 --lark=tekon）
-       tekon ui --no-lark              # 本次启动显式跳过飞书自动连接
-
-       # 状态查看、白名单绑定与测试发信（未传 --profile 时自动继承已保存 Profile）
-       tekon im status [--profile &lt;name&gt;] [--json]
-       tekon im bind --channel lark --user ou_xxx --principal &lt;issuedTokenId&gt; [--chat oc_xxx] [--name &lt;备注&gt;]
-       tekon im unbind &lt;bindingId&gt;
-       tekon im send-test --chat &lt;oc_xxx|ou_xxx&gt; [--profile &lt;name&gt;] [--message &lt;内容&gt;]</code></pre>
+<p>       ```bash        # 一次配置持久化（保存到 ~/.tekon/hub/hub.sqlite）        tekon im config --profile tekon --auto-start        # 之后日常直接启动（自动按已保存 Profile 连接飞书）        tekon ui</p>
+<p>       # 也支持单次覆盖或临时跳过自动连接（同时向后兼容 --im-lark / --im-lark-profile）        tekon ui --lark                 # 使用已保存或默认 Profile 立即连接        tekon ui --lark tekon           # 单次指定 Profile（亦支持 --lark=tekon）        tekon ui --no-lark              # 本次启动显式跳过飞书自动连接</p>
+<p>       # 状态查看、白名单绑定与测试发信（未传 --profile 时自动继承已保存 Profile）        tekon im status [--profile &lt;name&gt;] [--json]        tekon im bind --channel lark --user ou_xxx --principal &lt;issuedTokenId&gt; [--chat oc_xxx] [--name &lt;备注&gt;]        tekon im unbind &lt;bindingId&gt;        tekon im send-test --chat &lt;oc_xxx|ou_xxx&gt; [--profile &lt;name&gt;] [--message &lt;内容&gt;]        ```</p>
 <ul><li><strong>配置优先级与安全边界</strong>：Profile 生效顺序为 <code>CLI 参数（--lark &lt;name&gt; / --profile） &gt; 环境变量 TEKON_LARK_PROFILE &gt; Hub 持久化配置（tekon im config / Web） &gt; lark-cli 默认 Profile</code>；若持久化配置损坏，系统严格 fail-closed 禁止自动连接且绝不静默降级至宿主机默认机器人，仅允许本机 Owner 在 Web 点击「重置为默认配置」或执行 <code>tekon im config --profile &quot;&quot;</code> 显式修复。</li><li>通过白名单将飞书 Open ID 绑定到最小权限 <code>issued-token</code>（禁止直接绑定 Owner 会话）；<code>send-test</code> 与出站推送会自动识别目标前缀（<code>ou_</code> 走 <code>--user-id</code>，<code>oc_</code> 走 <code>--chat-id</code>）；支持指令 <code>/list</code>、<code>/status [runId]</code>、<code>/run &lt;模板&gt; &lt;需求&gt;</code>、<code>/pause &lt;runId&gt;</code>、<code>/resume &lt;runId&gt;</code>、<code>/approve &lt;runId&gt; v&lt;N&gt;</code>、<code>/approve-plan &lt;runId&gt; v&lt;N&gt;</code>、<code>/steer &lt;runId&gt; &lt;约束&gt;</code> 及飞书 Card 2.0 按钮回调；<strong>高危动作（创建 PR / push / merge / 逃生舱）在 IM 端硬拒绝</strong>，卡片仅提供跳转强认证 Web/PWA 的安全深链。</li></ul>
 <h3>13.10 M2 跨设备执行节点（<code>tekon worker</code>）与 L2 工具同步（v0.46.0）</h3>
 <ol><li><strong>纯出站跨 OS 执行节点注册与启动（macOS / Linux / Windows，零入站端口）</strong>：</li></ol>
 <ul><li>在 Hub 本机或 Web「设置 → 执行节点」生成一次性注册码（<code>wrk_...</code>，单次 CAS 消费、默认 <code>remote-worker</code> 信任域）：</li></ul>
-<pre><code>     # 在 Hub 上生成注册码
-     tekon worker token-create --label &quot;Mac mini iOS&quot; --projects &quot;*&quot; --ttl-minutes 10
-     # 在目标执行机（macOS / Linux / Windows）执行纯出站注册与启动（非回环 Hub 强制 https://）
-     tekon worker enroll --hub https://tekon.tailnet.ts.net --code &lt;wrk_...&gt; [--read-only] [--max-concurrency 2]
-     tekon worker start</code></pre>
+<p>     ``<code>bash      # 在 Hub 上生成注册码      tekon worker token-create --label &quot;Mac mini iOS&quot; --projects &quot;*&quot; --ttl-minutes 10      # 在目标执行机（macOS / Linux / Windows）执行纯出站注册与启动（非回环 Hub 强制 https://）      tekon worker enroll --hub https://tekon.tailnet.ts.net --code &lt;wrk_...&gt; [--read-only] [--max-concurrency 2]      tekon worker start      </code>``</p>
 <ul><li>Worker 使用专用 <code>kind: 'worker'</code> 凭据（严格拒绝访问控制面 <code>/api/rpc</code> 与 SSE，仅限 <code>/api/worker/*</code>），凭据文件采用 <code>0o600</code> 原子替换且拒绝符号链接；注册时指定的 <code>--read-only</code> / <code>--max-concurrency</code> 约束持久生效，重启无法弱化。</li><li>Worker 本机硬策略文件 <code>~/.tekon/worker.yaml</code> 可声明 <code>allowedProjectIds</code>、<code>allowedExecutors</code>（空数组拒绝一切执行）、<code>allowedTools</code>、<code>allowedInstallSpecs</code>（4 元组 <code>&lt;id&gt;:&lt;binary&gt;:&lt;pm&gt;:&lt;pkg&gt;</code> 安装白名单，默认空）、<code>readOnly</code>、<code>maxConcurrency</code> 与 <code>labels</code>，Hub 无法越权突破。</li></ul>
 <ol><li><strong>4 级能力路由、Ed25519 签名信封与跨信任域审批</strong>：</li></ol>
 <ul><li>当节点声明 <code>executionTarget: external</code> 或 <code>requiresCapabilities</code> 时，Hub 按 **显式绑定 (<code>targetWorkerId</code>) → 动态能力/OS/标签/负载匹配 → 跨信任域显式审批 → 自动回退 P1-A 外部交接** 路由；<code>human</code> 节点绝不自动派发给 Worker。</li><li>跨信任域审批严格区分 <strong>Worker 级</strong> 与 <strong>信任域级</strong>（二者互斥），且绑定具体 <code>attempt</code>；任务信封全部权限与路由字段均经 Hub Ed25519 签名，Worker 仅消费验签后的对象；需要仓库代码上下文时，Hub 经鉴权端点 <code>POST /api/worker/job/bundle</code> 按受控临时具名引用打包目标提交（含历史 <code>sourceCommit</code>、流式 20 MiB 限流、SHA-256 与提交双校验，缺失或失败按 fail-closed 拒跑）。</li></ul>
 <ol><li><strong>节点生命周期管理与故障安全收敛</strong>：</li></ol>
 <ul><li>在 Web「设置 → 执行节点」或 CLI 执行节点运维与断点恢复：</li></ul>
-<pre><code>     tekon worker list
-     tekon worker drain &lt;workerId&gt;     # 排空，不再接新单
-     tekon worker resume &lt;workerId&gt;    # 恢复接单
-     tekon worker revoke &lt;workerId&gt;    # 立即吊销并中断在途任务
-     tekon worker jobs [--status interrupted]
-     tekon worker resume-job &lt;jobId&gt; [--worker &lt;workerId&gt;]</code></pre>
+<p>     ``<code>bash      tekon worker list      tekon worker drain &lt;workerId&gt;     # 排空，不再接新单      tekon worker resume &lt;workerId&gt;    # 恢复接单      tekon worker revoke &lt;workerId&gt;    # 立即吊销并中断在途任务      tekon worker jobs [--status interrupted]      tekon worker resume-job &lt;jobId&gt; [--worker &lt;workerId&gt;]      </code>``</p>
 <ul><li>租约过期或 Worker 失联时本地截止计时器确定性中止执行，Hub 将任务转入 <code>interrupted</code> 永不静默重跑；对 <code>handoff_claim</code> 任务恢复时，CLI 与 Web 共用跨库三态对账（<code>committed</code> / <code>not_committed</code> / <code>unknown</code>），仅对确认终态且幂等键匹配者收敛，对 <code>submitted</code>/<code>verified</code>/不可达态一律拒绝重跑。</li></ul>
 <ol><li>**L2 系统 CLI 工具跨设备对齐（<code>tools.lock.json</code> + <code>tekon tool</code>）**：</li></ol>
 <ul><li>在 Hub Web「设置 → 执行节点」或 CLI 登记团队必需的 CLI 工具与官方 SemVer 范围约束，在各 Worker 执行 <code>tekon tool sync</code> 自动拉取脱敏清单并比对版本漂移：</li></ul>
-<pre><code>     tekon tool add ripgrep --bin rg --pm brew --pkg ripgrep --version &quot;&gt;=13.0.0&quot;
-     tekon tool list
-     tekon tool sync                  # 默认仅预览；需本机 allowedInstallSpecs 或本地锁匹配 4 元组后加 --apply 安装
-     tekon tool remove ripgrep</code></pre>
+<p>     ``<code>bash      tekon tool add ripgrep --bin rg --pm brew --pkg ripgrep --version &quot;&gt;=13.0.0&quot;      tekon tool list      tekon tool sync                  # 默认仅预览；需本机 allowedInstallSpecs 或本地锁匹配 4 元组后加 --apply 安装      tekon tool remove ripgrep      </code>``</p>
 <h3>13.11 M3 开放 Agent 生态（ACP）、强容器沙箱、团队 RBAC 与治理（v0.47.0）</h3>
 <ol><li><strong>开放 Agent 生态（ACP JSON-RPC 2.0）与实时流式 Steer</strong>：</li></ol>
 <ul><li>Tekon 内置标准 ACP stdio 协议客户端（<code>acp</code> 驱动），支持任意实现 ACP 协议的外部 Agent（本机已实测 <code>agy acp --stdio</code> — Antigravity ACP Server <code>1.6.5</code>）。</li><li>自定义 ACP 服务端声明**仅从用户级 <code>~/.tekon/agents.yaml</code> 的 <code>acpAgents</code> 段加载**（绝不读取项目仓库内 <code>.tekon/config.yaml</code> 防仓库 RCE）；在 Web「设置 → 生态与治理」（<code>/settings/ecosystem</code>）可一键点击「探测握手」校验 <code>protocolVersion: 1</code> 及能力清单。</li><li>只读节点运行 ACP Agent 时，任何服务端回调写操作（如 <code>fs/write_text_file</code>、<code>terminal/create</code>）统一以 <code>-32001 READ_ONLY_SANDBOX_DENIED</code> 拒绝；非正常结束（<code>cancelled</code>、<code>refusal</code>、<code>max_tokens</code>）绝不按成功放行。</li><li>当 ACP 服务端协商声明 <code>steer: true</code> 并对 <code>session/steer</code> 返回显式确认时，<code>task.steer</code> 将直接实时注入当前运行轮次；并行多节点运行需显式指定 <code>nodeId</code>，且定向约束严格隔离于目标节点（不泄露至兄弟/下游节点或全局压缩摘要）。</li></ul>
@@ -637,36 +596,21 @@ WantedBy=default.target</code></pre>
 <ul><li>在 Worker 本机 <code>~/.tekon/worker.yaml</code> 中设置 <code>sandboxMode: container</code> 与 <code>containerImage</code>（以及可选 <code>containerRuntime</code> / <code>allowContainerNetwork: false</code>），生产执行器将在硬化 OCI 容器内执行（<code>--rm</code>、<code>--init</code>、<code>--network=none</code>、<code>--read-only</code>、受限 <code>noexec,nosuid</code> <code>/tmp</code>、<code>--cap-drop=ALL</code>、<code>--security-opt=no-new-privileges:true</code>、严格拦截敏感目录挂载与 <code>TEKON_*</code>/<code>AWS_*</code>/<code>OPENAI_*</code> 等高敏宿主环境变量）。</li><li>当前限制：容器内不注入任何模型凭据，并拦截 <code>OPENAI_*</code>、<code>ANTHROPIC_*</code>、<code>GEMINI_*</code>、<code>GOOGLE_*</code>、<code>GH_*</code> 等环境变量，因此 claude、codex、agy 等真实 Agent 在容器模式下无法认证，只适合不调用模型 API 的执行器；<code>allowContainerNetwork: true</code> 时网络为 <code>bridge</code>（Apple container 为 <code>default</code>），等于不受限出网。完整缺口见<a href="../product/tekon-current-product-scope.md#尚未开放与独立工作项">现行产品范围</a>。</li><li>宿主机未安装可用容器运行时时，按 <strong>fail-closed</strong> 拒绝执行（<code>CONTAINER_RUNTIME_UNAVAILABLE</code>），绝不静默降级至宿主机进程；<code>sandboxMode: container</code> 与 <code>readOnly: true</code> 严格正交（只读容器以 <code>:ro</code> 挂载工作区并通过 stdin 传 Prompt）。</li></ul>
 <ol><li><strong>多用户团队 RBAC（5 角色模型）</strong>：</li></ol>
 <ul><li>支持 <code>owner</code>、<code>admin</code>、<code>maintainer</code>、<code>operator</code>、<code>viewer</code> 五级角色与项目级覆盖，严格防提权；多项目成员令牌自动取各项目<strong>最小有效角色</strong>；禁用用户原子吊销其全部关联令牌并立即切断活跃 SSE：</li></ul>
-<pre><code>     tekon user create alice --name &quot;Alice Chen&quot; --role operator
-     tekon user grant alice --project &lt;projectId&gt; --role maintainer
-     tekon user token-create alice --projects &lt;projectId&gt; --ttl 30
-     tekon user list
-     tekon user revoke alice --project &lt;projectId&gt;
-     tekon user disable alice</code></pre>
+<p>     ``<code>bash      tekon user create alice --name &quot;Alice Chen&quot; --role operator      tekon user grant alice --project &lt;projectId&gt; --role maintainer      tekon user token-create alice --projects &lt;projectId&gt; --ttl 30      tekon user list      tekon user revoke alice --project &lt;projectId&gt;      tekon user disable alice      </code>``</p>
 <ol><li><strong>跨任务项目记忆（Project Memory）与 Eval 模型推荐</strong>：</li></ol>
 <ul><li>在 Web「设置 → 生态与治理」或 CLI 管理跨任务沉淀的架构规则、代码规范、避坑指南与决策（自动执行凭据扫描拦截敏感信息，上限 8 KiB/条）；节点执行前冻结注入置顶及高相关记忆，并随 Prompt/Manifest 证据一并落盘及复用至容灾切换：</li></ul>
-<pre><code>     tekon memory add --category architecture --title &quot;WriteQueue 序列化&quot; --content &quot;所有 SQLite 写操作必须经 WriteQueue&quot; --pin
-     tekon memory list
-     tekon memory pin &lt;memoryId&gt; [--unpin]
-     tekon memory remove &lt;memoryId&gt;
-     tekon eval recommend [--role developer] [--json]</code></pre>
+<p>     ``<code>bash      tekon memory add --category architecture --title &quot;WriteQueue 序列化&quot; --content &quot;所有 SQLite 写操作必须经 WriteQueue&quot; --pin      tekon memory list      tekon memory pin &lt;memoryId&gt; [--unpin]      tekon memory remove &lt;memoryId&gt;      tekon eval recommend [--role developer] [--json]      </code>``</p>
 <ol><li><strong>脱敏只读 Run 证据包导出与 3 态可恢复生命周期留存清理</strong>：</li></ol>
 <ul><li>导出单事务一致快照并经二次脱敏、源摘要校验与大小写无关安全命名的只读 Run 证据包（含 <code>manifest.json</code> SHA-256 清单），并支持离线完整性校验：</li></ul>
-<pre><code>     tekon export &lt;runId&gt; --out ./evidence-bundle
-     tekon export verify ./evidence-bundle</code></pre>
+<p>     ``<code>bash      tekon export &lt;runId&gt; --out ./evidence-bundle      tekon export verify ./evidence-bundle      </code>``</p>
 <ul><li>生命周期留存清理默认 <strong>Dry-Run</strong>，硬保护活跃任务、未释放/人工编辑过（<code>human_touched</code>）的 worktree、待处理外部交接及最近 <code>keepMinRuns &gt;= 1</code> 个终态任务；执行 <code>--apply</code> 时通过 SQLite <code>retention_locks</code> 互斥锁与 3 态隔离协议（<code>quarantined -&gt; purged_pending_rm -&gt; purged</code>）安全回收 <code>.tekon/runs/&lt;runId&gt;</code> 产物目录，**永久保留 <code>audit_events</code> 哈希链**：</li></ul>
-<pre><code>     tekon retention status --days 30 --keep 10
-     tekon retention apply --days 30 --keep 10 --apply</code></pre>
+<p>     ``<code>bash      tekon retention status --days 30 --keep 10      tekon retention apply --days 30 --keep 10 --apply      </code>``</p>
 <h3>13.12 M4-G0 Worker 增量代码回写闭环与 Run 级硬熔断（v0.49.0）</h3>
 <ol><li><strong>Worker 增量 Git Bundle 回写、实时脱敏进度、单任务取消与 WIP 接管</strong>：</li></ol>
 <ul><li>可写远端任务（<code>requiresWrite: true</code>）通过协议能力 <code>writeback_v1</code> 完成后自动打包 <code>sourceCommit..head</code> 增量 Git Bundle 回传 Hub（上传上限 20 MiB；Hub→Worker 初始仓库快照上限 128 MiB），Hub 在单仓互斥锁下完成纯快进、对象/展开体积、写域合规与凭据扫描后原子落盘受控分支；失败现场按 24 小时默认时效保留在 Worker 本机 <code>~/.tekon/worker/failed/</code>（<code>0o700</code>）并可拉回半成品 WIP 分支接管：</li></ul>
-<pre><code>     tekon worker progress &lt;jobId&gt; [--limit 50] [--json]   # 查看实时脱敏进度日志
-     tekon worker cancel &lt;jobId&gt; [--reason &quot;...&quot;]          # 取消单个远端任务（Run 取消亦会自动下传）
-     tekon worker pull-wip &lt;jobId&gt; [--branch &lt;name&gt;]       # 从 Hub 拉回失败/中断任务的半成品代码至本地工作分支</code></pre>
-<ul><li>心跳按执行器上报登录态（<code>authenticated</code>/<code>unauthenticated</code>/<code>unknown</code>）并自动避开已登出或运行时认证失效节点；显式指定 <code>--worker</code> 未命中直接阻断或按 <code>queueTtlMs</code> 超时转人工，绝不静默替换；支持 <code>noProgressTimeoutMs</code> 无进展超时检测。</li></ul>
+<p>     ``<code>bash      tekon worker progress &lt;jobId&gt; [--limit 50] [--json]   # 查看实时脱敏进度日志      tekon worker cancel &lt;jobId&gt; [--reason &quot;...&quot;]          # 取消单个远端任务（Run 取消亦会自动下传）      tekon worker pull-wip &lt;jobId&gt; [--branch &lt;name&gt;]       # 从 Hub 拉回失败/中断任务的半成品代码至本地工作分支      tekon worker approve &lt;jobId&gt; --worker &lt;workerId&gt; --attempt &lt;n&gt; [--node-gen &lt;g&gt;] # 三元组跨边界审批引擎远端任务      tekon worker show-attempt &lt;jobId&gt; --attempt &lt;n&gt; --json # 查看受权限保护的尝试观察快照（用于人工退出确认）      tekon worker ack-exit &lt;jobId&gt; --attempt &lt;n&gt; --reason &quot;...&quot; --expected-status &lt;s&gt; --expected-lease-id &lt;id|none&gt; --expected-stop-generation &lt;g|none&gt;      tekon project relocate-lock --old-db &lt;path&gt; --new-db &lt;path&gt; # 目录移动后迁移跨进程数据库快照锁域      </code>``</p>
+<ul><li>工作流节点与角色支持通过 <code>placement</code>（<code>local</code> / <code>pin</code> / <code>prefer</code> / <code>any-remote</code>）及 <code>targetOs</code>、<code>preferredLabels</code>、<code>requiresCapabilities</code> 声明执行位置，调度器自动派发至匹配的远端 Worker（不再借道外部交接），并在 Web 工作台提供直达跨边界审批按钮与分维度预算熔断恢复卡片。</li><li>心跳按执行器上报登录态（<code>authenticated</code>/<code>unauthenticated</code>/<code>unknown</code>）并自动避开已登出或运行时认证失效节点；显式指定 <code>--worker</code> 未命中直接阻断或按 <code>queueTtlMs</code> 超时转人工，绝不静默替换；支持 <code>noProgressTimeoutMs</code> 无进展超时检测。</li></ul>
 <ol><li><strong>Run 级硬熔断（Token / 费用 / 尝试次数 / 改派次数 / 并发扇出）</strong>：</li></ol>
 <ul><li>发起运行或运行期间可设定与查询 Run 级硬上限；覆盖本地节点、容灾切换、返工循环与跨设备 Worker Outbox 核算；触顶后 Run 自动转入 <code>paused</code>（<code>budget_exceeded</code>）并通知人工，绝不自动放宽：</li></ul>
-<pre><code>     tekon run --max-tokens 500000 --max-cost 5 --max-attempts 12 --max-reassignments 4 --max-fanout 4 &quot;&lt;目标&gt;&quot;
-     tekon run budget &lt;runId&gt; [--json]
-     tekon run budget &lt;runId&gt; --max-tokens 800000 --max-cost 10   # 人工显式提额后恢复运行</code></pre>
-<ul><li>剩余边界：引擎节点自动派发到 Worker（M4-G4）、主控命令接口与重规划（M4-G2/G3）及容器模式真实 Agent 凭据注入尚未开放，详见<a href="../product/tekon-current-product-scope.md#尚未开放与独立工作项">现行产品范围</a>。</li></ul><footer>Source: tekon-user-manual.md · SHA-256: <code>bbd9287e209fe6d68fa9ac31d6db4d6d0dc15c926d4994a4da6020977348d89e</code></footer></main></body></html>
+<p>     ``<code>bash      tekon run --max-tokens 500000 --max-cost 5 --max-attempts 12 --max-reassignments 4 --max-fanout 4 &quot;&lt;目标&gt;&quot;      tekon run budget &lt;runId&gt; [--json]      tekon run budget &lt;runId&gt; --max-tokens 800000 --max-cost 10   # 人工显式提额后恢复运行      </code>``</p>
+<ul><li>剩余边界：引擎节点自动派发到 Worker（M4-G4）、主控命令接口与重规划（M4-G2/G3）及容器模式真实 Agent 凭据注入尚未开放，详见<a href="../product/tekon-current-product-scope.md#尚未开放与独立工作项">现行产品范围</a>。</li></ul><footer>Source: tekon-user-manual.md · SHA-256: <code>3e8285b91ef6f177c8240fb66b8932d9e9b105186ebeddbac7b6b38c43a94c7a</code></footer></main></body></html>

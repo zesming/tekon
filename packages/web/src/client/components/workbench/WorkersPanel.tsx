@@ -39,6 +39,8 @@ interface WorkerJobView {
   requiresCapabilities: string[];
   requiresWrite: boolean;
   crossBoundaryApproved: boolean;
+  managedBy?: string;
+  writebackAttemptGeneration?: number | null;
   status: string;
   attempt: number;
   errorMessage: string | null;
@@ -199,12 +201,27 @@ export function WorkersSettingsPanel({
     }
   }
 
-  async function handleApproveCrossBoundary(jobId: string) {
+  async function handleApproveCrossBoundary(job: WorkerJobView) {
     const authGen = authGenRef.current;
     const pinnedToken = getRpcSessionToken();
     setBusyAction(true);
     try {
-      await rpc.callWithOptions('worker.approveCrossBoundary', { jobId }, { token: pinnedToken });
+      await rpc.callWithOptions(
+        'worker.approveCrossBoundary',
+        {
+          jobId: job.id,
+          ...(job.targetWorkerId ? { targetWorkerId: job.targetWorkerId } : {}),
+          ...(job.managedBy === 'engine'
+            ? {
+                expectedAttempt: job.attempt,
+                ...(job.writebackAttemptGeneration != null
+                  ? { expectedNodeAttemptGeneration: job.writebackAttemptGeneration }
+                  : {}),
+              }
+            : {}),
+        },
+        { token: pinnedToken },
+      );
       if (authGen !== authGenRef.current) return;
       onNotify('已批准跨边界执行');
       await loadAll();
@@ -390,7 +407,7 @@ export function WorkersSettingsPanel({
                         type="button"
                         className="wb-btn wb-btn-xs wb-btn-primary"
                         disabled={busyAction}
-                        onClick={() => void handleApproveCrossBoundary(j.id)}
+                        onClick={() => void handleApproveCrossBoundary(j)}
                       >
                         批准执行
                       </button>

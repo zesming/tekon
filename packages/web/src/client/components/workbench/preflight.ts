@@ -49,6 +49,8 @@ export function computePreflightBlockers(params: {
   const targetsToCheck: Array<{
     roleId: string;
     nodeExecutionTarget?: 'local' | 'external' | 'human';
+    nodePlacementMode?: 'local' | 'prefer' | 'pin';
+    nodeOverrideDriver?: string;
   }> = [];
 
   if (isDynamic) {
@@ -60,6 +62,8 @@ export function computePreflightBlockers(params: {
         targetsToCheck.push({
           roleId: n.role,
           nodeExecutionTarget: n.executionTarget,
+          nodePlacementMode: n.placement?.mode,
+          nodeOverrideDriver: n.overrideDriver,
         });
       }
     }
@@ -87,7 +91,14 @@ export function computePreflightBlockers(params: {
       continue;
     }
 
+    const effectivePlacementMode =
+      item.nodePlacementMode ?? role.placement?.mode;
+    if (!isDynamic && (effectivePlacementMode === 'pin' || effectivePlacementMode === 'prefer')) {
+      continue;
+    }
+
     const effectiveDriver =
+      item.nodeOverrideDriver?.trim() ||
       role.driver.trim() ||
       readyAgent?.id ||
       agentsSnapshot.agents[0]?.id ||

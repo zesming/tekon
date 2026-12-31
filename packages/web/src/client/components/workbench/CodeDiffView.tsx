@@ -17,6 +17,9 @@ interface DiffSummary {
   scopeKind: 'run' | 'node' | 'live';
   baseSha: string;
   headSha: string;
+  initialBaseCommit?: string | null;
+  diffState?: 'no_changes' | 'ready' | 'pending_remote_merge' | 'mixed_partial';
+  hasUnmergedRemoteBranches?: boolean;
   liveDigest?: string;
   files: DiffFileSummary[];
   totalAdditions: number;
@@ -352,10 +355,30 @@ export function CodeDiffView({
           ) : error ? (
             <div style={{ padding: 24, color: 'var(--fail-t)' }}>{error}</div>
           ) : !summary || summary.files.length === 0 ? (
-            <div style={{ padding: 24, color: 'var(--text-s)' }}>当前范围内没有代码文件变更。</div>
+            <div style={{ padding: 24, color: 'var(--text-s)' }}>
+              {summary?.diffState === 'pending_remote_merge' || summary?.hasUnmergedRemoteBranches
+                ? '存在远端 Worker 节点提交尚未汇入交付分支，等待下游 Fan-in 合并或节点收尾后即可查看完整变更。'
+                : '当前范围内没有代码文件变更。'}
+            </div>
           ) : (
             <>
               <aside className="wb-diff-files">
+                {summary.diffState === 'mixed_partial' || summary.hasUnmergedRemoteBranches ? (
+                  <div
+                    data-testid="diff-partial-remote-banner"
+                    style={{
+                      padding: '8px 10px',
+                      marginBottom: 8,
+                      fontSize: 12,
+                      borderRadius: 6,
+                      background: 'rgba(245, 158, 11, 0.12)',
+                      color: 'var(--warn-t, #b45309)',
+                      border: '1px solid rgba(245, 158, 11, 0.35)',
+                    }}
+                  >
+                    部分交付：仍有远端 Worker 节点提交尚未汇入交付分支，当前仅展示已汇入的变更。
+                  </div>
+                ) : null}
                 {summary.files.map((f) => {
                   const fCount = comments.filter((c) => c.filePath === f.path).length;
                   return (

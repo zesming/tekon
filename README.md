@@ -1,10 +1,10 @@
 # 天工 Tekon
 
-**自托管的跨设备 × 跨 Agent 多角色工作流 ADE 控制面（当前基线 `v0.49.0`：M1a 本地 ADE 核心、M1b 随身控制/飞书 IM、M2/M4-G0 跨 OS 执行节点网 `tekon worker` 含增量回写/实时进度/取消下传/WIP 接管与 Run 级硬熔断 + L2 工具同步、以及 M3 开放 ACP 生态/强容器沙箱/团队 RBAC/项目记忆/Eval 模型推荐/脱敏导出与留存清理已落地）。**
+**自托管的跨设备 × 跨 Agent 多角色工作流 ADE 控制面（当前基线 `v0.50.0`：M1a 本地 ADE 核心、M1b 随身控制/飞书 IM、M2/M4-G0/M4-G4 跨 OS 执行节点网 `tekon worker` 含一等执行位置自动派发、增量回写/并行 Fan-in 汇合、实时进度/取消下传/WIP 接管与 Run 级硬熔断 + L2 工具同步、以及 M3 开放 ACP 生态/强容器沙箱/团队 RBAC/项目记忆/Eval 模型推荐/脱敏导出与留存清理已落地）。**
 
 Tekon 将异构 Agent（原生支持 `claude-code`、`codex`、`agy`、开放 **ACP JSON-RPC 2.0 适配器** 及外部能力交接）按静态模板、并行 DAG 或动态蓝图编入可追溯的角色工作流：通过**单进程多项目 Hub 与多用户 5 角色团队 RBAC / 作用域令牌**、**跨 OS 纯出站执行节点网（`tekon worker`，支持 Ed25519 签名信封、本地策略硬上限、强容器沙箱 `docker/podman/container`、4 级能力路由、双向 Git Bundle 快照与增量回写落盘、流式脱敏进度、单任务取消与 Run 取消下传、心跳登录态探测与失败 WIP 拉回）**、**Run 级五维硬熔断**、**L1/L2 统一工具链与跨设备同步（`tools.lock.json` + `tekon tool sync`）**、**移动端 PWA 与零信任设备配对**、**Passkey 二次强认证与 RFC 8291 Web Push**、**飞书纯出站长连接 IM 网关**、**跨任务项目记忆与 Eval 贝叶斯模型推荐**、**实时流式 Mid-Turn Steer**、**模型自动容灾与无损脏工作树重置**、**Code Diff 行级批注打回与 IDE/终端逃生舱**、**脱敏只读 Run 证据包导出与可恢复留存清理**及**Schema v12 复盘与防篡改哈希审计链**实现受控交付。当前默认 `127.0.0.1` 本地 Hub 运行（远程暴露强制原生 TLS 或回环反代 HTTPS），push、创建 PR、合入和上线始终保留人工强认证控制；完整架构与演进记录见[ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md)。
 
-[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [现行产品范围](docs/product/tekon-current-product-scope.md) · [ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md) · [v0.49.0 M4-G0 验收](docs/reviews/2026-12-30-v0.49.0-m4-g0-acceptance.md) · [更新记录](CHANGELOG.md)
+[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [现行产品范围](docs/product/tekon-current-product-scope.md) · [ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md) · [v0.50.0 M4-G4 验收](docs/reviews/2026-12-31-v0.50.0-m4-g4-acceptance.md) · [更新记录](CHANGELOG.md)
 
 ## 快速开始
 

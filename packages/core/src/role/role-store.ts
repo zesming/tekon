@@ -16,8 +16,10 @@ import {
 import type { DiscoveredAgent } from '../runtime/agent-discovery.js';
 import {
   GENERAL_ROLE_IDS,
+  nodePlacementSchema,
   roleSchema,
   type NodeExecutionTarget,
+  type NodePlacement,
   type Role,
 } from '../types/domain.js';
 import {
@@ -47,6 +49,7 @@ export interface RoleRecord {
   effort: string;
   isolated: boolean;
   executionTarget?: NodeExecutionTarget;
+  placement?: NodePlacement;
   capabilities?: string[];
   skills?: string[];
   mcps?: RoleMcpRef[];
@@ -74,6 +77,7 @@ export interface SaveRoleInput {
   effort?: string;
   isolated?: boolean;
   executionTarget?: NodeExecutionTarget;
+  placement?: NodePlacement;
   capabilities?: string[];
   skills?: string[];
   mcps?: RoleMcpRef[];
@@ -110,6 +114,9 @@ function toRoleRecord(
     isolated: Boolean(loaded.agent.isolated),
     ...(loaded.agent.executionTarget
       ? { executionTarget: loaded.agent.executionTarget }
+      : {}),
+    ...(loaded.agent.placement
+      ? { placement: { ...loaded.agent.placement } }
       : {}),
     ...(loaded.agent.capabilities?.length
       ? { capabilities: [...loaded.agent.capabilities] }
@@ -199,15 +206,8 @@ export function saveRoleConfig(
   assertValidRolePrompt(input.systemPrompt);
   const targetScope = input.scope ?? 'project';
 
+  // Load effective role BEFORE materializing a new project override so global `placement` & config are preserved (closes C-MF-17!)
   let existing: LoadedRole | null = null;
-  if (targetScope === 'project') {
-    // Ensure project override directory exists safely (copies built-in or scaffolds)
-    materializeProjectRole({
-      role: roleId,
-      repoPath: ctx.repoPath,
-      builtInRolesDir: ctx.builtInRolesDir,
-    });
-  }
   try {
     existing = loadRole({
       role: roleId,
@@ -217,6 +217,14 @@ export function saveRoleConfig(
     });
   } catch {
     existing = null;
+  }
+  if (targetScope === 'project') {
+    // Ensure project override directory exists safely (copies built-in or scaffolds)
+    materializeProjectRole({
+      role: roleId,
+      repoPath: ctx.repoPath,
+      builtInRolesDir: ctx.builtInRolesDir,
+    });
   }
 
   const effectiveSkills =
@@ -258,6 +266,11 @@ export function saveRoleConfig(
             input.executionTarget ?? existing?.agent.executionTarget,
         }
       : {}),
+    ...(input.placement !== undefined
+      ? { placement: nodePlacementSchema.parse(input.placement) }
+      : existing?.agent.placement
+        ? { placement: existing.agent.placement }
+        : {}),
     ...(input.capabilities !== undefined
       ? input.capabilities.length > 0
         ? { capabilities: input.capabilities }
@@ -350,6 +363,9 @@ export function duplicateRoleConfig(
     model: loaded.agent.model,
     effort: loaded.agent.effort,
     isolated: loaded.agent.isolated,
+    executionTarget: loaded.agent.executionTarget,
+    placement: loaded.agent.placement,
+    capabilities: loaded.agent.capabilities,
     systemPrompt: loaded.systemPrompt,
   });
   return role;

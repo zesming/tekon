@@ -43,7 +43,14 @@ export const MAX_WRITEBACK_BLOB_BYTES = 10 * 1024 * 1024; // 10 MiB
 export const MAX_WRITEBACK_DIFF_BYTES = 64 * 1024 * 1024; // 64 MiB
 export const ZERO_GIT_OID = '0000000000000000000000000000000000000000';
 const COMMIT_OID_RE = /^[0-9a-f]{40}$/u;
-const SAFE_TARGET_BRANCH_RE = /^tekon\/(?:(?:wip|manual)\/)?[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/u;
+const SAFE_TARGET_BRANCH_RE =
+  /^(?:tekon\/(?:(?:wip|manual)\/)?[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+|tekon-gen\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/g[1-9]\d*)$/u;
+
+export function isValidWritebackTargetBranch(branch: string): boolean {
+  const trimmed = branch.trim();
+  if (!trimmed || trimmed.includes('..') || trimmed !== branch) return false;
+  return SAFE_TARGET_BRANCH_RE.test(trimmed);
+}
 const HARDENED_GIT_CONFIG_ARGS = [
   '-c',
   'core.hooksPath=/dev/null',
@@ -2272,28 +2279,6 @@ export async function verifyIncrementalBundleInIsolation(input: {
   }
 
   const isoRoot = mkdtempSync(join(tmpdir(), 'tekon-wb-iso-'));
-  try {
-    chmodSync(isoRoot, 0o700);
-  } catch {
-    // ignore
-  }
-  const isoObjectsDir = join(isoRoot, 'objects');
-  mkdirSync(isoObjectsDir, { recursive: true, mode: 0o700 });
-  const verifiedBundlePath = join(isoRoot, 'verified.bundle');
-  const fd = openSync(
-    verifiedBundlePath,
-    fsConstants.O_WRONLY |
-      fsConstants.O_CREAT |
-      fsConstants.O_EXCL |
-      (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0),
-    0o600,
-  );
-  try {
-    writeFileSync(fd, bundleBytes);
-  } finally {
-    closeSync(fd);
-  }
-
   const cleanup = () => {
     try {
       rmSync(isoRoot, { recursive: true, force: true });
@@ -2301,6 +2286,33 @@ export async function verifyIncrementalBundleInIsolation(input: {
       // ignore
     }
   };
+  const isoObjectsDir = join(isoRoot, 'objects');
+  const verifiedBundlePath = join(isoRoot, 'verified.bundle');
+  // Establish try/finally ownership IMMEDIATELY after mkdtempSync so any init/open/write error cleans isoRoot! (B3-MF-35)
+  try {
+    try {
+      chmodSync(isoRoot, 0o700);
+    } catch {
+      // ignore
+    }
+    mkdirSync(isoObjectsDir, { recursive: true, mode: 0o700 });
+    const fd = openSync(
+      verifiedBundlePath,
+      fsConstants.O_WRONLY |
+        fsConstants.O_CREAT |
+        fsConstants.O_EXCL |
+        (typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0),
+      0o600,
+    );
+    try {
+      writeFileSync(fd, bundleBytes);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (initErr) {
+    cleanup();
+    throw initErr;
+  }
 
   const isoEnv: NodeJS.ProcessEnv = {
     GIT_OBJECT_DIRECTORY: isoObjectsDir,
@@ -2750,6 +2762,8 @@ async function runZeroGapGitRefCommit(input: {
   packCommits: string[];
   isoObjectsDir: string;
   verifiedBundlePath: string;
+  /** Optional authorization re-check executed AFTER `prepare: ok` (under Git lock!) immediately BEFORE `commit`. */
+  beforeCommit?: () => Promise<void> | void;
   /** Optional hook invoked right after `prepare: ok` (for testing external lock contention). */
   onPrepared?: () => Promise<void> | void;
   /** Optional hook invoked after exact verified packs are installed, before `commit` (for testing concurrent fetch/crash recovery). */
@@ -2957,6 +2971,39 @@ async function runZeroGapGitRefCommit(input: {
             if (input.onPacksInstalled) await input.onPacksInstalled();
             if (settled) return;
 
+            // Under Git's native `<ref>.lock`, re-verify 4-state direct ref (NOT symref!) AND authorization right before commit!
+            try {
+              const symTarget = execFileSync(
+                'git',
+                [...HARDENED_GIT_CONFIG_ARGS, 'symbolic-ref', '-q', input.fullRef],
+                {
+                  cwd: input.repoPath,
+                  env: hardenedGitEnv(),
+                  encoding: 'utf8',
+                  stdio: ['ignore', 'pipe', 'pipe'],
+                },
+              ).trim();
+              if (symTarget) {
+                throw new Error(
+                  `DIRECT_REF_IS_SYMREF: 持锁复核发现目标引用 '${input.fullRef}' 为符号引用 (-> ${symTarget})，已中止回写提交。`,
+                );
+              }
+            } catch (symErr) {
+              if (symErr instanceof Error && symErr.message.startsWith('DIRECT_REF_IS_SYMREF')) {
+                throw symErr;
+              }
+              const se = symErr as { status?: number | null; code?: number | string };
+              if (se.status !== 1 && se.code !== 1) {
+                throw new Error(
+                  `GIT_REF_READ_FAILED: 持锁复核 '${input.fullRef}' 失败: ${symErr instanceof Error ? symErr.message : String(symErr)}`,
+                );
+              }
+            }
+            if (input.beforeCommit) {
+              await input.beforeCommit();
+            }
+            if (settled) return;
+
             commitSent = true;
             child.stdin.write('commit\n');
             child.stdin.end();
@@ -3150,24 +3197,31 @@ export async function landVerifiedIncrementalBundle(
     onPacksInstalled?: () => Promise<void> | void;
   },
 ): Promise<LandedWritebackResult & { alreadyLanded?: boolean }> {
-  const branch = input.targetBranch.trim();
-  if (!SAFE_TARGET_BRANCH_RE.test(branch) || branch.includes('..')) {
+  // Validate RAW input.targetBranch WITHOUT trimming leading/trailing whitespace!
+  const branch = input.targetBranch;
+  if (!isValidWritebackTargetBranch(branch)) {
     throw new Error(`WRITEBACK_REF_INVALID: 非法的目标分支名 '${input.targetBranch}'。`);
   }
   const fullRef = `refs/heads/${branch}`;
   const absRepo = resolve(input.repoPath);
 
   return withRepoWritebackLock(absRepo, async (gitCommonDir) => {
-    // Reject symbolic ref target
-    let isSymRef = false;
+    // 4-state symref guard (strictly distinguish exit=1 non-symref vs read error!)
     try {
-      await execGitText(['symbolic-ref', '-q', fullRef], { cwd: absRepo });
-      isSymRef = true;
-    } catch {
-      isSymRef = false;
-    }
-    if (isSymRef) {
-      throw new Error(`WRITEBACK_REF_INVALID: 拒绝向符号引用 '${fullRef}' 回写代码。`);
+      const symTarget = (await execGitText(['symbolic-ref', '-q', fullRef], { cwd: absRepo })).trim();
+      if (symTarget) {
+        throw new Error(`WRITEBACK_REF_INVALID: 拒绝向符号引用 '${fullRef}' (-> ${symTarget}) 回写代码。`);
+      }
+    } catch (symErr) {
+      if (symErr instanceof Error && symErr.message.startsWith('WRITEBACK_REF_INVALID')) {
+        throw symErr;
+      }
+      const se = symErr as { code?: number | string };
+      if (se.code !== 1) {
+        throw new Error(
+          `GIT_REF_READ_FAILED: 检查引用 '${fullRef}' 失败: ${symErr instanceof Error ? symErr.message : String(symErr)}`,
+        );
+      }
     }
 
     // Inspect current oldOid of fullRef (strictly distinguishing missing ref vs repo read error!)
@@ -3229,7 +3283,7 @@ export async function landVerifiedIncrementalBundle(
       }
     }
 
-    // Zero-gap atomic ref lock + exact deterministic pack install + commit
+    // Zero-gap atomic ref lock + exact deterministic pack install + under-lock re-auth + commit
     await runZeroGapGitRefCommit({
       repoPath: absRepo,
       gitCommonDir,
@@ -3239,6 +3293,14 @@ export async function landVerifiedIncrementalBundle(
       packCommits: verified.commits,
       isoObjectsDir: verified.isoObjectsDir,
       verifiedBundlePath: verified.verifiedBundlePath,
+      beforeCommit: input.assertStillAuthorized
+        ? () =>
+            input.assertStillAuthorized!({
+              targetRef: fullRef,
+              oldOid,
+              newOid: verified.tipOid,
+            })
+        : undefined,
       onPrepared: input.onPrepared,
       onPacksInstalled: input.onPacksInstalled,
     });
@@ -3280,8 +3342,9 @@ export async function verifyAndLandIncrementalBundle(input: {
   onPrepared?: () => Promise<void> | void;
   onPacksInstalled?: () => Promise<void> | void;
 }): Promise<LandedWritebackResult> {
-  const branch = input.targetBranch.trim();
-  if (!SAFE_TARGET_BRANCH_RE.test(branch) || branch.includes('..')) {
+  // Validate RAW input.targetBranch WITHOUT trimming!
+  const branch = input.targetBranch;
+  if (!isValidWritebackTargetBranch(branch)) {
     throw new Error(`WRITEBACK_REF_INVALID: 非法的目标分支名 '${input.targetBranch}'。`);
   }
   const absRepo = resolve(input.repoPath);
@@ -3542,4 +3605,418 @@ export async function readGitRefOid(repoPath: string, fullRef: string): Promise<
     }
     throw new Error(`GIT_REF_READ_FAILED: 读取 Git 引用 '${fullRef}' 失败: ${stderr.trim()}`);
   }
+}
+
+export const TEKON_GENERATION_BRANCH_RE =
+  /^(?:tekon-gen\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+)\/g([1-9][0-9]*)|tekon\/([A-Za-z0-9._-]+)\/([A-Za-z0-9._-]+))$/u;
+
+const SAFE_GENERATION_SEGMENT_RE = /^[A-Za-z0-9._-]{1,128}$/u;
+
+/**
+ * Namespace-safe generation branch name (`tekon-gen/<runId>/<nodeId>/g<gen>`).
+ * Enforces strict single-segment IDs matching TEKON_GENERATION_BRANCH_RE (no `/`, whitespace, or `..`!).
+ */
+export function buildGenerationBranchName(
+  runId: string,
+  nodeId: string,
+  generation: number,
+): string {
+  if (
+    !SAFE_GENERATION_SEGMENT_RE.test(runId) ||
+    runId.includes('..') ||
+    runId.startsWith('.') ||
+    runId.endsWith('.')
+  ) {
+    throw new Error(`INVALID_RUN_ID_SEGMENT: 非法的 runId 分支段 '${runId}'。`);
+  }
+  if (
+    !SAFE_GENERATION_SEGMENT_RE.test(nodeId) ||
+    nodeId.includes('..') ||
+    nodeId.startsWith('.') ||
+    nodeId.endsWith('.')
+  ) {
+    throw new Error(`INVALID_NODE_ID_SEGMENT: 非法的 nodeId 分支段 '${nodeId}'。`);
+  }
+  if (!Number.isInteger(generation) || generation < 1) {
+    throw new Error(`INVALID_GENERATION: generation 必须为正整数，收到 ${String(generation)}。`);
+  }
+  const branch = `tekon-gen/${runId}/${nodeId}/g${generation}`;
+  if (!TEKON_GENERATION_BRANCH_RE.test(branch) || !isValidWritebackTargetBranch(branch)) {
+    throw new Error(`WRITEBACK_REF_INVALID: 生成的代次分支名 '${branch}' 未通过严格白名单校验。`);
+  }
+  return branch;
+}
+
+/**
+ * Inspects a direct Git ref (`refs/heads/...`) without dereferencing symrefs.
+ * Throws `DIRECT_REF_IS_SYMREF` if the ref is a symbolic ref!
+ */
+export async function inspectDirectRefState(
+  repoPath: string,
+  fullRef: string,
+): Promise<{ exists: boolean; oid: string | null }> {
+  const absRepo = resolve(repoPath);
+  // Check if ref is a symbolic ref first — only exit code 1 means "not a symref"!
+  try {
+    const symTarget = (
+      await execGitText(['symbolic-ref', '-q', fullRef], { cwd: absRepo })
+    ).trim();
+    if (symTarget) {
+      throw new Error(
+        `DIRECT_REF_IS_SYMREF: 目标引用 '${fullRef}' 为符号引用 (-> ${symTarget})，禁止作为直接交付引用操作。`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('DIRECT_REF_IS_SYMREF')) {
+      throw err;
+    }
+    const execErr = err as { code?: number | string };
+    if (execErr.code !== 1) {
+      throw new Error(
+        `GIT_REF_READ_FAILED: 检查引用 '${fullRef}' 是否为符号引用失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  const oid = await readGitRefOid(absRepo, fullRef);
+  return { exists: oid !== null, oid };
+}
+
+export async function readDirectDeliveryRefLocked(
+  repoPath: string,
+  fullRef: string,
+): Promise<string | null> {
+  const state = await inspectDirectRefState(repoPath, fullRef);
+  return state.oid;
+}
+
+/**
+ * True interactive non-dereferencing Git ref CAS update (`git update-ref --no-deref --stdin`).
+ * Sends `start`, `update <ref> <newOid> <oldOid>`, `prepare`, waits for Git's `prepare: ok`
+ * (meaning Git itself now holds the ref `.lock` file!), verifies 4 states (`direct`, `symref`,
+ * `missing`, `read_error`) UNDER Git's lock via `symbolic-ref -q`, and only then sends `commit`
+ * (or `abort` on any violation!). Expects caller to hold Layer 2 `withRepoWritebackLock(repoPath)`.
+ */
+export async function executeGitUpdateRefCasInteractiveLocked(
+  repoPath: string,
+  input: {
+    ref: string;
+    newOid: string;
+    expectedOldOid: string | null;
+    /** Optional atomic source-ref verify inside the SAME Git transaction. */
+    verifySourceRef?: { ref: string; expectedOid: string };
+    /** Optional async hook executed under Git's ref lock immediately before `commit`. */
+    beforeCommit?: () => Promise<void> | void;
+  },
+): Promise<void> {
+  const absRepo = resolve(repoPath);
+  if (!input.ref.startsWith('refs/heads/')) {
+    throw new Error(`INVALID_DELIVERY_REF: 仅允许更新 refs/heads/* 引用，收到 '${input.ref}'。`);
+  }
+  if (!COMMIT_OID_RE.test(input.newOid)) {
+    throw new Error(`INVALID_NEW_OID: 非法目标 OID '${input.newOid}'。`);
+  }
+  const oldArg =
+    input.expectedOldOid === null
+      ? '0000000000000000000000000000000000000000'
+      : input.expectedOldOid;
+  if (!COMMIT_OID_RE.test(oldArg)) {
+    throw new Error(`INVALID_OLD_OID: 非法期望旧 OID '${oldArg}'。`);
+  }
+
+  await new Promise<void>((resolvePromise, rejectPromise) => {
+    const child = spawn(
+      'git',
+      [...HARDENED_GIT_CONFIG_ARGS, 'update-ref', '--no-deref', '--stdin'],
+      {
+        cwd: absRepo,
+        env: hardenedGitEnv(),
+        stdio: ['pipe', 'pipe', 'pipe'],
+      },
+    );
+    let stdoutBuf = '';
+    let stderrBuf = '';
+    let phase: 'prepare' | 'commit' | 'abort' = 'prepare';
+    let settled = false;
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        // ignore
+      }
+      rejectPromise(err);
+    };
+    const finishOk = () => {
+      if (settled) return;
+      settled = true;
+      resolvePromise();
+    };
+
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBuf += chunk.toString('utf8');
+    });
+    child.on('error', (err) => finishErr(err));
+    child.on('close', (code) => {
+      if (settled) return;
+      if (phase === 'commit' && code === 0) {
+        finishOk();
+      } else {
+        finishErr(
+          new Error(
+            `GIT_UPDATE_REF_CAS_FAILED: 交互式引用 CAS 更新失败 (exit=${code ?? 'null'}): ${stderrBuf.trim() || stdoutBuf.trim()}`,
+          ),
+        );
+      }
+    });
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBuf += chunk.toString('utf8');
+      if (phase === 'prepare' && /^prepare: ok$/mu.test(stdoutBuf)) {
+        // Git now holds `<ref>.lock`! Perform 4-state symref check UNDER Git's lock (closes B-MF-17!)
+        let symCheckErr: Error | null = null;
+        try {
+          const symTarget = execFileSync(
+            'git',
+            [...HARDENED_GIT_CONFIG_ARGS, 'symbolic-ref', '-q', input.ref],
+            {
+              cwd: absRepo,
+              env: hardenedGitEnv(),
+              encoding: 'utf8',
+              stdio: ['ignore', 'pipe', 'pipe'],
+            },
+          ).trim();
+          if (symTarget) {
+            symCheckErr = new Error(
+              `DIRECT_REF_IS_SYMREF: 持锁复核发现目标引用 '${input.ref}' 为符号引用 (-> ${symTarget})，已中止事务。`,
+            );
+          }
+        } catch (err) {
+          const execErr = err as { status?: number | null; code?: number | string };
+          if (execErr.status !== 1 && execErr.code !== 1) {
+            symCheckErr = new Error(
+              `GIT_REF_READ_FAILED: 持锁复核 '${input.ref}' 符号引用失败: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        }
+        if (symCheckErr) {
+          phase = 'abort';
+          try {
+            child.stdin?.write('abort\n');
+            child.stdin?.end();
+          } catch {
+            // ignore
+          }
+          finishErr(symCheckErr);
+          return;
+        }
+        const finalizeCommit = () => {
+          phase = 'commit';
+          child.stdin?.write('commit\n');
+          child.stdin?.end();
+        };
+        if (input.beforeCommit) {
+          void Promise.resolve(input.beforeCommit()).then(
+            () => {
+              if (!settled) finalizeCommit();
+            },
+            (cbErr) => {
+              phase = 'abort';
+              try {
+                child.stdin?.write('abort\n');
+                child.stdin?.end();
+              } catch {
+                // ignore
+              }
+              finishErr(cbErr instanceof Error ? cbErr : new Error(String(cbErr)));
+            },
+          );
+          return;
+        }
+        finalizeCommit();
+      }
+    });
+
+    const verifyCmd = input.verifySourceRef
+      ? `verify ${input.verifySourceRef.ref} ${input.verifySourceRef.expectedOid}\n`
+      : '';
+    child.stdin?.write(`start\n${verifyCmd}update ${input.ref} ${input.newOid} ${oldArg}\nprepare\n`);
+  });
+}
+
+/**
+ * Synchronous non-dereferencing Git ref CAS update (`git update-ref --no-deref --stdin`).
+ * Verifies the ref is NOT a symbolic ref first and runs an atomic start/update/prepare/commit transaction.
+ * Expects caller to hold Layer 2 `withRepoWritebackLock(repoPath)`.
+ */
+export function executeGitUpdateRefCasLocked(
+  repoPath: string,
+  input: {
+    ref: string;
+    newOid: string;
+    expectedOldOid: string | null;
+  },
+): void {
+  const absRepo = resolve(repoPath);
+  if (!input.ref.startsWith('refs/heads/')) {
+    throw new Error(`INVALID_DELIVERY_REF: 仅允许更新 refs/heads/* 引用，收到 '${input.ref}'。`);
+  }
+  if (!COMMIT_OID_RE.test(input.newOid)) {
+    throw new Error(`INVALID_NEW_OID: 非法目标 OID '${input.newOid}'。`);
+  }
+  const oldArg =
+    input.expectedOldOid === null
+      ? '0000000000000000000000000000000000000000'
+      : input.expectedOldOid;
+  if (!COMMIT_OID_RE.test(oldArg)) {
+    throw new Error(`INVALID_OLD_OID: 非法期望旧 OID '${oldArg}'。`);
+  }
+  try {
+    const symTarget = execFileSync(
+      'git',
+      [...HARDENED_GIT_CONFIG_ARGS, 'symbolic-ref', '-q', input.ref],
+      { cwd: absRepo, env: hardenedGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    ).trim();
+    if (symTarget) {
+      throw new Error(
+        `DIRECT_REF_IS_SYMREF: 目标引用 '${input.ref}' 为符号引用 (-> ${symTarget})，拒绝更新。`,
+      );
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.startsWith('DIRECT_REF_IS_SYMREF')) {
+      throw err;
+    }
+    const execErr = err as { status?: number | null; code?: number | string };
+    if (execErr.status !== 1 && execErr.code !== 1) {
+      throw new Error(
+        `GIT_REF_READ_FAILED: 更新前检查 '${input.ref}' 符号引用失败: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+  execFileSync('git', [...HARDENED_GIT_CONFIG_ARGS, 'update-ref', '--no-deref', '--stdin'], {
+    cwd: absRepo,
+    env: hardenedGitEnv(),
+    input: `start\nupdate ${input.ref} ${input.newOid} ${oldArg}\nprepare\ncommit\n`,
+    encoding: 'utf8',
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+}
+
+/**
+ * Shared commit-by-commit `writeScope` & linear ancestry verifier for BOTH local parallel writable nodes
+ * AND remote writeback commits (strict ancestor, single-parent linear chain, NUL-delimited `-z` diff-tree! Closes B-MF-20!).
+ */
+export function verifyCommitChainAndWriteScope(
+  repoPath: string,
+  input: {
+    baseCommit: string;
+    headCommit: string;
+    writeScope: string[];
+    requireNonEmptyWriteScope?: boolean;
+  },
+): { ok: true; commitCount: number; changedFiles: string[] } | { ok: false; violations: string[]; reason: string } {
+  const absRepo = resolve(repoPath);
+  if (!COMMIT_OID_RE.test(input.baseCommit) || !COMMIT_OID_RE.test(input.headCommit)) {
+    return {
+      ok: false,
+      violations: [],
+      reason: 'WRITE_SCOPE_INVALID_OID: baseCommit 与 headCommit 必须为合法 40 位提交 OID。',
+    };
+  }
+  if (input.writeScope.length === 0 && input.requireNonEmptyWriteScope !== false) {
+    return { ok: false, violations: [], reason: 'WRITE_SCOPE_EMPTY: 并行可写节点必须声明非空 writeScope。' };
+  }
+  if (input.baseCommit === input.headCommit) {
+    return { ok: true, commitCount: 0, changedFiles: [] };
+  }
+  // Verify strict ancestry (`baseCommit` must be ancestor of `headCommit` — prevents HEAD rewind!)
+  try {
+    execFileSync(
+      'git',
+      [...HARDENED_GIT_CONFIG_ARGS, 'merge-base', '--is-ancestor', input.baseCommit, input.headCommit],
+      { cwd: absRepo, env: hardenedGitEnv(), stdio: ['ignore', 'ignore', 'pipe'] },
+    );
+  } catch {
+    return {
+      ok: false,
+      violations: [],
+      reason: `WRITE_SCOPE_ANCESTRY_INVALID: headCommit (${input.headCommit.slice(0, 8)}) 并非基于冻结基线 (${input.baseCommit.slice(0, 8)}) 线性演进。`,
+    };
+  }
+  const revListOut = execFileSync(
+    'git',
+    [...HARDENED_GIT_CONFIG_ARGS, 'rev-list', '--reverse', '--parents', `${input.baseCommit}..${input.headCommit}`],
+    { cwd: absRepo, env: hardenedGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  ).trim();
+  const commitLines = revListOut ? revListOut.split(/\r?\n/u).filter(Boolean) : [];
+  if (commitLines.length === 0) {
+    return {
+      ok: false,
+      violations: [],
+      reason: 'WRITE_SCOPE_EMPTY_CHAIN: 未检测到从基线出发的有效提交链。',
+    };
+  }
+  const allChanged = new Set<string>();
+  const violations: string[] = [];
+
+  for (let idx = 0; idx < commitLines.length; idx += 1) {
+    const parts = commitLines[idx]!.trim().split(/\s+/u);
+    const sha = parts[0]!;
+    const parents = parts.slice(1);
+    if (parents.length !== 1) {
+      return {
+        ok: false,
+        violations: [`${sha.slice(0, 8)}:merge-or-root`],
+        reason: `WRITE_SCOPE_NONLINEAR_HISTORY: 检测到非法合并提交或根提交 (${sha.slice(0, 8)}, parents=${parents.length})。`,
+      };
+    }
+    if (idx === 0 && parents[0] !== input.baseCommit) {
+      return {
+        ok: false,
+        violations: [`${sha.slice(0, 8)}:parent-mismatch`],
+        reason: `WRITE_SCOPE_BASE_MISMATCH: 首提交父节点 (${parents[0]!.slice(0, 8)}) 与冻结基线 (${input.baseCommit.slice(0, 8)}) 不一致。`,
+      };
+    }
+    // NUL-delimited `--raw -z --no-renames` handles spaces, quotes, special chars, and both sides of moves/deletes!
+    const rawZ = execFileSync(
+      'git',
+      [
+        ...HARDENED_GIT_CONFIG_ARGS,
+        'diff-tree',
+        '--root',
+        '-r',
+        '--raw',
+        '-z',
+        '--no-abbrev',
+        '--no-renames',
+        sha,
+      ],
+      { cwd: absRepo, env: hardenedGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+    );
+    const tokens = rawZ.split('\0');
+    const files: string[] = [];
+    // First token is `<sha>` (commit header), followed by pairs: `<meta>\0<path>\0`
+    for (let ti = 1; ti < tokens.length; ti += 2) {
+      const meta = tokens[ti];
+      const pathToken = tokens[ti + 1];
+      if (!meta || !pathToken) continue;
+      files.push(pathToken);
+      allChanged.add(pathToken);
+    }
+    const check = checkWriteScopeCompliance(files, input.writeScope);
+    if (!check.ok) {
+      for (const v of check.violations) {
+        violations.push(`${sha.slice(0, 8)}:${v}`);
+      }
+    }
+  }
+
+  if (violations.length > 0) {
+    return {
+      ok: false,
+      violations,
+      reason: `WRITE_SCOPE_VIOLATION: 检测到越界修改文件 (${violations.slice(0, 5).join(', ')})。`,
+    };
+  }
+  return { ok: true, commitCount: commitLines.length, changedFiles: [...allChanged].sort() };
 }

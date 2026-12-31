@@ -6,6 +6,7 @@ import {
   listHubProjects,
   openHubDatabase,
   rebindHubProjectPath,
+  relocateDbSnapshotLockDomain,
   removeHubProject,
   renameHubProject,
 } from '@tekon/core';
@@ -126,8 +127,30 @@ export async function commandProject(argv: string[], io: CliIO): Promise<number>
       return 0;
     }
 
+    if (subcommand === 'relocate-lock') {
+      const args = parseArgs({
+        args: rest,
+        options: { json: { type: 'boolean', default: false } },
+        allowPositionals: true,
+      });
+      const oldDbPath = args.positionals[0]?.trim();
+      const newDbPath = args.positionals[1]?.trim();
+      if (!oldDbPath || !newDbPath) {
+        throw new Error('用法: tekon project relocate-lock <oldDbPath> <newDbPath> [--json]');
+      }
+      const res = relocateDbSnapshotLockDomain(oldDbPath, newDbPath);
+      if (args.values.json) {
+        io.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
+      } else {
+        io.stdout.write(
+          `relocatedLock oldDomain=${res.oldDomainId} newDomain=${res.newDomainId} newPath=${res.newCanonicalDbPath}\n`,
+        );
+      }
+      return 0;
+    }
+
     throw new Error(
-      `未知的 project 子命令: ${subcommand}。可用子命令: add, list, rename, rebind, remove`,
+      `未知的 project 子命令: ${subcommand}。可用子命令: add, list, rename, rebind, remove, relocate-lock`,
     );
   } finally {
     db.close();

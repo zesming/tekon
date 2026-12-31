@@ -3,18 +3,27 @@ import { parseArgs } from 'node:util';
 
 import {
   abortWorkerReassignIntent,
+  acknowledgeLegacyWorkerAttempt,
+  acknowledgeWorkerAccountingException,
+  acknowledgeWorkerAttemptExit,
   acquireWorkerJobWipPullLock,
   appendHubAuditEvent,
+  approveCrossBoundaryWorkerJob,
   assertRegisteredProjectRepoIdentity,
   assertTrustedHubUrl,
   cancelWorkerJob,
+  convergeProjectManualExitIsolation,
   createOwnerLocalPrincipal,
   createWorkerEnrollment,
   createWorkerReassignIntent,
   drainHubWorker,
   enrollWorkerWithHub,
+  flushPendingWorkerBudgetOutbox,
   getLatestWorkerWipArtifact,
+  getProjectWorkspaceDbId,
+  getWorkerAttemptObservationSnapshot,
   getWorkerJob,
+  isJobBoundToWorkspace,
   isWorkerJobWipPullLockAlive,
   listHubWorkers,
   listWorkerJobProgress,
@@ -22,10 +31,12 @@ import {
   loadWorkerCredentials,
   loadWorkerLocalPolicy,
   markWorkerJobWipPullPendingReconcile,
+  markWorkerReassignIntentReservationState,
   openHubDatabase,
   openTekonDatabase,
   probeLocalWorkerCapabilitiesAsync,
   readGitRefOid,
+  readWorkerJobAttempt,
   consumeWorkerJobWipPullLockWithAudit,
   reconcileImmediateWipPullOutcome,
   reconcileStaleWipPullLock,
@@ -42,13 +53,14 @@ import {
   resumeOrReconcileWorkerJob,
   revokeHubWorker,
   settleInterruptedWorkerJobsBudget,
-  settleRunBudgetEvent,
   sweepExpiredWorkerLeases,
   TekonWorkerDaemon,
   toPublicWorkerJobView,
   updateWorkerJobWipPullOids,
   verifyAndLandIncrementalBundle,
+  verifyAllJobAttemptsBudgetSettledReadOnly,
   verifyLandedCommitPackIntegrity,
+  withProjectLifecycleLock,
   withRepoWritebackLock,
   type WorkerJobStatus,
 } from '@tekon/core';
@@ -415,88 +427,113 @@ export async function commandWorker(argv: string[], io: CliIO): Promise<number> 
       const verifiedProj = assertRegisteredProjectRepoIdentity(db, existingBefore.projectId, {
         requireInitializedDb: true,
       });
-      createWorkerReassignIntent(db, {
-        reservationId: reassignResId,
-        projectId: existingBefore.projectId,
-        runId: existingBefore.runId,
-        jobId: existingBefore.id,
-        expectedAttempt: existingBefore.attempt,
-        nextAttempt,
-      });
-      const projDb = openTekonDatabase({ filename: verifiedProj.dbPath });
-      let reservedReassign = false;
-      try {
-        const res = reserveRunBudgetSlot(projDb, {
-          runId: existingBefore.runId,
-          reservationId: reassignResId,
-          kind: 'worker_reassign',
-          workerJobId: existingBefore.id,
-          workerAttempt: nextAttempt,
-          invocationId: 'reassign',
-          attemptUnits: 0,
-          reassignmentUnits: 1,
-          fanoutSlots: 0,
-        });
-        if (!res.allowed) {
-          abortWorkerReassignIntent(db, reassignResId);
-          throw new Error(
-            `RUN_BUDGET_EXCEEDED: 改派/恢复任务触发 Run 级改派次数硬熔断 (${res.trip?.reason ?? 'RUN_BUDGET_REASSIGNMENTS_EXCEEDED'})。`,
-          );
-        }
-        reservedReassign = true;
-        const job = resumeInterruptedWorkerJob(db, {
-          jobId,
-          actor: owner,
-          expectedAttempt: existingBefore.attempt,
-          reservationId: reassignResId,
-          targetWorkerId: args.values.worker?.trim() || undefined,
-          handoffReconcileVerified: existingBefore.jobKind === 'handoff_claim' ? true : undefined,
-        });
-        // Once resumeInterruptedWorkerJob has durably committed in Hub DB, NEVER release the reservation on settle failure!
-        reservedReassign = false;
-        settleRunBudgetEvent(projDb, {
-          runId: job.runId,
-          idempotencyKey: `worker_reassign:${job.id}:${job.attempt}`,
-          source: 'worker_reassign',
-          reservationId: reassignResId,
-          workerJobId: job.id,
-          workerAttempt: job.attempt,
-          invocationId: 'reassign',
-          attemptUnits: 0,
-          reassignmentUnits: 1,
-        });
-        io.stdout.write(
-          args.values.json
-            ? `${JSON.stringify({ job: toPublicWorkerJobView(job) }, null, 2)}\n`
-            : `resumedJob=${job.id} status=${job.status} attempt=${job.attempt}\n`,
-        );
-        return 0;
-      } catch (err) {
-        if (reservedReassign) {
-          try {
-            abortWorkerReassignIntent(db, reassignResId, { enqueueReleaseOutbox: true });
-            releaseWorkerBudgetReservationChecked(projDb, {
-              idempotencyKey: `orphan_release:${reassignResId}`,
-              runId: existingBefore.runId,
-              reservationId: reassignResId,
-              workerJobId: existingBefore.id,
-              workerAttempt: nextAttempt,
-              invocationId: 'reassign',
-            });
-          } catch {
-            // Durable release outbox enqueued above will retry idempotently
+      // Execute workspace verification, prior-attempt exit/accounting proof, reassign intent, budget reservation,
+      // Hub attempt commit, and settlement inside ONE Layer 1 Project lifecycle lock with a single projDb handle! (MF-04 / MF-12)
+      const outcome = await withProjectLifecycleLock(verifiedProj.repoPath, async () => {
+        const projDb = openTekonDatabase({ filename: verifiedProj.dbPath });
+        let reservedReassign = false;
+        let hubCommitted = false;
+        let intentCreated = false;
+        try {
+          const liveWsId = getProjectWorkspaceDbId(projDb);
+          if (!isJobBoundToWorkspace(existingBefore, liveWsId)) {
+            throw new Error(
+              `WORKSPACE_MISMATCH: 任务 '${existingBefore.id}' 归属工作区与当前注册仓库工作区 (${liveWsId}) 不一致，拒绝跨工作区改派入账。`,
+            );
           }
-        } else {
-          try {
+          const preProof = verifyAllJobAttemptsBudgetSettledReadOnly(db, projDb, existingBefore.id, {
+            requirePhysicalExitVerified: true,
+          });
+          if (!preProof.ok) {
+            throw new Error(`${preProof.code}: ${preProof.reason}`);
+          }
+          createWorkerReassignIntent(db, {
+            reservationId: reassignResId,
+            projectId: existingBefore.projectId,
+            runId: existingBefore.runId,
+            jobId: existingBefore.id,
+            expectedAttempt: existingBefore.attempt,
+            nextAttempt,
+          });
+          intentCreated = true;
+          markWorkerReassignIntentReservationState(db, reassignResId, 1);
+          const res = reserveRunBudgetSlot(projDb, {
+            runId: existingBefore.runId,
+            reservationId: reassignResId,
+            kind: 'worker_reassign',
+            workerJobId: existingBefore.id,
+            workerAttempt: nextAttempt,
+            invocationId: 'reassign',
+            attemptUnits: 0,
+            reassignmentUnits: 1,
+            fanoutSlots: 0,
+          });
+          if (!res.allowed) {
             abortWorkerReassignIntent(db, reassignResId);
-          } catch {
-            // ignore
+            throw new Error(
+              `RUN_BUDGET_EXCEEDED: 改派/恢复任务触发 Run 级改派次数硬熔断 (${res.trip?.reason ?? 'RUN_BUDGET_REASSIGNMENTS_EXCEEDED'})。`,
+            );
           }
+          markWorkerReassignIntentReservationState(db, reassignResId, 2);
+          reservedReassign = true;
+          const job = resumeInterruptedWorkerJob(db, {
+            jobId,
+            actor: owner,
+            expectedAttempt: existingBefore.attempt,
+            reservationId: reassignResId,
+            targetWorkerId: args.values.worker?.trim() || undefined,
+            handoffReconcileVerified: existingBefore.jobKind === 'handoff_claim' ? true : undefined,
+          });
+          reservedReassign = false;
+          hubCommitted = true;
+          let settlementPendingRecovery = false;
+          try {
+            const settleKey = `worker_reassign:${job.id}:${job.attempt}`;
+            const flushRes = await flushPendingWorkerBudgetOutbox(db, {
+              projectId: job.projectId,
+              runId: job.runId,
+              resolveProjectDb: async () => ({ db: projDb }),
+            });
+            const settledRow = db
+              .prepare('select settled_at from hub_worker_budget_outbox where idempotency_key = ?')
+              .get(settleKey) as { settled_at: string | null } | undefined;
+            if (flushRes.failed > 0 || !settledRow?.settled_at) {
+              settlementPendingRecovery = true;
+            }
+          } catch {
+            settlementPendingRecovery = true;
+          }
+          return { job, settlementPendingRecovery };
+        } catch (err) {
+          if (intentCreated && !hubCommitted) {
+            if (reservedReassign) {
+              try {
+                releaseWorkerBudgetReservationChecked(projDb, {
+                  idempotencyKey: `orphan_release:${reassignResId}`,
+                  runId: existingBefore.runId,
+                  reservationId: reassignResId,
+                  workerJobId: existingBefore.id,
+                  workerAttempt: nextAttempt,
+                  invocationId: 'reassign',
+                });
+              } catch {
+                // abortWorkerReassignIntent below enqueues durable release outbox
+              }
+            }
+            abortWorkerReassignIntent(db, reassignResId, { enqueueReleaseOutbox: true });
+          }
+          throw err;
+        } finally {
+          projDb.close();
         }
-        throw err;
-      } finally {
-        projDb.close();
-      }
+      });
+      const { job, settlementPendingRecovery } = outcome;
+      io.stdout.write(
+        args.values.json
+          ? `${JSON.stringify({ job: toPublicWorkerJobView(job), settlementPendingRecovery }, null, 2)}\n`
+          : `resumedJob=${job.id} status=${job.status} attempt=${job.attempt}${settlementPendingRecovery ? ' settlement=pending_recovery' : ''}\n`,
+      );
+      return 0;
     } finally {
       db.close();
     }
@@ -518,6 +555,46 @@ export async function commandWorker(argv: string[], io: CliIO): Promise<number> 
     try {
       const before = getWorkerJob(db, jobId);
       const job = cancelWorkerJob(db, { jobId, actor: owner });
+      if (
+        job.managedBy === 'manual' &&
+        job.jobKind === 'node_exec' &&
+        job.payload.standaloneManual !== true &&
+        job.status === 'cancelled'
+      ) {
+        try {
+          const verifiedProj = assertRegisteredProjectRepoIdentity(db, job.projectId, {
+            requireInitializedDb: true,
+          });
+          const attCancel = readWorkerJobAttempt(db, job.id, job.attempt);
+          const wasExecuted = attCancel
+            ? attCancel.executed === 1
+            : before?.status === 'running';
+          await withProjectLifecycleLock(verifiedProj.repoPath, async () => {
+            const pDb = openTekonDatabase({ filename: verifiedProj.dbPath });
+            try {
+              if (wasExecuted) {
+                pDb
+                  .prepare(
+                    `update nodes set manual_exit_isolation = 1, updated_at = ?
+                     where id = ? and run_id = ? and active_owner_kind = 'manual_worker' and active_owner_id = ?`,
+                  )
+                  .run(new Date().toISOString(), job.nodeId, job.runId, job.id);
+              } else {
+                pDb
+                  .prepare(
+                    `update nodes set active_owner_kind = null, active_owner_id = null, updated_at = ?
+                     where id = ? and run_id = ? and active_owner_kind = 'manual_worker' and active_owner_id = ?`,
+                  )
+                  .run(new Date().toISOString(), job.nodeId, job.runId, job.id);
+              }
+            } finally {
+              pDb.close();
+            }
+          });
+        } catch {
+          // non-fatal
+        }
+      }
       if (
         before &&
         (before.status === 'leased' || before.status === 'running') &&
@@ -997,7 +1074,276 @@ export async function commandWorker(argv: string[], io: CliIO): Promise<number> 
     }
   }
 
+  if (subcommand === 'approve') {
+    const args = parseArgs({
+      args: rest,
+      options: {
+        worker: { type: 'string' },
+        'trust-zone': { type: 'string' },
+        attempt: { type: 'string' },
+        generation: { type: 'string' },
+        json: { type: 'boolean', default: false },
+      },
+      allowPositionals: true,
+    });
+    const jobId = args.positionals[0]?.trim();
+    if (!jobId) {
+      throw new Error(
+        '用法: tekon worker approve <jobId> [--worker <workerId> | --trust-zone <zone>] [--attempt <n>] [--generation <n>] [--json]',
+      );
+    }
+    const db = openHubDatabase({ userHome });
+    try {
+      const preJob = getWorkerJob(db, jobId);
+      let job: ReturnType<typeof approveCrossBoundaryWorkerJob>;
+      if (preJob?.managedBy === 'engine') {
+        // Hold Layer 1 lifecycle lock across BOTH Project DB verification AND Hub approval + recompute request! (C3-MF-08 / C3-MF-13)
+        const verifiedProj = assertRegisteredProjectRepoIdentity(db, preJob.projectId, {
+          requireInitializedDb: true,
+        });
+        job = await withProjectLifecycleLock(verifiedProj.repoPath, async () => {
+          const pDb = openTekonDatabase({ filename: verifiedProj.dbPath, fileMustExist: true });
+          try {
+            const actualWsId = getProjectWorkspaceDbId(pDb);
+            if (preJob.ownerWorkspaceDbId && actualWsId !== preJob.ownerWorkspaceDbId) {
+              throw new Error(
+                `WORKSPACE_MISMATCH: 任务归属工作区 (${preJob.ownerWorkspaceDbId}) 与当前项目库 (${actualWsId}) 不一致。`,
+              );
+            }
+            const wfRow = pDb
+              .prepare('select status, quarantine_reason from workflow_instances where id = ?')
+              .get(preJob.runId) as { status: string; quarantine_reason: string | null } | undefined;
+            if (
+              !wfRow ||
+              wfRow.status === 'cancelled' ||
+              wfRow.status === 'passed' ||
+              wfRow.status === 'failed' ||
+              wfRow.quarantine_reason !== null
+            ) {
+              throw new Error(`APPROVAL_RUN_INACTIVE: 关联 Run '${preJob.runId}' 已终态或被隔离，拒绝审批。`);
+            }
+            const nodeRow = pDb
+              .prepare(
+                'select active_worker_job_id, active_worker_attempt, attempt_generation, active_owner_kind from nodes where id = ? and run_id = ?',
+              )
+              .get(preJob.nodeId, preJob.runId) as
+              | {
+                  active_worker_job_id: string | null;
+                  active_worker_attempt: number | null;
+                  attempt_generation: number;
+                  active_owner_kind: string | null;
+                }
+              | undefined;
+            if (
+              !nodeRow ||
+              nodeRow.active_owner_kind !== 'remote_engine' ||
+              nodeRow.active_worker_job_id !== preJob.id ||
+              nodeRow.active_worker_attempt !== preJob.attempt ||
+              (preJob.writebackAttemptGeneration != null &&
+                nodeRow.attempt_generation !== preJob.writebackAttemptGeneration)
+            ) {
+              throw new Error(
+                'APPROVAL_STALE_NODE_ANCHOR: 目标节点当前活动任务、尝试或代次已变化，审批已过时。',
+              );
+            }
+            const approved = approveCrossBoundaryWorkerJob(db, jobId, owner, {
+              targetWorkerId: args.values.worker?.trim() || undefined,
+              trustZone: args.values['trust-zone']?.trim() || undefined,
+              expectedAttempt: args.values.attempt ? Number(args.values.attempt) : undefined,
+              expectedNodeAttemptGeneration: args.values.generation
+                ? Number(args.values.generation)
+                : undefined,
+            });
+            // Persist recompute request so Hub/runtime wakeup is guaranteed!
+            pDb
+              .prepare(
+                `update workflow_instances
+                 set recompute_requested_seq = coalesce(recompute_requested_seq, 0) + 1, updated_at = ?
+                 where id = ?`,
+              )
+              .run(new Date().toISOString(), preJob.runId);
+            return approved;
+          } finally {
+            pDb.close();
+          }
+        });
+      } else {
+        job = approveCrossBoundaryWorkerJob(db, jobId, owner, {
+          targetWorkerId: args.values.worker?.trim() || undefined,
+          trustZone: args.values['trust-zone']?.trim() || undefined,
+          expectedAttempt: args.values.attempt ? Number(args.values.attempt) : undefined,
+          expectedNodeAttemptGeneration: args.values.generation
+            ? Number(args.values.generation)
+            : undefined,
+        });
+      }
+      io.stdout.write(
+        args.values.json
+          ? `${JSON.stringify({ job: toPublicWorkerJobView(job) }, null, 2)}\n`
+          : `approvedJob=${job.id} status=${job.status} approvedWorker=${job.approvedWorkerId ?? '-'} approvedTrustZone=${job.approvedTrustZone ?? '-'}\n`,
+      );
+      return 0;
+    } finally {
+      db.close();
+    }
+  }
+
+  if (subcommand === 'show-attempt') {
+    const args = parseArgs({
+      args: rest,
+      options: {
+        attempt: { type: 'string' },
+        json: { type: 'boolean', default: false },
+      },
+      allowPositionals: true,
+    });
+    const jobId = args.positionals[0]?.trim();
+    const attempt = Number(args.values.attempt ?? args.positionals[1] ?? 0);
+    if (!jobId || !Number.isInteger(attempt) || attempt < 1) {
+      throw new Error('用法: tekon worker show-attempt <jobId> --attempt <n> [--json]');
+    }
+    const db = openHubDatabase({ userHome });
+    try {
+      const snap = getWorkerAttemptObservationSnapshot(db, { jobId, attempt, actor: owner });
+      io.stdout.write(
+        args.values.json
+          ? `${JSON.stringify(snap, null, 2)}\n`
+          : `jobId=${snap.jobId} attempt=${snap.attempt} status=${snap.attemptStatus} leaseId=${snap.leaseId ?? 'none'} stopGen=${snap.stopRequestedGeneration ?? 'none'} executed=${snap.executed ?? 'null'} exitVerified=${snap.stopExitVerified}\n`,
+      );
+      return 0;
+    } finally {
+      db.close();
+    }
+  }
+
+  if (subcommand === 'ack-exit' || subcommand === 'ack-legacy') {
+    const args = parseArgs({
+      args: rest,
+      options: {
+        attempt: { type: 'string' },
+        reason: { type: 'string' },
+        'expected-status': { type: 'string' },
+        'expected-lease-id': { type: 'string' },
+        'expected-stop-generation': { type: 'string' },
+        json: { type: 'boolean', default: false },
+      },
+      allowPositionals: true,
+    });
+    const jobId = args.positionals[0]?.trim();
+    const attempt = Number(args.values.attempt ?? args.positionals[1] ?? 0);
+    const reason = args.values.reason?.trim() ?? '';
+    if (!jobId || !Number.isInteger(attempt) || attempt < 1 || !reason) {
+      throw new Error(
+        `用法: tekon worker ${subcommand} <jobId> --attempt <n> --reason <说明> [--expected-status <s> --expected-lease-id <id|none> --expected-stop-generation <n|none>] [--json]`,
+      );
+    }
+    const db = openHubDatabase({ userHome });
+    try {
+      if (subcommand === 'ack-exit') {
+        const expStatus = args.values['expected-status']?.trim();
+        const expLeaseRaw = args.values['expected-lease-id']?.trim();
+        const expStopGenRaw = args.values['expected-stop-generation']?.trim();
+        acknowledgeWorkerAttemptExit(db, {
+          jobId,
+          attempt,
+          actor: owner,
+          reason,
+          expectedStatus: expStatus,
+          expectedLeaseId:
+            expLeaseRaw === undefined
+              ? undefined
+              : expLeaseRaw === 'none' || expLeaseRaw === 'null' || expLeaseRaw === ''
+                ? null
+                : expLeaseRaw,
+          expectedStopGeneration:
+            expStopGenRaw === undefined
+              ? undefined
+              : expStopGenRaw === 'none' || expStopGenRaw === 'null' || expStopGenRaw === ''
+                ? null
+                : Number(expStopGenRaw),
+        });
+        // Converge Project-side manual_exit_isolation & manual_worker ownership via shared helper! (MF-05)
+        const ackedJob = getWorkerJob(db, jobId);
+        if (
+          ackedJob &&
+          ackedJob.managedBy !== 'engine' &&
+          ackedJob.payload.standaloneManual !== true &&
+          attempt === ackedJob.attempt
+        ) {
+          try {
+            const vProj = assertRegisteredProjectRepoIdentity(db, ackedJob.projectId, {
+              requireInitializedDb: true,
+            });
+            await withProjectLifecycleLock(vProj.repoPath, async () => {
+              const pDb = openTekonDatabase({ filename: vProj.dbPath });
+              try {
+                if (isJobBoundToWorkspace(ackedJob, getProjectWorkspaceDbId(pDb))) {
+                  convergeProjectManualExitIsolation(pDb, {
+                    runId: ackedJob.runId,
+                    nodeId: ackedJob.nodeId,
+                    jobId: ackedJob.id,
+                  });
+                }
+              } finally {
+                pDb.close();
+              }
+            });
+          } catch {
+            // Non-fatal if project is offline; Web/Hub recovery will converge
+          }
+        }
+      } else {
+        acknowledgeLegacyWorkerAttempt(db, { jobId, attempt, actor: owner, reason });
+      }
+      io.stdout.write(
+        args.values.json
+          ? `${JSON.stringify({ acknowledged: true, kind: subcommand, jobId, attempt }, null, 2)}\n`
+          : `acknowledged=${subcommand} jobId=${jobId} attempt=${attempt}\n`,
+      );
+      return 0;
+    } finally {
+      db.close();
+    }
+  }
+
+  if (subcommand === 'ack-exception') {
+    const args = parseArgs({
+      args: rest,
+      options: {
+        reason: { type: 'string' },
+        'expected-reason': { type: 'string' },
+        json: { type: 'boolean', default: false },
+      },
+      allowPositionals: true,
+    });
+    const idempotencyKey = args.positionals[0]?.trim();
+    const reason = args.values.reason?.trim() ?? '';
+    const expectedExceptionReason = args.values['expected-reason']?.trim() ?? '';
+    if (!idempotencyKey || !reason || !expectedExceptionReason) {
+      throw new Error(
+        '用法: tekon worker ack-exception <idempotencyKey> --expected-reason <异常码> --reason <说明> [--json]',
+      );
+    }
+    const db = openHubDatabase({ userHome });
+    try {
+      const res = acknowledgeWorkerAccountingException(db, {
+        idempotencyKey,
+        actor: owner,
+        reason,
+        expectedExceptionReason,
+      });
+      io.stdout.write(
+        args.values.json
+          ? `${JSON.stringify({ acknowledged: true, ...res }, null, 2)}\n`
+          : `acknowledged=ack-exception idempotencyKey=${res.idempotencyKey}\n`,
+      );
+      return 0;
+    } finally {
+      db.close();
+    }
+  }
+
   throw new Error(
-    `未知的 worker 子命令: ${subcommand}。可用子命令: list, status, token-create, enroll, start, drain, resume, revoke, jobs, resume-job, cancel-job, progress, pull-wip`,
+    `未知的 worker 子命令: ${subcommand}。可用子命令: list, status, token-create, enroll, start, drain, resume, revoke, jobs, approve, ack-exit, ack-legacy, ack-exception, resume-job, cancel-job, progress, pull-wip`,
   );
 }

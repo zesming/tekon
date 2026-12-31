@@ -366,7 +366,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     };
     expect(pollJson.claimed.jobId).toBe(roJobId);
     const roLeaseId = pollJson.claimed.envelope.leaseId;
-    await fetch(`${server.url}/api/worker/job/start`, {
+    const roStartRes = await fetch(`${server.url}/api/worker/job/start`, {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -376,6 +376,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
       },
       body: JSON.stringify({ jobId: roJobId, workerId: creds.workerId, leaseId: roLeaseId }),
     });
+    const roStartJson = (await roStartRes.json()) as { executionToken?: string };
     const roCompRes = await fetch(`${server.url}/api/worker/job/complete`, {
       method: 'POST',
       headers: {
@@ -388,6 +389,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
         jobId: roJobId,
         workerId: creds.workerId,
         leaseId: roLeaseId,
+        executionToken: roStartJson.executionToken,
         status: 'completed',
         result: {
           summary: 'try writeback on ro',
@@ -551,18 +553,20 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     });
     expect(missingVerBudget.status).toBe(400);
 
-    // Fetch current decisionVersion, test stale version (409), then valid explicit version (200)!
-    const curTask = await rpcCall<{ task?: { decisionVersion?: number } }>(
+    // Fetch current decisionVersion + budgetFactVersion, test stale version (409), then valid explicit versions (200)!
+    const curTask = await rpcCall<{ task?: { decisionVersion?: number; budget?: { budgetFactVersion?: number } } }>(
       server.url,
       approveTok.plaintextToken,
       'task.get',
       { runId },
     );
     const curDecVer = curTask.body.result?.task?.decisionVersion ?? 0;
+    const curBudgetFactVer = curTask.body.result?.task?.budget?.budgetFactVersion ?? 0;
     const staleBudget = await rpcCall(server.url, approveTok.plaintextToken, 'task.updateBudget', {
       runId,
       budget: { maxAttempts: 5 },
       expectedDecisionVersion: curDecVer + 99,
+      expectedBudgetFactVersion: curBudgetFactVer,
     });
     expect(staleBudget.status).toBe(409);
 
@@ -570,7 +574,12 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
       server.url,
       approveTok.plaintextToken,
       'task.updateBudget',
-      { runId, budget: { maxAttempts: 5 }, expectedDecisionVersion: curDecVer },
+      {
+        runId,
+        budget: { maxAttempts: 5 },
+        expectedDecisionVersion: curDecVer,
+        expectedBudgetFactVersion: curBudgetFactVer,
+      },
     );
     expect(allowedBudget.status, JSON.stringify(allowedBudget.body)).toBe(200);
     expect(allowedBudget.body.result!.task.budget?.limits?.maxAttempts).toBe(5);
@@ -972,7 +981,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     });
     // Reset run to running & seed a running node with budget already at 1/1 attempts
     projApi.db
-      .prepare(`update workflow_instances set status = 'running', pause_reason = null where id = ?`)
+      .prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_stop_active = 0 where id = ?`)
       .run(runId);
     const phRow = projApi.db
       .prepare('select id from phases where run_id = ? limit 1')
@@ -1157,20 +1166,19 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     });
     expect(staleRes.status).toBeGreaterThanOrEqual(400);
 
-    // Clear budget with current decisionVersion so subsequent jobs on this run are admitted cleanly!
-    const curVer = (
-      projApi.db
-        .prepare('select decision_version from workflow_instances where id = ?')
-        .get(runId) as { decision_version: number }
-    ).decision_version;
+    // Clear budget with current decisionVersion + budgetFactVersion so subsequent jobs on this run are admitted cleanly!
+    const curWf = projApi.db
+      .prepare('select decision_version, coalesce(budget_fact_version, 0) as budget_fact_version from workflow_instances where id = ?')
+      .get(runId) as { decision_version: number; budget_fact_version: number };
     const clearBud = await rpcCall(server.url, ownerToken, 'task.updateBudget', {
       runId,
       budget: null,
-      expectedDecisionVersion: curVer,
+      expectedDecisionVersion: curWf.decision_version,
+      expectedBudgetFactVersion: curWf.budget_fact_version,
     });
     expect(clearBud.status, JSON.stringify(clearBud.body)).toBe(200);
     projApi.db
-      .prepare(`update workflow_instances set status = 'running', pause_reason = null where id = ?`)
+      .prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_stop_active = 0 where id = ?`)
       .run(runId);
 
     // Verify explicit empty `documentContent: ''` inlineDescriptor matches HTTP & DB zero-byte hash!
@@ -1204,6 +1212,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
       }),
     });
     expect(startEmpty.status).toBe(200);
+    const startEmptyJson = (await startEmpty.json()) as { executionToken?: string };
     const emptySha = createHash('sha256').update(Buffer.from('', 'utf8')).digest('hex');
     const compEmpty = await fetch(`${server.url}/api/worker/job/complete`, {
       method: 'POST',
@@ -1212,6 +1221,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
         jobId: claimedEmpty.claimed!.envelope.jobId,
         workerId: creds.workerId,
         leaseId: claimedEmpty.claimed!.envelope.leaseId,
+        executionToken: startEmptyJson.executionToken,
         status: 'completed',
         result: {
           summary: 'non-empty summary',
@@ -1910,6 +1920,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     pushCalls = 0;
 
     projApi.db.prepare(`update workflow_instances set status = 'running', pause_reason = null where id = ?`).run(runA);
+    projApi.db.prepare(`update nodes set active_owner_kind = null, active_owner_id = null where run_id = ?`).run(runA);
     const nodeRowA = projApi.db
       .prepare('select id from nodes where run_id = ? limit 1')
       .get(runA) as { id: string };
@@ -1941,6 +1952,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
       body: JSON.stringify({ jobId: jobIdA, leaseId: leaseIdA }),
     });
     expect(startA.status).toBe(200);
+    const startAJson = (await startA.json()) as { executionToken?: string };
 
     const badComplete = await fetch(`${server.url}/api/worker/job/complete`, {
       method: 'POST',
@@ -1948,6 +1960,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
       body: JSON.stringify({
         jobId: jobIdA,
         leaseId: leaseIdA,
+        executionToken: startAJson.executionToken,
         status: 'completed',
         result: { summary: 'bad model', usage: { inputTokens: 80, outputTokens: 50, model: null } },
       }),
@@ -1960,6 +1973,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
       body: JSON.stringify({
         jobId: jobIdA,
         leaseId: leaseIdA,
+        executionToken: startAJson.executionToken,
         status: 'completed',
         result: { summary: 'mismatch model', usage: { inputTokens: 80, outputTokens: 50, driver: 'mock', model: 'other-model' } },
       }),
@@ -2000,6 +2014,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
       body: JSON.stringify({
         jobId: jobIdA,
         leaseId: leaseIdA,
+        executionToken: startAJson.executionToken,
         status: 'completed',
         result: { summary: 'done 130 tokens', usage: { inputTokens: 80, outputTokens: 50, driver: 'mock', model: 'mock-default' } },
       }),
@@ -2010,7 +2025,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     await Promise.allSettled([sseReadLoop]);
     expect(sseReceivedBuf).toContain('"type":"workflow/status"');
     expect(sseReceivedBuf).toContain('"pauseReason":"budget_exceeded"');
-    expect(sseReceivedBuf).toContain('"budgetNotificationId":"budget_trip:');
+    expect(sseReceivedBuf).toMatch(/"budgetNotificationId":"budget_trip[_:]/u);
     await new Promise((r) => setTimeout(r, 150));
     expect(pushCalls).toBe(1);
     const notifFail = projApi.db
@@ -2080,7 +2095,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     expect(wfBudgetEvents.length).toBe(1);
     expect(JSON.parse(wfBudgetEvents[0]!.payload)).toMatchObject({
       pauseReason: 'budget_exceeded',
-      budgetNotificationId: expect.stringMatching(/^budget_trip:/u),
+      budgetNotificationId: expect.stringMatching(/^budget_trip[_:]/u),
     });
 
     // Part B: Workbench dynamic `task.updateBudget` trip while Push is failing -> MUST NOT prematurely stamp `delivered_at`!
@@ -2099,16 +2114,15 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
       attemptUnits: 2,
       fanoutSlots: 0,
     });
-    const verB = (
-      projApi.db
-        .prepare('select decision_version from workflow_instances where id = ?')
-        .get(runB) as { decision_version: number }
-    ).decision_version;
+    const wfB = projApi.db
+      .prepare('select decision_version, coalesce(budget_fact_version, 0) as budget_fact_version from workflow_instances where id = ?')
+      .get(runB) as { decision_version: number; budget_fact_version: number };
     pushShouldFail = true;
     pushCalls = 0;
     const updB = await rpcCall(server.url, ownerToken, 'task.updateBudget', {
       runId: runB,
-      expectedDecisionVersion: verB,
+      expectedDecisionVersion: wfB.decision_version,
+      expectedBudgetFactVersion: wfB.budget_fact_version,
       budget: { maxAttempts: 1 },
     });
     expect(updB.status, JSON.stringify(updB.body)).toBe(200);
@@ -2170,7 +2184,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
       .get(enrolled.workerId) as { id: string; principal_id: string };
 
     // Unpause runB so reservations succeed
-    projApi.db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_json = null where id = ?`).run(runB);
+    projApi.db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0, budget_json = null where id = ?`).run(runB);
 
     const runSigkillBoundary = async (
       idx: number,
@@ -2201,16 +2215,19 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
         driver: 'mock',
         model: 'mock-default',
       });
+      const wsMetaRow = projApi.db
+        .prepare('select workspace_db_id from project_instance_meta where id = 1')
+        .get() as { workspace_db_id: string };
       server.hub.hubDb
         .prepare(
           `insert into hub_worker_jobs (
-             id, project_id, run_id, node_id, job_kind, status, driver, requires_write,
+             id, project_id, workspace_db_id, owner_workspace_db_id, run_id, node_id, job_kind, status, driver, requires_write,
              writeback_required, writeback_source_commit, writeback_attempt_generation,
              assigned_worker_id, lease_id, dispatch_admitted, attempt,
              lease_expires_at, payload_json, created_at, updated_at
-           ) values (?, ?, ?, ?, 'node_exec', 'running', 'mock', 1, 1, ?, 1, ?, ?, 1, 1, ?, '{}', ?, ?)`,
+           ) values (?, ?, ?, ?, ?, ?, 'node_exec', 'running', 'mock', 1, 1, ?, 1, ?, ?, 1, 1, ?, '{}', ?, ?)`,
         )
-        .run(jId, projectId, runB, nId, baseHeadSha, workerRow.id, leaseId, futureLeaseIso, nowC, nowC);
+        .run(jId, projectId, wsMetaRow.workspace_db_id, wsMetaRow.workspace_db_id, runB, nId, baseHeadSha, workerRow.id, leaseId, futureLeaseIso, nowC, nowC);
 
       const childCode = `
         import {
@@ -2219,10 +2236,11 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
           landVerifiedIncrementalBundle,
           markWorkerJobWritebackPending,
           markWorkerJobWritebackProjectRecorded,
+          openHubDatabase,
           openTekonDatabase,
           verifyIncrementalBundleInIsolation,
         } from ${JSON.stringify(coreDistPath)};
-        const hubDb = openTekonDatabase({ filename: ${JSON.stringify(hubDbPath)} });
+        const hubDb = openHubDatabase({ dbPath: ${JSON.stringify(hubDbPath)} });
         const projDb = openTekonDatabase({ filename: ${JSON.stringify(projDbPath)} });
         const verified = await verifyIncrementalBundleInIsolation({
           repoPath: ${JSON.stringify(repoDir)},
@@ -2449,18 +2467,23 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
         driver: 'mock',
         model: 'mock-default',
       });
+      const wsMetaRowHo = projApi.db
+        .prepare('select workspace_db_id from project_instance_meta where id = 1')
+        .get() as { workspace_db_id: string };
       server.hub.hubDb
         .prepare(
           `insert into hub_worker_jobs (
-             id, project_id, run_id, node_id, request_id, internal_handoff_token, job_kind, status, driver,
+             id, project_id, workspace_db_id, owner_workspace_db_id, run_id, node_id, request_id, internal_handoff_token, job_kind, status, driver,
              requires_write, writeback_required, writeback_source_commit, writeback_attempt_generation,
              assigned_worker_id, lease_id, dispatch_admitted, attempt,
              lease_expires_at, payload_json, created_at, updated_at
-           ) values (?, ?, ?, ?, ?, ?, 'handoff_claim', 'running', 'mock', 1, 1, ?, 1, ?, ?, 1, 1, ?, '{}', ?, ?)`,
+           ) values (?, ?, ?, ?, ?, ?, ?, ?, 'handoff_claim', 'running', 'mock', 1, 1, ?, 1, ?, ?, 1, 1, ?, '{}', ?, ?)`,
         )
         .run(
           jId,
           projectId,
+          wsMetaRowHo.workspace_db_id,
+          wsMetaRowHo.workspace_db_id,
           runB,
           nId,
           offer.task.requestId,
@@ -2480,10 +2503,11 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
           landVerifiedIncrementalBundle,
           markWorkerJobWritebackPending,
           markWorkerJobWritebackProjectRecorded,
+          openHubDatabase,
           openTekonDatabase,
           verifyIncrementalBundleInIsolation,
         } from ${JSON.stringify(coreDistPath)};
-        const hubDb = openTekonDatabase({ filename: ${JSON.stringify(hubDbPath)} });
+        const hubDb = openHubDatabase({ dbPath: ${JSON.stringify(hubDbPath)} });
         const projDb = openTekonDatabase({ filename: ${JSON.stringify(projDbPath)} });
         const verified = await verifyIncrementalBundleInIsolation({
           repoPath: ${JSON.stringify(repoDir)},
@@ -2706,14 +2730,24 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     // `releaseWorkerBudgetReservationChecked` -> production catch block MUST enqueue durable `orphan_release:*` outbox,
     // and flushing after DB recovers MUST release the orphan reservation cleanly!
     const compJobId = 'wjob_r22_prod_comp';
+    const wsMetaRowC2 = projApi.db
+      .prepare('select workspace_db_id from project_instance_meta where id = 1')
+      .get() as { workspace_db_id: string };
     server.hub.hubDb
       .prepare(
         `insert into hub_worker_jobs (
-           id, project_id, run_id, node_id, job_kind, status, driver, requires_write,
+           id, project_id, workspace_db_id, owner_workspace_db_id, run_id, node_id, job_kind, status, driver, requires_write,
            writeback_required, attempt, payload_json, created_at, updated_at
-         ) values (?, ?, ?, 'n_5pt_1', 'node_exec', 'interrupted', 'mock', 0, 0, 1, '{}', ?, ?)`,
+         ) values (?, ?, ?, ?, ?, 'n_5pt_1', 'node_exec', 'interrupted', 'mock', 0, 0, 1, '{}', ?, ?)`,
       )
-      .run(compJobId, projectId, runB, nowC, nowC);
+      .run(compJobId, projectId, wsMetaRowC2.workspace_db_id, wsMetaRowC2.workspace_db_id, runB, nowC, nowC);
+    server.hub.hubDb
+      .prepare(
+        `insert into hub_worker_job_attempts (
+           job_id, attempt, reservation_id, executed, reservation_state, queued_at, initial_queue_ttl_ms, created_at, updated_at
+         ) values (?, 1, ?, 0, 0, ?, 60000, ?, ?)`,
+      )
+      .run(compJobId, `wres:${compJobId}:a1:inv1`, nowC, nowC, nowC);
     server.hub.hubDb.exec(`
       create trigger trg_r22_fail_resume_cas
       before update of status on hub_worker_jobs
@@ -2816,17 +2850,19 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
       server.hub.hubDb
         .prepare(
           `insert into hub_worker_jobs (
-             id, project_id, run_id, node_id, job_kind, status, driver, requires_write,
+             id, project_id, workspace_db_id, owner_workspace_db_id, run_id, node_id, job_kind, status, driver, requires_write,
              writeback_required, writeback_source_commit, writeback_attempt_generation,
              writeback_commit_state, writeback_target_ref, writeback_old_oid, writeback_new_oid,
              writeback_artifact_sha256, writeback_handoff_payload_json,
              assigned_worker_id, lease_id, dispatch_admitted,
              attempt, lease_expires_at, payload_json, created_at, updated_at
-           ) values (?, ?, ?, ?, 'node_exec', 'running', 'mock', 1, 1, ?, 1, 'project_recorded', ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, '{}', ?, ?)`,
+           ) values (?, ?, ?, ?, ?, ?, 'node_exec', 'running', 'mock', 1, 1, ?, 1, 'project_recorded', ?, ?, ?, ?, ?, ?, ?, 1, 1, ?, '{}', ?, ?)`,
         )
         .run(
           dJobId,
           projectId,
+          wsMetaRowC2.workspace_db_id,
+          wsMetaRowC2.workspace_db_id,
           runB,
           dNodeId,
           baseHeadSha,
@@ -2965,8 +3001,8 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
         '-e',
         `
         import { writeFileSync } from 'node:fs';
-        import { acquireWorkerJobWipPullLock, openTekonDatabase } from ${JSON.stringify(coreDistPath)};
-        const db = openTekonDatabase({ filename: ${JSON.stringify(hubDbPath)} });
+        import { acquireWorkerJobWipPullLock, openHubDatabase } from ${JSON.stringify(coreDistPath)};
+        const db = openHubDatabase({ dbPath: ${JSON.stringify(hubDbPath)} });
         acquireWorkerJobWipPullLock(db, {
           jobId: ${JSON.stringify(wipJobId)},
           expectedAttempt: 1,
@@ -3263,7 +3299,18 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     const toctouProjDbPath = join(realpathSync(toctouRepo), '.tekon', 'tekon.sqlite');
     try {
       const tApi = await toctouSeedHub.getProjectApi(toctouProjId);
-      tApi.db.exec('pragma foreign_keys = off');
+      tApi.db
+        .prepare(
+          `insert or ignore into projects (id, name, repo_path, created_at)
+           values (?, 'toctou', ?, ?)`,
+        )
+        .run(toctouProjId, realpathSync(toctouRepo), nowC);
+      tApi.db
+        .prepare(
+          `insert or ignore into demands (id, title, body, created_at)
+           values ('dem_toctou', 'toctou', 'toctou', ?)`,
+        )
+        .run(nowC);
       tApi.db
         .prepare(
           `insert into workflow_instances (id, project_id, demand_id, status, created_at, updated_at)

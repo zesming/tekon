@@ -1440,7 +1440,12 @@ WantedBy=default.target
      tekon worker progress <jobId> [--limit 50] [--json]   # 查看实时脱敏进度日志
      tekon worker cancel <jobId> [--reason "..."]          # 取消单个远端任务（Run 取消亦会自动下传）
      tekon worker pull-wip <jobId> [--branch <name>]       # 从 Hub 拉回失败/中断任务的半成品代码至本地工作分支
+     tekon worker approve <jobId> --worker <workerId> --attempt <n> [--node-gen <g>] # 三元组跨边界审批引擎远端任务
+     tekon worker show-attempt <jobId> --attempt <n> --json # 查看受权限保护的尝试观察快照（用于人工退出确认）
+     tekon worker ack-exit <jobId> --attempt <n> --reason "..." --expected-status <s> --expected-lease-id <id|none> --expected-stop-generation <g|none>
+     tekon project relocate-lock --old-db <path> --new-db <path> # 目录移动后迁移跨进程数据库快照锁域
      ```
+   - 工作流节点与角色支持通过 `placement`（`local` / `pin` / `prefer` / `any-remote`）及 `targetOs`、`preferredLabels`、`requiresCapabilities` 声明执行位置，调度器自动派发至匹配的远端 Worker（不再借道外部交接），并在 Web 工作台提供直达跨边界审批按钮与分维度预算熔断恢复卡片。
    - 心跳按执行器上报登录态（`authenticated`/`unauthenticated`/`unknown`）并自动避开已登出或运行时认证失效节点；显式指定 `--worker` 未命中直接阻断或按 `queueTtlMs` 超时转人工，绝不静默替换；支持 `noProgressTimeoutMs` 无进展超时检测。
 2. **Run 级硬熔断（Token / 费用 / 尝试次数 / 改派次数 / 并发扇出）**：
    - 发起运行或运行期间可设定与查询 Run 级硬上限；覆盖本地节点、容灾切换、返工循环与跨设备 Worker Outbox 核算；触顶后 Run 自动转入 `paused`（`budget_exceeded`）并通知人工，绝不自动放宽：
