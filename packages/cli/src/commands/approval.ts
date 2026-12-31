@@ -12,6 +12,7 @@ import {
   createRepositories,
   evaluateHumanApprovalSummary,
   getHubProjectByPath,
+  getProjectWorkspaceDbId,
   migrateDatabase,
   openHubDatabase,
   resolveTekonHome,
@@ -600,9 +601,17 @@ export async function commandCancel(
             try {
               const proj = getHubProjectByPath(hubDb, repoPath);
               if (proj) {
+                const projDbForWs = openProjectDb(repoPath);
+                let wsIdCancel: string | undefined;
+                try {
+                  wsIdCancel = getProjectWorkspaceDbId(projDbForWs);
+                } finally {
+                  projDbForWs.close();
+                }
                 const res = cancelWorkerJobsForRun(hubDb, {
                   projectId: proj.id,
                   runId,
+                  workspaceDbId: wsIdCancel,
                   actor: createOwnerLocalPrincipal(),
                   reason: 'RUN_CANCELLED: CLI 取消运行。',
                 });

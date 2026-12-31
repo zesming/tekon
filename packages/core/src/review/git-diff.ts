@@ -19,10 +19,15 @@ export interface DiffFileSummary {
   hasSecretWarning: boolean;
 }
 
+export type RunDiffState = 'no_changes' | 'ready' | 'pending_remote_merge' | 'mixed_partial';
+
 export interface DiffSummaryResult {
   scopeKind: DiffScopeKind;
   baseSha: string;
   headSha: string;
+  initialBaseCommit?: string | null;
+  diffState?: RunDiffState;
+  hasUnmergedRemoteBranches?: boolean;
   liveDigest?: string;
   files: DiffFileSummary[];
   totalAdditions: number;

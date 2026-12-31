@@ -21,20 +21,27 @@ import { fileURLToPath } from 'node:url';
 import {
   appendHubAuditEvent,
   assertArtifactDescriptorMatches,
+  assertHandoffOfferEligibleInTx,
   assertRegisteredProjectRepoIdentity,
   assertWorkerJobRunningLease,
   assertWorkerWipUploadAuthorized,
   canAccessProject,
+  cancelWorkerJobsForRun,
   checkCompletionUsagePricingMismatch,
   claimNextWorkerJob,
   completeWorkerJob,
   consumeStepUpToken,
   createGitBundleForRef,
+  createOwnerLocalPrincipal,
   describeArtifactBytes,
   enqueueWorkerBudgetSettlementInTx,
   findHubWorkerByPrincipalId,
   getHubProject,
+  getHubSettings,
+  getProjectWorkspaceDbId,
   getWorkerJob,
+  getWorkerJobStopStatus,
+  handleWorkerJobStopAckLocked,
   hasScope,
   heartbeatWorker,
   isGitRepoDir,
@@ -43,6 +50,7 @@ import {
   markWorkerJobHandoffCommitPending,
   prevalidateHandoffSubmission,
   readToolsLock,
+  readWorkerJobAttempt,
   recordWorkerArtifact,
   recordWorkerJobProgress,
   recordWorkerWipArtifact,
@@ -52,14 +60,18 @@ import {
   releaseRunBudgetReservation,
   releaseWorkerBudgetReservationChecked,
   renewWorkerJobLease,
+  renewWorkerJobLeaseWithStopCheck,
   sanitizeToolsLockForTransport,
   startWorkerJobLease,
   storeWorkerArtifactBytes,
   TEKON_CORE_VERSION,
+  TekonDomainError,
   toPublicWorkerJobView,
   touchDeviceLastSeenByPrincipal,
   transitionInFlightJob,
   verifyWorkerJobArtifactRefs,
+  verifyWorkerJobExecutionToken,
+  withProjectLifecycleLock,
   type AgentDiscoveryRegistry,
   type ArtifactDescriptor,
   type DeviceSurface,
@@ -1532,6 +1544,8 @@ async function handleWorkerHttpRoute(input: {
   expectedScheme: 'http:' | 'https:';
 }): Promise<void> {
   const { hub, request, response, pathname } = input;
+  let lastWorkerReqBody: Record<string, unknown> | null = null;
+  let lastBoundWorkerId: string | null = null;
   try {
     // 1. Single-use CAS Worker enrollment (rate-limited, no bearer token yet)
     if (pathname === '/api/worker/enroll') {
@@ -1624,6 +1638,38 @@ async function handleWorkerHttpRoute(input: {
       return;
     }
 
+    // M4-G4: GET /api/worker/job/stop-status — legacy query support alongside POST (closes C-MF-07!)
+    if (pathname === '/api/worker/job/stop-status' && request.method === 'GET') {
+      const { boundWorker } = resolveActiveBoundWorker();
+      const parsedUrl = new URL(request.url ?? '/api/worker/job/stop-status', 'http://localhost');
+      const jobId = parsedUrl.searchParams.get('jobId')?.trim() ?? '';
+      const leaseId = parsedUrl.searchParams.get('leaseId')?.trim() ?? '';
+      const attemptRaw = parsedUrl.searchParams.get('attempt');
+      const attempt =
+        attemptRaw !== null && attemptRaw.trim() !== '' ? Number(attemptRaw) : undefined;
+      const reqWorkerId = parsedUrl.searchParams.get('workerId')?.trim() || boundWorker.id;
+      if (reqWorkerId !== boundWorker.id) {
+        writeJson(response, 403, {
+          error: { code: 'FORBIDDEN', message: 'FORBIDDEN: workerId 与当前认证身份不匹配。' },
+        });
+        return;
+      }
+      if (!jobId || !leaseId || (attempt !== undefined && (!Number.isInteger(attempt) || attempt < 1))) {
+        writeJson(response, 400, {
+          error: { code: 'BAD_REQUEST', message: 'INVALID_STOP_STATUS_QUERY: 缺少合法的 jobId/leaseId/attempt。' },
+        });
+        return;
+      }
+      const status = getWorkerJobStopStatus(hub.hubDb, {
+        jobId,
+        workerId: boundWorker.id,
+        leaseId,
+        ...(attempt !== undefined ? { attempt } : {}),
+      });
+      writeJson(response, 200, status);
+      return;
+    }
+
     if (request.method !== 'POST') {
       writeJson(response, 405, { error: { code: 'BAD_REQUEST', message: 'Only POST is supported' } });
       return;
@@ -1636,8 +1682,10 @@ async function handleWorkerHttpRoute(input: {
         ? 28 * 1024 * 1024
         : 512 * 1024;
     const body = (await readJson(request, maxBody)) as Record<string, unknown>;
+    lastWorkerReqBody = body;
     // P1-12: Re-verify active non-revoked Worker identity AFTER readJson finishes!
     const { principal, boundWorker } = resolveActiveBoundWorker();
+    lastBoundWorkerId = boundWorker.id;
 
     const reqWorkerId =
       typeof body.workerId === 'string' && body.workerId.trim()
@@ -1647,6 +1695,49 @@ async function handleWorkerHttpRoute(input: {
       writeJson(response, 403, {
         error: { code: 'FORBIDDEN', message: 'FORBIDDEN: 令牌身份与请求 workerId 不匹配。' },
       });
+      return;
+    }
+
+    // M4-G4: POST /api/worker/job/stop-status — primary DTO endpoint with explicit attempt binding (C5-MF-11!)
+    if (pathname === '/api/worker/job/stop-status') {
+      const jobId = typeof body.jobId === 'string' ? body.jobId.trim() : '';
+      const leaseId = typeof body.leaseId === 'string' ? body.leaseId.trim() : '';
+      const rawAttempt = body.attempt;
+      const attempt =
+        rawAttempt !== undefined && rawAttempt !== null
+          ? typeof rawAttempt === 'number'
+            ? rawAttempt
+            : NaN
+          : undefined;
+      if (!jobId || !leaseId || (attempt !== undefined && (!Number.isInteger(attempt) || attempt < 1))) {
+        writeJson(response, 400, {
+          error: { code: 'BAD_REQUEST', message: 'INVALID_STOP_STATUS_QUERY: 缺少合法的 jobId/leaseId/attempt。' },
+        });
+        return;
+      }
+      const status = getWorkerJobStopStatus(hub.hubDb, {
+        jobId,
+        workerId: boundWorker.id,
+        leaseId,
+        ...(attempt !== undefined ? { attempt } : {}),
+      });
+      if (attempt === undefined && status.found && status.attempt !== null) {
+        const attRow = readWorkerJobAttempt(hub.hubDb, jobId, status.attempt);
+        const isLegacyLease =
+          attRow !== null &&
+          attRow.legacy_pre_upgrade_lease_id !== null &&
+          attRow.legacy_pre_upgrade_lease_id === leaseId;
+        if (!isLegacyLease) {
+          writeJson(response, 400, {
+            error: {
+              code: 'BAD_REQUEST',
+              message: 'INVALID_ATTEMPT: 新协议租约查询停止状态必须显式提交正整数 attempt。',
+            },
+          });
+          return;
+        }
+      }
+      writeJson(response, 200, status);
       return;
     }
 
@@ -1681,49 +1772,85 @@ async function handleWorkerHttpRoute(input: {
           return;
         }
         try {
-          // Stamp durable reservation attempt marker before cross-DB project reservation so crash/revocation recovery can verify!
+          // Stamp durable reservation attempt marker ATOMICALLY across both tables before cross-DB project reservation (closes A-MF-09!)
           if (claimedJob.payload.standaloneManual !== true) {
             hub.hubDb
-              .prepare(
-                `update hub_worker_jobs set budget_reservation_attempted = 1, updated_at = ?
-                 where id = ? and attempt = ? and lease_id = ?`,
-              )
-              .run(new Date().toISOString(), claimedJob.id, claimedJob.attempt, claimed.envelope.leaseId);
+              .transaction(() => {
+                const stampIso = new Date().toISOString();
+                hub.hubDb
+                  .prepare(
+                    `update hub_worker_jobs set budget_reservation_attempted = 1, updated_at = ?
+                     where id = ? and attempt = ? and lease_id = ?`,
+                  )
+                  .run(stampIso, claimedJob.id, claimedJob.attempt, claimed.envelope.leaseId);
+                hub.hubDb
+                  .prepare(
+                    `update hub_worker_job_attempts set reservation_state = 1, updated_at = ?
+                     where job_id = ? and attempt = ?`,
+                  )
+                  .run(stampIso, claimedJob.id, claimedJob.attempt);
+              })
+              .immediate();
           }
           // Confirm Run/Node are active & enforce Run-level budget fail-closed BEFORE dispatching!
           await hub.assertClaimAllowedByProjectAndBudget(claimedJob);
-          // Mark reservation as CONFIRMED persisted in project DB (`2`), distinguishing confirmed reservations
-          // from mid-flight crashes (`1`) for strict release verification (R4-14).
+          // Mark reservation as CONFIRMED persisted in project DB (`2`) ATOMICALLY across both tables (closes A-MF-09!)
           if (claimedJob.payload.standaloneManual !== true) {
             hub.hubDb
-              .prepare(
-                `update hub_worker_jobs set budget_reservation_attempted = 2, updated_at = ?
-                 where id = ? and attempt = ? and lease_id = ?`,
-              )
-              .run(new Date().toISOString(), claimedJob.id, claimedJob.attempt, claimed.envelope.leaseId);
+              .transaction(() => {
+                const confIso = new Date().toISOString();
+                hub.hubDb
+                  .prepare(
+                    `update hub_worker_jobs set budget_reservation_attempted = 2, updated_at = ?
+                     where id = ? and attempt = ? and lease_id = ?`,
+                  )
+                  .run(confIso, claimedJob.id, claimedJob.attempt, claimed.envelope.leaseId);
+                hub.hubDb
+                  .prepare(
+                    `update hub_worker_job_attempts set reservation_state = 2, updated_at = ?
+                     where job_id = ? and attempt = ?`,
+                  )
+                  .run(confIso, claimedJob.id, claimedJob.attempt);
+              })
+              .immediate();
           }
         } catch (budgetErr) {
           const msg = budgetErr instanceof Error ? budgetErr.message : String(budgetErr);
           // Admission threw BEFORE creating any project reservation (budget exceeded, cancelled, stale, etc.):
-          // clear `budget_reservation_attempted` so `transitionInFlightJob` does NOT enqueue a phantom release outbox!
+          // atomically clear `budget_reservation_attempted` + `reservation_state` so `transitionInFlightJob` does NOT enqueue a phantom release outbox!
           if (
             msg.startsWith('RUN_BUDGET_EXCEEDED') ||
             msg.startsWith('BUDGET_INVALID_IDENTITY') ||
             msg.startsWith('RUN_CANCELLED') ||
+            msg.startsWith('RUN_PAUSED') ||
+            msg.startsWith('RUN_QUARANTINED') ||
             msg.startsWith('RUN_TERMINAL') ||
             msg.startsWith('RUN_NOT_FOUND') ||
+            msg.startsWith('RUN_EXECUTION_EPOCH_STALE') ||
             msg.startsWith('NODE_NOT_FOUND') ||
             msg.startsWith('NODE_TERMINAL') ||
+            msg.startsWith('NODE_OWNERSHIP_CONFLICT') ||
             msg.startsWith('WRITEBACK_') ||
             msg.startsWith('HANDOFF_') ||
             msg.startsWith('RUN_BUDGET_CORRUPTED')
           ) {
             hub.hubDb
-              .prepare(
-                `update hub_worker_jobs set budget_reservation_attempted = 0, updated_at = ?
-                 where id = ? and attempt = ? and lease_id = ?`,
-              )
-              .run(new Date().toISOString(), claimedJob.id, claimedJob.attempt, claimed.envelope.leaseId);
+              .transaction(() => {
+                const clrIso = new Date().toISOString();
+                hub.hubDb
+                  .prepare(
+                    `update hub_worker_jobs set budget_reservation_attempted = 0, updated_at = ?
+                     where id = ? and attempt = ? and lease_id = ?`,
+                  )
+                  .run(clrIso, claimedJob.id, claimedJob.attempt, claimed.envelope.leaseId);
+                hub.hubDb
+                  .prepare(
+                    `update hub_worker_job_attempts set reservation_state = 0, updated_at = ?
+                     where job_id = ? and attempt = ?`,
+                  )
+                  .run(clrIso, claimedJob.id, claimedJob.attempt);
+              })
+              .immediate();
           }
           const isCancelled = msg.startsWith('RUN_CANCELLED');
           const moved = transitionInFlightJob(hub.hubDb, {
@@ -1735,6 +1862,25 @@ async function handleWorkerHttpRoute(input: {
             attentionReason: isCancelled ? null : 'policy_denied',
             errorMessage: msg,
           });
+          // Release unstarted manual_worker ownership whenever admission rejects the job before execution
+          // (even if budget-trip cascade already transitioned the Hub job to 'cancelled'!).
+          if (
+            claimedJob.managedBy === 'manual' &&
+            claimedJob.jobKind === 'node_exec' &&
+            claimedJob.payload.standaloneManual !== true
+          ) {
+            try {
+              const pApiRel = await hub.getInitializedProjectApi(claimedJob.projectId);
+              pApiRel.db
+                .prepare(
+                  `update nodes set active_owner_kind = null, active_owner_id = null, updated_at = ?
+                   where id = ? and run_id = ? and active_owner_kind = 'manual_worker' and active_owner_id = ?`,
+                )
+                .run(new Date().toISOString(), claimedJob.nodeId, claimedJob.runId, claimedJob.id);
+            } catch {
+              // non-fatal
+            }
+          }
           const isWritebackReject = msg.startsWith('WRITEBACK_');
           if (moved.transitioned) {
             appendHubAuditEvent(hub.hubDb, {
@@ -1812,6 +1958,65 @@ async function handleWorkerHttpRoute(input: {
     }
 
     if (pathname === '/api/worker/job/progress') {
+      const progJobId = String(body.jobId ?? '');
+      const progLeaseId = String(body.leaseId ?? '');
+      // Check live Project budget_stop_active before accepting progress so delayed cascade still stops workers immediately (closes A-MF-15 / C-MF-06!)
+      const preProgJob = getWorkerJob(hub.hubDb, progJobId);
+      if (
+        preProgJob &&
+        preProgJob.status === 'running' &&
+        preProgJob.assignedWorkerId === boundWorker.id &&
+        preProgJob.leaseId === progLeaseId &&
+        preProgJob.payload.standaloneManual !== true
+      ) {
+        try {
+          const pApi = await hub.getInitializedProjectApi(preProgJob.projectId);
+          const wfStop = pApi.db
+            .prepare('select budget_stop_active, budget_stop_generation from workflow_instances where id = ?')
+            .get(preProgJob.runId) as
+            | { budget_stop_active: number | null; budget_stop_generation: number | null }
+            | undefined;
+          if (wfStop && Number(wfStop.budget_stop_active ?? 0) === 1 && Number(wfStop.budget_stop_generation ?? 0) >= 1) {
+            const stopGen = Number(wfStop.budget_stop_generation);
+            let liveWsId: string | undefined;
+            try {
+              liveWsId = getProjectWorkspaceDbId(pApi.db);
+            } catch {
+              liveWsId = undefined;
+            }
+            cancelWorkerJobsForRun(hub.hubDb, {
+              projectId: preProgJob.projectId,
+              runId: preProgJob.runId,
+              actor: createOwnerLocalPrincipal(),
+              reason: 'RUN_BUDGET_STOPPED: 项目预算已熔断，停止远端执行。',
+              cancelSource: 'budget',
+              stopGeneration: stopGen,
+              workspaceDbId: liveWsId,
+            });
+            // ONLY return stopRequested/stopGeneration after confirming stop record is actually persisted on THIS attempt!
+            const persistedStop = getWorkerJobStopStatus(hub.hubDb, {
+              jobId: preProgJob.id,
+              workerId: boundWorker.id,
+              leaseId: progLeaseId,
+              attempt: preProgJob.attempt,
+            });
+            if (persistedStop.stopRequested && persistedStop.stopGeneration !== null) {
+              writeJson(response, 409, {
+                error: {
+                  code: 'CONFLICT',
+                  message: 'WORKER_JOB_BUDGET_STOPPED: 关联 Run 已触发预算停止，请立即中止并上报 /stop-ack。',
+                },
+                cancelRequested: true,
+                stopRequested: true,
+                stopGeneration: persistedStop.stopGeneration,
+              });
+              return;
+            }
+          }
+        } catch {
+          // Non-fatal if project temporarily unavailable during progress heartbeat
+        }
+      }
       const eventsRaw = Array.isArray(body.events) ? body.events : [];
       const normalizedEvents = eventsRaw.map((e) => {
         const rec = e && typeof e === 'object' ? (e as Record<string, unknown>) : {};
@@ -1829,15 +2034,35 @@ async function handleWorkerHttpRoute(input: {
               : undefined,
         };
       });
-      const recorded = recordWorkerJobProgress(hub.hubDb, {
-        jobId: String(body.jobId ?? ''),
-        workerId: boundWorker.id,
-        principalId: principal.id,
-        leaseId: String(body.leaseId ?? ''),
-        events: normalizedEvents,
-      });
-      writeJson(response, 200, recorded);
-      return;
+      try {
+        const recorded = recordWorkerJobProgress(hub.hubDb, {
+          jobId: progJobId,
+          workerId: boundWorker.id,
+          principalId: principal.id,
+          leaseId: progLeaseId,
+          events: normalizedEvents,
+        });
+        writeJson(response, 200, recorded);
+        return;
+      } catch (progErr) {
+        const progMsg = progErr instanceof Error ? progErr.message : String(progErr);
+        if (progMsg.startsWith('WORKER_JOB_CANCELLED')) {
+          const stopSt = getWorkerJobStopStatus(hub.hubDb, {
+            jobId: progJobId,
+            workerId: boundWorker.id,
+            leaseId: progLeaseId,
+          });
+          writeJson(response, 409, {
+            error: { code: 'CONFLICT', message: progMsg },
+            cancelRequested: true,
+            ...(stopSt.stopRequested
+              ? { stopRequested: true, stopGeneration: stopSt.stopGeneration }
+              : {}),
+          });
+          return;
+        }
+        throw progErr;
+      }
     }
 
     if (pathname === '/api/worker/job/wip') {
@@ -1940,30 +2165,579 @@ async function handleWorkerHttpRoute(input: {
     }
 
     if (pathname === '/api/worker/job/start') {
-      const job = startWorkerJobLease(hub.hubDb, {
-        jobId: String(body.jobId ?? ''),
-        workerId: boundWorker.id,
-        principalId: principal.id,
-        leaseId: String(body.leaseId ?? ''),
-      });
+      const startJobId = String(body.jobId ?? '');
+      const startLeaseId = String(body.leaseId ?? '');
+      // Re-verify authoritative Project state, active reservation, ownership, epoch & handoff offer BEFORE starting lease!
+      // Strictly uses `getInitializedProjectApi` (allowAutoInit: false) inside lifecycle lock (closes A-MF-11 / C-MF-03!)
+      const preStartJob = getWorkerJob(hub.hubDb, startJobId);
+      let startedJob: ReturnType<typeof startWorkerJobLease> | null = null;
+      if (
+        preStartJob &&
+        preStartJob.status === 'leased' &&
+        preStartJob.assignedWorkerId === boundWorker.id &&
+        preStartJob.leaseId === startLeaseId &&
+        preStartJob.payload.standaloneManual !== true
+      ) {
+        try {
+          const pApi = await hub.getInitializedProjectApi(preStartJob.projectId);
+          // Execute Project admission checks AND Hub startWorkerJobLease CAS inside the SAME Layer 1 lifecycle lock!
+          const outcome = await withProjectLifecycleLock(pApi.projectRoot, async () => {
+            const liveWsId = getProjectWorkspaceDbId(pApi.db);
+            if (preStartJob.ownerWorkspaceDbId && preStartJob.ownerWorkspaceDbId !== liveWsId) {
+              return { denyReason: 'WORKSPACE_MISMATCH' as const };
+            }
+            const wfRow = pApi.db
+              .prepare(
+                `select status, user_pause_active, budget_stop_active, quarantine_reason,
+                        budget_json,
+                        coalesce(run_execution_epoch, 1) as run_execution_epoch
+                 from workflow_instances where id = ?`,
+              )
+              .get(preStartJob.runId) as
+              | {
+                  status: string;
+                  user_pause_active: number | null;
+                  budget_stop_active: number | null;
+                  quarantine_reason: string | null;
+                  budget_json: string | null;
+                  run_execution_epoch: number;
+                }
+              | undefined;
+            if (!wfRow) return { denyReason: 'RUN_NOT_FOUND' as const };
+            if (wfRow.status === 'cancelled') return { denyReason: 'RUN_CANCELLED' as const };
+            if (wfRow.budget_stop_active === 1) return { denyReason: 'RUN_BUDGET_EXCEEDED' as const };
+            if (wfRow.user_pause_active === 1 || (preStartJob.managedBy === 'engine' && wfRow.status !== 'running')) {
+              return { denyReason: 'RUN_PAUSED' as const };
+            }
+            if (wfRow.quarantine_reason !== null) return { denyReason: 'RUN_QUARANTINED' as const };
+            if (wfRow.status === 'passed' || wfRow.status === 'failed') return { denyReason: 'RUN_TERMINAL' as const };
+            if (
+              preStartJob.managedBy === 'engine' &&
+              preStartJob.expectedRunExecutionEpoch !== null &&
+              Number(wfRow.run_execution_epoch) !== preStartJob.expectedRunExecutionEpoch
+            ) {
+              return { denyReason: 'RUN_EXECUTION_EPOCH_STALE' as const };
+            }
+            const nodeRow = pApi.db
+              .prepare(
+                `select id, status, attempt_generation, pending_writeback_job_id,
+                        active_owner_kind, active_owner_id, active_worker_job_id, active_worker_attempt
+                 from nodes where id = ? and run_id = ?`,
+              )
+              .get(preStartJob.nodeId, preStartJob.runId) as
+              | {
+                  id: string;
+                  status: string;
+                  attempt_generation: number;
+                  pending_writeback_job_id: string | null;
+                  active_owner_kind: string | null;
+                  active_owner_id: string | null;
+                  active_worker_job_id: string | null;
+                  active_worker_attempt: number | null;
+                }
+              | undefined;
+            if (!nodeRow) return { denyReason: 'NODE_NOT_FOUND' as const };
+            if (nodeRow.status === 'passed' || nodeRow.status === 'skipped' || nodeRow.status === 'failed') {
+              return { denyReason: 'NODE_TERMINAL' as const };
+            }
+            if (nodeRow.pending_writeback_job_id !== null) return { denyReason: 'WRITEBACK_LOCK_CONFLICT' as const };
+            if (
+              preStartJob.writebackAttemptGeneration != null &&
+              Number(nodeRow.attempt_generation) !== preStartJob.writebackAttemptGeneration
+            ) {
+              return { denyReason: 'WRITEBACK_STALE_GENERATION' as const };
+            }
+            if (
+              preStartJob.managedBy === 'engine' &&
+              (nodeRow.active_owner_kind !== 'remote_engine' ||
+                nodeRow.active_worker_job_id !== preStartJob.id ||
+                nodeRow.active_worker_attempt !== preStartJob.attempt)
+            ) {
+              return { denyReason: 'NODE_OWNERSHIP_CONFLICT' as const };
+            }
+            if (
+              preStartJob.managedBy === 'manual' &&
+              preStartJob.jobKind === 'node_exec' &&
+              !(nodeRow.active_owner_kind === 'manual_worker' && nodeRow.active_owner_id === preStartJob.id)
+            ) {
+              return { denyReason: 'NODE_OWNERSHIP_CONFLICT' as const };
+            }
+            // Enforce Run-level maxHubConcurrency & bidirectional merge/in-place exclusivity inside lifecycle lock! (MF-08)
+            const maxConcStart = Math.max(1, getHubSettings(hub.hubDb).maxHubConcurrency ?? 1);
+            const selfNodeExec = pApi.db
+              .prepare('select workspace, is_merge_node from nodes where id = ? and run_id = ?')
+              .get(preStartJob.nodeId, preStartJob.runId) as
+              | { workspace: string | null; is_merge_node: number | null }
+              | undefined;
+            const otherActiveNodesStart = pApi.db
+              .prepare(
+                `select id, workspace, is_merge_node from nodes
+                 where run_id = ? and id != ?
+                   and (
+                     status = 'running'
+                     or active_owner_kind in ('local_engine', 'remote_engine', 'external_handoff', 'manual_worker')
+                     or active_worker_job_id is not null
+                   )`,
+              )
+              .all(preStartJob.runId, preStartJob.nodeId) as Array<{
+              id: string;
+              workspace: string | null;
+              is_merge_node: number | null;
+            }>;
+            const selfIsExclStart =
+              Number(selfNodeExec?.is_merge_node ?? 0) === 1 || selfNodeExec?.workspace === 'in-place';
+            const otherHasExclStart = otherActiveNodesStart.some(
+              (n) => Number(n.is_merge_node ?? 0) === 1 || n.workspace === 'in-place',
+            );
+            if ((selfIsExclStart && otherActiveNodesStart.length > 0) || otherHasExclStart) {
+              return { denyReason: 'RUN_EXCLUSIVE_EXECUTION_CONFLICT' as const };
+            }
+            const activeOtherRemoteSlots = Number(
+              (
+                hub.hubDb
+                  .prepare(
+                    `select count(*) as cnt from hub_worker_jobs
+                     where project_id = ? and run_id = ? and status in ('leased', 'running') and id != ?`,
+                  )
+                  .get(preStartJob.projectId, preStartJob.runId, preStartJob.id) as { cnt: number } | undefined
+              )?.cnt ?? 0,
+            );
+            const occupiedOtherSlotsStart = Math.max(otherActiveNodesStart.length, activeOtherRemoteSlots);
+            if (occupiedOtherSlotsStart >= maxConcStart) {
+              return { denyReason: 'RUN_CONCURRENCY_LIMIT_REACHED' as const };
+            }
+            const runHasBudget = wfRow.budget_json !== null;
+            const expectedResId = `wres:${preStartJob.id}:a${preStartJob.attempt}:inv1`;
+            const resRow = pApi.db
+              .prepare(
+                `select id, kind, worker_job_id, worker_attempt, invocation_id
+                 from run_budget_reservations
+                 where id = ? and run_id = ?`,
+              )
+              .get(expectedResId, preStartJob.runId) as
+              | {
+                  id: string;
+                  kind: string;
+                  worker_job_id: string | null;
+                  worker_attempt: number | null;
+                  invocation_id: string | null;
+                }
+              | undefined;
+            if (runHasBudget || preStartJob.budgetReservationState >= 1) {
+              if (
+                !resRow ||
+                resRow.kind !== 'worker_job' ||
+                resRow.worker_job_id !== preStartJob.id ||
+                Number(resRow.worker_attempt) !== preStartJob.attempt ||
+                resRow.invocation_id !== 'inv1'
+              ) {
+                return { denyReason: 'MISSING_BUDGET_RESERVATION' as const };
+              }
+            }
+            if (preStartJob.jobKind === 'handoff_claim') {
+              if (!preStartJob.requestId) return { denyReason: 'HANDOFF_JOB_INVALID' as const };
+              try {
+                assertHandoffOfferEligibleInTx(pApi.db, {
+                  runId: preStartJob.runId,
+                  nodeId: preStartJob.nodeId,
+                  requestId: preStartJob.requestId,
+                  attemptGeneration: preStartJob.writebackAttemptGeneration ?? Number(nodeRow.attempt_generation),
+                  handoffToken: preStartJob.internalHandoffToken,
+                  jobId: preStartJob.id,
+                  nowIso: new Date().toISOString(),
+                });
+              } catch {
+                return { denyReason: 'HANDOFF_OFFER_EXPIRED_OR_INVALID' as const };
+              }
+            }
+            try {
+              const started = startWorkerJobLease(hub.hubDb, {
+                jobId: startJobId,
+                workerId: boundWorker.id,
+                principalId: principal.id,
+                leaseId: startLeaseId,
+                requireBudgetReservation: runHasBudget,
+              });
+              if (preStartJob.managedBy === 'engine') {
+                // Transition Project node status pending -> running atomically inside lifecycle lock! (C5-MF-10)
+                pApi.db
+                  .prepare(
+                    `update nodes set status = 'running', updated_at = ?
+                     where id = ? and run_id = ? and active_owner_kind = 'remote_engine'
+                       and active_worker_job_id = ? and active_worker_attempt = ? and status = 'pending'`,
+                  )
+                  .run(
+                    new Date().toISOString(),
+                    preStartJob.nodeId,
+                    preStartJob.runId,
+                    preStartJob.id,
+                    preStartJob.attempt,
+                  );
+              }
+              return { denyReason: null, started };
+            } catch (startErr) {
+              if (startErr instanceof TekonDomainError && startErr.code === 'WORKER_PROTOCOL_INCOMPATIBLE') {
+                transitionInFlightJob(hub.hubDb, {
+                  jobId: preStartJob.id,
+                  expectedAttempt: preStartJob.attempt,
+                  expectedLeaseId: startLeaseId,
+                  expectedWorkerId: boundWorker.id,
+                  to: 'needs_worker_attention',
+                  attentionReason: 'policy_denied',
+                  errorMessage: startErr.message,
+                });
+              }
+              throw startErr;
+            }
+          });
+          if (outcome.denyReason) {
+            const denyReason = outcome.denyReason;
+            const attentionReason =
+              denyReason === 'RUN_CANCELLED'
+                ? null
+                : denyReason === 'RUN_BUDGET_EXCEEDED'
+                  ? 'budget_exceeded'
+                  : denyReason === 'RUN_PAUSED'
+                    ? 'user_paused_before_start'
+                    : denyReason === 'RUN_QUARANTINED'
+                      ? 'run_quarantined'
+                      : denyReason === 'MISSING_BUDGET_RESERVATION'
+                        ? 'missing_budget_reservation'
+                        : 'policy_denied';
+            transitionInFlightJob(hub.hubDb, {
+              jobId: preStartJob.id,
+              expectedAttempt: preStartJob.attempt,
+              expectedLeaseId: startLeaseId,
+              expectedWorkerId: boundWorker.id,
+              to: denyReason === 'RUN_CANCELLED' ? 'cancelled' : 'needs_worker_attention',
+              attentionReason,
+              errorMessage: `${denyReason}: 启动前复核项目状态未通过，已中止启动并释放未启动租约。`,
+            });
+            if (preStartJob.managedBy === 'manual' && preStartJob.jobKind === 'node_exec') {
+              try {
+                await withProjectLifecycleLock(pApi.projectRoot, async () => {
+                  pApi.db
+                    .prepare(
+                      `update nodes set active_owner_kind = null, active_owner_id = null, updated_at = ?
+                       where id = ? and run_id = ? and active_owner_kind = 'manual_worker' and active_owner_id = ?`,
+                    )
+                    .run(new Date().toISOString(), preStartJob.nodeId, preStartJob.runId, preStartJob.id);
+                });
+              } catch {
+                // non-fatal
+              }
+            }
+            writeJson(response, 409, {
+              error: { code: 'CONFLICT', message: `${denyReason}: 运行当前不允许启动远端执行。` },
+              cancelRequested: denyReason === 'RUN_CANCELLED' || denyReason === 'RUN_BUDGET_EXCEEDED',
+            });
+            return;
+          }
+          startedJob = outcome.started ?? null;
+        } catch (preErr) {
+          if (preErr instanceof TekonDomainError) throw preErr;
+          if (
+            preErr instanceof Error &&
+            (preErr.message.startsWith('WORKER_') || preErr.message.startsWith('FORBIDDEN:'))
+          ) {
+            throw preErr;
+          }
+          writeJson(response, 503, {
+            error: {
+              code: 'SERVICE_UNAVAILABLE',
+              message: `PROJECT_STATE_UNAVAILABLE: 启动前无法核验项目状态 (${preErr instanceof Error ? preErr.message : String(preErr)})。`,
+            },
+          });
+          return;
+        }
+      }
+      let job: ReturnType<typeof startWorkerJobLease>;
+      if (startedJob) {
+        job = startedJob;
+      } else {
+        try {
+          job = startWorkerJobLease(hub.hubDb, {
+            jobId: startJobId,
+            workerId: boundWorker.id,
+            principalId: principal.id,
+            leaseId: startLeaseId,
+          });
+        } catch (startErr) {
+          if (startErr instanceof TekonDomainError && startErr.code === 'WORKER_PROTOCOL_INCOMPATIBLE') {
+            const staleStandalone = getWorkerJob(hub.hubDb, startJobId);
+            if (staleStandalone) {
+              transitionInFlightJob(hub.hubDb, {
+                jobId: startJobId,
+                expectedAttempt: staleStandalone.attempt,
+                expectedLeaseId: startLeaseId,
+                expectedWorkerId: boundWorker.id,
+                to: 'needs_worker_attention',
+                attentionReason: 'policy_denied',
+                errorMessage: startErr.message,
+              });
+            }
+          }
+          throw startErr;
+        }
+      }
       writeJson(response, 200, {
         job: toPublicWorkerJobView(job),
         leaseExpiresAt: job.leaseExpiresAt,
+        executionToken: job.activeExecutionToken,
       });
       return;
     }
 
     if (pathname === '/api/worker/job/renew') {
-      const job = renewWorkerJobLease(hub.hubDb, {
-        jobId: String(body.jobId ?? ''),
+      const renewJobId = String(body.jobId ?? '');
+      const renewLeaseId = String(body.leaseId ?? '');
+      // Check live Project budget_stop_active before renewing so delayed cascade stops workers immediately (closes A-MF-15 / C-MF-06!)
+      const preRenewJob = getWorkerJob(hub.hubDb, renewJobId);
+      if (
+        preRenewJob &&
+        preRenewJob.status === 'running' &&
+        preRenewJob.assignedWorkerId === boundWorker.id &&
+        preRenewJob.leaseId === renewLeaseId &&
+        preRenewJob.payload.standaloneManual !== true
+      ) {
+        try {
+          const pApi = await hub.getInitializedProjectApi(preRenewJob.projectId);
+          const wfStop = pApi.db
+            .prepare('select budget_stop_active, budget_stop_generation from workflow_instances where id = ?')
+            .get(preRenewJob.runId) as
+            | { budget_stop_active: number | null; budget_stop_generation: number | null }
+            | undefined;
+          if (wfStop && Number(wfStop.budget_stop_active ?? 0) === 1 && Number(wfStop.budget_stop_generation ?? 0) >= 1) {
+            const stopGen = Number(wfStop.budget_stop_generation);
+            let liveWsId: string | undefined;
+            try {
+              liveWsId = getProjectWorkspaceDbId(pApi.db);
+            } catch {
+              liveWsId = undefined;
+            }
+            cancelWorkerJobsForRun(hub.hubDb, {
+              projectId: preRenewJob.projectId,
+              runId: preRenewJob.runId,
+              actor: createOwnerLocalPrincipal(),
+              reason: 'RUN_BUDGET_STOPPED: 项目预算已熔断，停止远端执行。',
+              cancelSource: 'budget',
+              stopGeneration: stopGen,
+              workspaceDbId: liveWsId,
+            });
+            const persistedStop = getWorkerJobStopStatus(hub.hubDb, {
+              jobId: preRenewJob.id,
+              workerId: boundWorker.id,
+              leaseId: renewLeaseId,
+              attempt: preRenewJob.attempt,
+            });
+            if (persistedStop.stopRequested && persistedStop.stopGeneration !== null) {
+              writeJson(response, 409, {
+                error: {
+                  code: 'CONFLICT',
+                  message: 'WORKER_JOB_BUDGET_STOPPED: 关联 Run 已触发预算停止，请立即中止并上报 /stop-ack。',
+                },
+                cancelRequested: true,
+                stopRequested: true,
+                stopGeneration: persistedStop.stopGeneration,
+              });
+              return;
+            }
+          }
+        } catch {
+          // Non-fatal if project temporarily unreachable; Hub-side check still runs below
+        }
+      }
+      const renewed = renewWorkerJobLeaseWithStopCheck(hub.hubDb, {
+        jobId: renewJobId,
         workerId: boundWorker.id,
         principalId: principal.id,
-        leaseId: String(body.leaseId ?? ''),
+        leaseId: renewLeaseId,
       });
+      if (renewed.stopRequested && renewed.job.status === 'cancelled') {
+        writeJson(response, 409, {
+          error: {
+            code: 'CONFLICT',
+            message: 'WORKER_JOB_CANCELLED: 关联 Run 已触发预算停止，请立即中止并上报 /stop-ack。',
+          },
+          cancelRequested: true,
+          stopRequested: true,
+          stopGeneration: renewed.stopGeneration,
+        });
+        return;
+      }
       writeJson(response, 200, {
-        job: toPublicWorkerJobView(job),
-        leaseExpiresAt: job.leaseExpiresAt,
+        job: toPublicWorkerJobView(renewed.job),
+        leaseExpiresAt: renewed.job.leaseExpiresAt,
+        stopRequested: renewed.stopRequested,
+        stopGeneration: renewed.stopGeneration,
       });
+      return;
+    }
+
+    if (pathname === '/api/worker/job/stop-ack') {
+      const jobId = String(body.jobId ?? '');
+      const leaseId = String(body.leaseId ?? '');
+      const rawAttempt = body.attempt;
+      const attempt =
+        rawAttempt !== undefined && rawAttempt !== null
+          ? typeof rawAttempt === 'number'
+            ? rawAttempt
+            : NaN
+          : undefined;
+      const stopGeneration = typeof body.stopGeneration === 'number' ? body.stopGeneration : NaN;
+      // Strictly require boolean physicalExitVerified (NEVER coerce string "false" to true! Closes C-MF-07!)
+      if (typeof body.physicalExitVerified !== 'boolean') {
+        writeJson(response, 400, {
+          error: {
+            code: 'BAD_REQUEST',
+            message: 'INVALID_PHYSICAL_EXIT_VERIFIED: physicalExitVerified 必须为布尔值。',
+          },
+        });
+        return;
+      }
+      if (!Number.isInteger(stopGeneration) || stopGeneration < 1) {
+        writeJson(response, 400, {
+          error: { code: 'BAD_REQUEST', message: 'INVALID_STOP_GENERATION: stopGeneration 必须为正整数。' },
+        });
+        return;
+      }
+      if (attempt !== undefined && (!Number.isInteger(attempt) || attempt < 1)) {
+        writeJson(response, 400, {
+          error: { code: 'BAD_REQUEST', message: 'INVALID_ATTEMPT: attempt 必须为正整数。' },
+        });
+        return;
+      }
+      // Verify COMPLETE Hub stop identity (job + lease + stopGeneration + executionToken) BEFORE opening Project DB (closes C-MF-08!)
+      const existingJob = getWorkerJob(hub.hubDb, jobId);
+      if (!existingJob) {
+        writeJson(response, 404, {
+          error: { code: 'NOT_FOUND', message: `WORKER_JOB_NOT_FOUND: 找不到任务 '${jobId}'。` },
+        });
+        return;
+      }
+      const stopStatusPre = getWorkerJobStopStatus(hub.hubDb, {
+        jobId,
+        workerId: boundWorker.id,
+        leaseId,
+        ...(attempt !== undefined ? { attempt } : {}),
+      });
+      if (!stopStatusPre.found || stopStatusPre.attempt === null) {
+        writeJson(response, 403, {
+          error: { code: 'FORBIDDEN', message: 'WORKER_LEASE_MISMATCH: 任务租约不属于当前认证 Worker。' },
+        });
+        return;
+      }
+      const preAttemptRow = readWorkerJobAttempt(hub.hubDb, jobId, stopStatusPre.attempt);
+      const isLegacyAckLease =
+        preAttemptRow !== null &&
+        preAttemptRow.legacy_pre_upgrade_lease_id !== null &&
+        preAttemptRow.legacy_pre_upgrade_lease_id === leaseId;
+      if (attempt === undefined && !isLegacyAckLease) {
+        writeJson(response, 400, {
+          error: {
+            code: 'BAD_REQUEST',
+            message: 'INVALID_ATTEMPT: 新协议租约提交 stop-ack 必须显式传入正整数 attempt。',
+          },
+        });
+        return;
+      }
+      if (
+        stopStatusPre.stopGeneration === null ||
+        stopStatusPre.stopGeneration !== stopGeneration
+      ) {
+        writeJson(response, 409, {
+          error: {
+            code: 'CONFLICT',
+            message: `STALE_STOP_GENERATION: 停止代次不匹配（期望 ${stopStatusPre.stopGeneration ?? 'null'}，收到 ${stopGeneration}）。`,
+          },
+        });
+        return;
+      }
+      if (preAttemptRow && preAttemptRow.executed === 1) {
+        verifyWorkerJobExecutionToken(hub.hubDb, {
+          jobId,
+          attempt: stopStatusPre.attempt,
+          leaseId,
+          executionToken:
+            typeof body.executionToken === 'string' ? body.executionToken : null,
+          required: true,
+        });
+      }
+      const usageObj =
+        body.usage && typeof body.usage === 'object' && !Array.isArray(body.usage)
+          ? (body.usage as {
+              inputTokens?: number | null;
+              outputTokens?: number | null;
+              cachedTokens?: number | null;
+              cacheWriteTokens?: number | null;
+              costUsd?: number | null;
+              driver?: string | null;
+              model?: string | null;
+            })
+          : undefined;
+      let ackRes: ReturnType<typeof handleWorkerJobStopAckLocked>;
+      if (existingJob.payload.standaloneManual !== true) {
+        let pApi: Awaited<ReturnType<typeof hub.getInitializedProjectApi>>;
+        try {
+          pApi = await hub.getInitializedProjectApi(existingJob.projectId);
+        } catch (projErr) {
+          writeJson(response, 503, {
+            error: {
+              code: 'SERVICE_UNAVAILABLE',
+              message: `PROJECT_UNAVAILABLE: 停止确认时无法连接已初始化项目库 (${projErr instanceof Error ? projErr.message : String(projErr)})，请重试。`,
+            },
+          });
+          return;
+        }
+        // Run workspace verification + handleWorkerJobStopAckLocked atomically INSIDE Layer 1 lifecycle lock!
+        ackRes = await withProjectLifecycleLock(pApi.projectRoot, async () => {
+          const liveWsId = getProjectWorkspaceDbId(pApi.db);
+          const expectedWsId = existingJob.ownerWorkspaceDbId ?? existingJob.workspaceDbId;
+          if (!expectedWsId && !existingJob.legacyMigrated) {
+            throw new TekonDomainError(
+              'WORKSPACE_OWNERSHIP_MISSING',
+              'WORKSPACE_OWNERSHIP_MISSING: 项目绑定任务缺失工作区归属身份，拒绝停止确认结算。',
+              409,
+            );
+          }
+          if (expectedWsId && liveWsId !== expectedWsId) {
+            throw new TekonDomainError(
+              'WORKSPACE_MISMATCH',
+              `WORKSPACE_MISMATCH: 项目工作区身份不匹配（期望 ${expectedWsId}，当前 ${liveWsId}）。`,
+              409,
+            );
+          }
+          return handleWorkerJobStopAckLocked(hub.hubDb, pApi.db, {
+            jobId,
+            attempt: stopStatusPre.attempt!,
+            workerId: boundWorker.id,
+            leaseId,
+            stopGeneration,
+            executionToken:
+              typeof body.executionToken === 'string' ? body.executionToken : null,
+            physicalExitVerified: body.physicalExitVerified === true,
+            usageUnverifiable: body.usageUnverifiable === true,
+            usage: usageObj,
+          });
+        });
+      } else {
+        ackRes = handleWorkerJobStopAckLocked(hub.hubDb, null, {
+          jobId,
+          attempt: stopStatusPre.attempt,
+          workerId: boundWorker.id,
+          leaseId,
+          stopGeneration,
+          executionToken:
+            typeof body.executionToken === 'string' ? body.executionToken : null,
+          physicalExitVerified: body.physicalExitVerified,
+          usageUnverifiable: body.usageUnverifiable === true,
+          usage: usageObj,
+        });
+      }
+      if (existingJob.managedBy === 'engine') {
+        await hub.notifyRunWorkerJobEvent(existingJob.projectId, existingJob.runId);
+      }
+      writeJson(response, 200, ackRes);
       return;
     }
 
@@ -2123,6 +2897,69 @@ async function handleWorkerHttpRoute(input: {
           principalId: principal.id,
           leaseId,
         });
+        // Verify executionToken FIRST (uniformly across ALL 4 job kinds) BEFORE usage/inline/artifact/writeback/handoff! (Closes A-MF-12 / C-MF-02!)
+        verifyWorkerJobExecutionToken(hub.hubDb, {
+          jobId: runningJob.id,
+          attempt: runningJob.attempt,
+          leaseId,
+          executionToken:
+            typeof body.executionToken === 'string' ? body.executionToken : undefined,
+          required: true,
+        });
+        // Re-verify live Project budget stop BEFORE accepting /complete (unless already in non-interruptible writeback phase! A4-MF-09 / C4-MF-06)
+        if (
+          runningJob.payload.standaloneManual !== true &&
+          runningJob.writebackCommitState === null
+        ) {
+          let budgetStopBlock: { stopGeneration: number } | null = null;
+          try {
+            const pApiComp = await hub.getProjectApi(runningJob.projectId);
+            await withProjectLifecycleLock(pApiComp.projectRoot, async () => {
+              const wfStop = pApiComp.db
+                .prepare('select budget_stop_active, budget_stop_generation from workflow_instances where id = ?')
+                .get(runningJob.runId) as
+                | { budget_stop_active: number | null; budget_stop_generation: number | null }
+                | undefined;
+              if (wfStop && Number(wfStop.budget_stop_active ?? 0) === 1) {
+                const stopGen = Math.max(1, Number(wfStop.budget_stop_generation ?? 1));
+                const wsIdStop = getProjectWorkspaceDbId(pApiComp.db);
+                cancelWorkerJobsForRun(hub.hubDb, {
+                  projectId: runningJob.projectId,
+                  runId: runningJob.runId,
+                  workspaceDbId: wsIdStop,
+                  actor: createOwnerLocalPrincipal(),
+                  cancelSource: 'budget',
+                  stopGeneration: stopGen,
+                  reason: 'RUN_BUDGET_EXCEEDED: 完成提交前检测到项目预算停止生效，已中止完成。',
+                });
+                budgetStopBlock = { stopGeneration: stopGen };
+              }
+            });
+          } catch (stopCheckErr) {
+            if (stopCheckErr instanceof TekonDomainError) throw stopCheckErr;
+            writeJson(response, 503, {
+              error: {
+                code: 'SERVICE_UNAVAILABLE',
+                message: `PROJECT_STATE_UNAVAILABLE: 完成提交前无法核验项目预算停止状态 (${stopCheckErr instanceof Error ? stopCheckErr.message : String(stopCheckErr)})。`,
+              },
+            });
+            return;
+          }
+          if (budgetStopBlock !== null) {
+            const bsb = budgetStopBlock as { stopGeneration: number };
+            writeJson(response, 409, {
+              error: {
+                code: 'WORKER_JOB_BUDGET_STOPPED',
+                message: 'WORKER_JOB_BUDGET_STOPPED: Run 已触发预算熔断，拒绝提交完成结果，请上报 stop-ack。',
+              },
+              cancelRequested: true,
+              stopRequested: true,
+              stopGeneration: bsb.stopGeneration,
+              stopReason: 'budget_exceeded',
+            });
+            return;
+          }
+        }
         if (!resultObj || typeof resultObj.summary !== 'string' || !resultObj.summary.trim()) {
           writeJson(response, 400, {
             error: { code: 'BAD_REQUEST', message: 'WORKER_RESULT_INVALID: completed 结果必须提供非空 summary。' },
@@ -2178,9 +3015,14 @@ async function handleWorkerHttpRoute(input: {
             workerId: boundWorker.id,
             principalId: principal.id,
             leaseId,
+            executionToken:
+              typeof body.executionToken === 'string' ? body.executionToken : undefined,
             result: resultObj,
           });
           await safeSettleBudget(landedRes.job, 'completed');
+          if (landedRes.job.managedBy === 'engine') {
+            await hub.notifyRunWorkerJobEvent(landedRes.job.projectId, landedRes.job.runId);
+          }
           writeJson(response, 200, {
             job: toPublicWorkerJobView(landedRes.job),
             ...(landedRes.reconciled ? { reconciled: true } : {}),
@@ -2240,8 +3082,11 @@ async function handleWorkerHttpRoute(input: {
               workerId: boundWorker.id,
               principalId: principal.id,
               leaseId,
+              executionToken:
+                typeof body.executionToken === 'string' ? body.executionToken : undefined,
               status: 'failed',
               errorMessage: `P1-A 交接校验拒绝: ${reason}`,
+              rejectPendingHandoffCommitKey: commitKey,
             });
             await safeSettleBudget(failedJob, 'failed');
             writeJson(response, 422, {
@@ -2251,34 +3096,191 @@ async function handleWorkerHttpRoute(input: {
             return;
           }
         }
-      } else if (resultObj?.artifactIds !== undefined) {
-        // P1-11: Failed completions carrying `artifactIds` MUST also pass full ownership/integrity validation!
+      } else {
+        // Also enforce live Project budget-stop check on failed completions! (C5-MF-04)
         const runningForFail = assertWorkerJobRunningLease(hub.hubDb, {
           jobId,
           workerId: boundWorker.id,
           principalId: principal.id,
           leaseId,
         });
-        verifyWorkerJobArtifactRefs(hub.hubDb, runningForFail, resultObj.artifactIds);
+        if (resultObj?.artifactIds !== undefined) {
+          verifyWorkerJobExecutionToken(hub.hubDb, {
+            jobId: runningForFail.id,
+            attempt: runningForFail.attempt,
+            leaseId,
+            executionToken:
+              typeof body.executionToken === 'string' ? body.executionToken : undefined,
+            required: true,
+          });
+          verifyWorkerJobArtifactRefs(hub.hubDb, runningForFail, resultObj.artifactIds);
+        }
+        if (
+          runningForFail.payload.standaloneManual !== true &&
+          runningForFail.writebackCommitState === null
+        ) {
+          let failBudgetStop: { stopGeneration: number } | null = null;
+          try {
+            const pApiFail = await hub.getProjectApi(runningForFail.projectId);
+            await withProjectLifecycleLock(pApiFail.projectRoot, async () => {
+              const wfStop = pApiFail.db
+                .prepare('select budget_stop_active, budget_stop_generation from workflow_instances where id = ?')
+                .get(runningForFail.runId) as
+                | { budget_stop_active: number | null; budget_stop_generation: number | null }
+                | undefined;
+              if (wfStop && Number(wfStop.budget_stop_active ?? 0) === 1) {
+                const stopGen = Math.max(1, Number(wfStop.budget_stop_generation ?? 1));
+                const wsIdStop = getProjectWorkspaceDbId(pApiFail.db);
+                cancelWorkerJobsForRun(hub.hubDb, {
+                  projectId: runningForFail.projectId,
+                  runId: runningForFail.runId,
+                  workspaceDbId: wsIdStop,
+                  actor: createOwnerLocalPrincipal(),
+                  cancelSource: 'budget',
+                  stopGeneration: stopGen,
+                  reason: 'RUN_BUDGET_EXCEEDED: 失败回报前检测到项目预算停止生效，已中止提交。',
+                });
+                failBudgetStop = { stopGeneration: stopGen };
+              }
+            });
+          } catch (stopCheckErr) {
+            if (stopCheckErr instanceof TekonDomainError) throw stopCheckErr;
+            writeJson(response, 503, {
+              error: {
+                code: 'SERVICE_UNAVAILABLE',
+                message: `PROJECT_STATE_UNAVAILABLE: 失败回报前无法核验项目预算停止状态 (${stopCheckErr instanceof Error ? stopCheckErr.message : String(stopCheckErr)})。`,
+              },
+            });
+            return;
+          }
+          if (failBudgetStop !== null) {
+            const fbs = failBudgetStop as { stopGeneration: number };
+            writeJson(response, 409, {
+              error: {
+                code: 'WORKER_JOB_BUDGET_STOPPED',
+                message: 'WORKER_JOB_BUDGET_STOPPED: Run 已触发预算熔断，请上报 stop-ack。',
+              },
+              cancelRequested: true,
+              stopRequested: true,
+              stopGeneration: fbs.stopGeneration,
+              stopReason: 'budget_exceeded',
+            });
+            return;
+          }
+        }
       }
 
-      const completed = completeWorkerJob(hub.hubDb, {
-        jobId,
-        workerId: boundWorker.id,
-        principalId: principal.id,
-        leaseId,
-        status: body.status,
-        result: resultObj,
-        errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage : undefined,
-        allowHandoffCommitted: handoffCommitted,
-      });
+      // For normal non-writeback/non-handoff project-bound completions (both `completed` and `failed`),
+      // perform live Project `budget_stop_active` verification AND `completeWorkerJob` inside the SAME
+      // Layer 1 Project lifecycle lock so no concurrent budget-stop race window can slip through! (MF-12)
+      const terminalStatus: 'completed' | 'failed' =
+        body.status === 'completed' ? 'completed' : 'failed';
+      const preCompJob = getWorkerJob(hub.hubDb, jobId);
+      const shouldLockFinalComplete =
+        preCompJob !== null &&
+        preCompJob.payload.standaloneManual !== true &&
+        preCompJob.writebackCommitState === null &&
+        !handoffCommitted;
+
+      let completed: ReturnType<typeof completeWorkerJob>;
+      if (shouldLockFinalComplete) {
+        let lockedStopBlock: { stopGeneration: number } | null = null;
+        let lockedCompleted: ReturnType<typeof completeWorkerJob> | null = null;
+        try {
+          const pApiFinalComp = await hub.getProjectApi(preCompJob.projectId);
+          await withProjectLifecycleLock(pApiFinalComp.projectRoot, async () => {
+            const wfStop = pApiFinalComp.db
+              .prepare('select budget_stop_active, budget_stop_generation from workflow_instances where id = ?')
+              .get(preCompJob.runId) as
+              | { budget_stop_active: number | null; budget_stop_generation: number | null }
+              | undefined;
+            if (wfStop && Number(wfStop.budget_stop_active ?? 0) === 1) {
+              const stopGen = Math.max(1, Number(wfStop.budget_stop_generation ?? 1));
+              const wsIdStop = getProjectWorkspaceDbId(pApiFinalComp.db);
+              cancelWorkerJobsForRun(hub.hubDb, {
+                projectId: preCompJob.projectId,
+                runId: preCompJob.runId,
+                workspaceDbId: wsIdStop,
+                actor: createOwnerLocalPrincipal(),
+                cancelSource: 'budget',
+                stopGeneration: stopGen,
+                reason: 'RUN_BUDGET_EXCEEDED: 终态提交锁内检测到项目预算停止生效，已中止提交。',
+              });
+              lockedStopBlock = { stopGeneration: stopGen };
+              return;
+            }
+            lockedCompleted = completeWorkerJob(hub.hubDb, {
+              jobId,
+              workerId: boundWorker.id,
+              principalId: principal.id,
+              leaseId,
+              executionToken:
+                typeof body.executionToken === 'string' ? body.executionToken : undefined,
+              status: terminalStatus,
+              result: resultObj,
+              errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage : undefined,
+              allowHandoffCommitted: handoffCommitted,
+            });
+          });
+        } catch (finalCompErr) {
+          if (finalCompErr instanceof TekonDomainError) throw finalCompErr;
+          writeJson(response, 503, {
+            error: {
+              code: 'SERVICE_UNAVAILABLE',
+              message: `PROJECT_STATE_UNAVAILABLE: 完成提交前无法核验项目预算停止状态 (${finalCompErr instanceof Error ? finalCompErr.message : String(finalCompErr)})。`,
+            },
+          });
+          return;
+        }
+        if (lockedStopBlock !== null) {
+          const lsb = lockedStopBlock as { stopGeneration: number };
+          writeJson(response, 409, {
+            error: {
+              code: 'WORKER_JOB_BUDGET_STOPPED',
+              message: 'WORKER_JOB_BUDGET_STOPPED: Run 已触发预算熔断，拒绝提交终态，请上报 stop-ack。',
+            },
+            cancelRequested: true,
+            stopRequested: true,
+            stopGeneration: lsb.stopGeneration,
+            stopReason: 'budget_exceeded',
+          });
+          return;
+        }
+        completed = lockedCompleted!;
+      } else {
+        completed = completeWorkerJob(hub.hubDb, {
+          jobId,
+          workerId: boundWorker.id,
+          principalId: principal.id,
+          leaseId,
+          executionToken:
+            typeof body.executionToken === 'string' ? body.executionToken : undefined,
+          status: terminalStatus,
+          result: resultObj,
+          errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage : undefined,
+          allowHandoffCommitted: handoffCommitted,
+        });
+      }
       await safeSettleBudget(completed, body.status);
+      if (completed.managedBy === 'engine') {
+        await hub.notifyRunWorkerJobEvent(completed.projectId, completed.runId);
+      }
       writeJson(response, 200, { job: toPublicWorkerJobView(completed) });
       return;
     }
 
     writeJson(response, 404, { error: { code: 'NOT_FOUND', message: `Unknown worker route: ${pathname}` } });
   } catch (err) {
+    if (err instanceof TekonDomainError) {
+      writeJson(response, err.httpStatus, {
+        error: {
+          code: err.code,
+          message: err.message,
+          ...(err.details ? { details: err.details } : {}),
+        },
+      });
+      return;
+    }
     if (err instanceof ApiError) {
       const status =
         err.code === 'UNAUTHORIZED'
@@ -2297,9 +3299,33 @@ async function handleWorkerHttpRoute(input: {
     }
     const msg = err instanceof Error ? err.message : String(err);
     if (msg.startsWith('WORKER_JOB_CANCELLED')) {
+      let stopExtra: Record<string, unknown> = {};
+      try {
+        const jid = typeof lastWorkerReqBody?.jobId === 'string' ? lastWorkerReqBody.jobId : '';
+        const lid = typeof lastWorkerReqBody?.leaseId === 'string' ? lastWorkerReqBody.leaseId : '';
+        if (jid && lid && lastBoundWorkerId) {
+          const st = getWorkerJobStopStatus(hub.hubDb, {
+            jobId: jid,
+            workerId: lastBoundWorkerId,
+            leaseId: lid,
+          });
+          if (st.stopRequested && st.stopGeneration !== null) {
+            stopExtra = { stopRequested: true, stopGeneration: st.stopGeneration };
+          }
+        }
+      } catch {
+        // ignore
+      }
       writeJson(response, 409, {
         error: { code: 'CONFLICT', message: msg },
         cancelRequested: true,
+        ...stopExtra,
+      });
+      return;
+    }
+    if (msg.startsWith('EXECUTION_TOKEN_REQUIRED_OR_MISMATCH')) {
+      writeJson(response, 403, {
+        error: { code: 'FORBIDDEN', message: msg },
       });
       return;
     }

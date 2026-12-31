@@ -614,5 +614,7 @@ export interface ApiCaller {
   bus: SessionEventBus;
   db: TekonDatabase;
   projectRoot: string;
+  notifyWorkerJobEvent?(runId: string): Promise<void>;
+  reconcileRemoteWorkerJobs?(runId: string): Promise<void>;
   close(): Promise<void>;
 }

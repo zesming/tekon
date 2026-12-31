@@ -2,6 +2,7 @@ import {
   createCipheriv,
   createDecipheriv,
   createECDH,
+  createHash,
   createSign,
   generateKeyPairSync,
   hkdfSync,
@@ -55,6 +56,8 @@ export interface SanitizedPushPayload {
   status: string;
   urlPath: string;
   timestamp: string;
+  /** Optional notification idempotency key (e.g. `budget_trip_<uuid>`) used for RFC 8030 Topic & tag deduplication. */
+  idempotencyKey?: string;
 }
 
 const PUSH_STATUS_LABELS: Record<SanitizedPushPayload['type'], string> = {
@@ -78,6 +81,7 @@ export function buildSanitizedPushPayload(input: {
   /** Optional safe label (never raw prompt!). Sanitized and bounded strictly. */
   rawTitle?: string;
   status: string;
+  idempotencyKey?: string;
 }): SanitizedPushPayload {
   const safeProj = input.projectName
     ? stripTekonSecrets(input.projectName.replace(/\s+/gu, ' ').trim()).slice(0, 32)
@@ -86,6 +90,7 @@ export function buildSanitizedPushPayload(input: {
   // Red Line #6: Default to strict safe template title; never expose raw prompt or secrets!
   const safeTitle = safeProj ? `Tekon · ${safeProj} · ${statusLabel}` : `Tekon · ${statusLabel}`;
   const safeStatus = input.status.replace(/[^a-zA-Z0-9_-]/gu, '').slice(0, 32) || 'updated';
+  const idempotencyKey = input.idempotencyKey?.trim() || undefined;
   return {
     type: input.type,
     projectId: input.projectId,
@@ -94,6 +99,7 @@ export function buildSanitizedPushPayload(input: {
     status: safeStatus,
     urlPath: `/?project=${encodeURIComponent(input.projectId)}&task=${encodeURIComponent(input.runId)}`,
     timestamp: new Date().toISOString(),
+    ...(idempotencyKey ? { idempotencyKey } : {}),
   };
 }
 
@@ -694,24 +700,29 @@ export async function dispatchWebPushNotifications(
     try {
       const targetUrl = assertSafePushEndpointUrl(sub.endpoint);
       const authHeader = buildVapidAuthHeader(vapid, sub.endpoint);
+      // RFC 8030 Topic header: <= 32 URL-safe chars derived deterministically from idempotencyKey when provided
+      const topicToken = input.payload.idempotencyKey
+        ? `tekon-${createHash('sha256').update(input.payload.idempotencyKey).digest('base64url').slice(0, 26)}`
+        : undefined;
       const plaintextJson = JSON.stringify({
         type: input.payload.type,
         title: input.payload.title,
         status: input.payload.status,
         urlPath: input.payload.urlPath,
-        tag: `tekon-${input.payload.runId}`,
+        tag: topicToken ?? `tekon-${input.payload.runId}`,
       });
       const encryptedBody = encryptWebPushAes128Gcm({
         plaintext: plaintextJson,
         subscriberP256dhBase64Url: sub.p256dh,
         subscriberAuthBase64Url: sub.auth,
       });
-      const reqHeaders = {
+      const reqHeaders: Record<string, string> = {
         Authorization: authHeader,
         TTL: '300',
         Urgency: input.payload.type === 'needs_you' ? 'high' : 'normal',
         'Content-Encoding': 'aes128gcm',
         'Content-Type': 'application/octet-stream',
+        ...(topicToken ? { Topic: topicToken } : {}),
       };
       let resp: { status: number; ok: boolean };
       const totalTimeoutMs = Math.max(50, input.timeoutMs ?? 10_000);

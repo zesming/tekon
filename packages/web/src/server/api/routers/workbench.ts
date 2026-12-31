@@ -10,14 +10,37 @@ import {
   resetBuiltInWorkflow,
   saveLinearWorkflow,
   saveRoleConfig,
+  TekonDomainError,
   type WorkbenchPreferences,
   type WorkbenchRuntime,
 } from '@tekon/core';
 
-import { ApiError } from '../errors.js';
+import { ApiError, type ApiErrorCode } from '../errors.js';
+
+function domainHttpStatusToApiCode(status: number): ApiErrorCode {
+  switch (status) {
+    case 400:
+      return 'BAD_REQUEST';
+    case 401:
+      return 'UNAUTHORIZED';
+    case 403:
+      return 'FORBIDDEN';
+    case 404:
+      return 'NOT_FOUND';
+    case 409:
+      return 'CONFLICT';
+    case 422:
+      return 'UNPROCESSABLE_ENTITY';
+    default:
+      return status >= 500 ? 'INTERNAL_ERROR' : 'BAD_REQUEST';
+  }
+}
 
 function mapWorkbenchError(error: unknown): never {
   if (error instanceof ApiError) throw error;
+  if (error instanceof TekonDomainError) {
+    throw new ApiError(domainHttpStatusToApiCode(error.httpStatus), error.message);
+  }
   const msg = error instanceof Error ? error.message : String(error);
   if (
     msg.startsWith('TASK_NOT_FOUND') ||
@@ -65,6 +88,17 @@ function mapWorkbenchError(error: unknown): never {
     msg.startsWith('TASK_NOT_RESUMABLE') ||
     msg.startsWith('TASK_NOT_PAUSABLE') ||
     msg.startsWith('RUN_BUDGET_EXCEEDED') ||
+    msg.startsWith('RUN_QUARANTINED') ||
+    msg.startsWith('PLACEMENT_BLOCKED') ||
+    msg.startsWith('DECISION_VERSION_MISMATCH') ||
+    msg.startsWith('STALE_DECISION_VERSION') ||
+    msg.startsWith('BUDGET_FACT_VERSION_STALE') ||
+    msg.startsWith('PIN_WORKER_IMMUTABLE') ||
+    msg.startsWith('NODE_OWNERSHIP_CONFLICT') ||
+    msg.startsWith('NO_REPROBABLE_PLACEMENT_BLOCKED_NODE') ||
+    msg.startsWith('RETRY_PROMOTED_NODE_REQUIRES_REWORK') ||
+    msg.startsWith('RETRY_FORBIDDEN_POST_COMMIT_CONFLICT') ||
+    msg.startsWith('WORKER_EXECUTION_EXIT_UNVERIFIED') ||
     msg.startsWith('LEGACY_TASK_READONLY')
   ) {
     throw new ApiError('CONFLICT', msg);
@@ -145,6 +179,14 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
         effort?: string;
         isolated?: boolean;
         executionTarget?: 'local' | 'external' | 'human';
+        placement?: {
+          mode: 'local' | 'prefer' | 'pin';
+          workerId?: string;
+          targetOs?: 'darwin' | 'linux' | 'win32';
+          preferredLabels?: string[];
+          queueTtlMs?: number;
+          noProgressTimeoutMs?: number;
+        };
         capabilities?: string[];
         scope?: 'global' | 'project';
         skills?: string[];
@@ -318,11 +360,17 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
           maxParallelFanout?: number;
         } | null;
         expectedDecisionVersion?: number;
+        expectedBudgetFactVersion?: number;
+        acknowledgeUnknownTokens?: boolean;
+        acknowledgeUnknownCost?: boolean;
       }) {
         try {
           return {
             task: await runtime.updateBudget(input.runId, input.budget, {
               expectedDecisionVersion: input.expectedDecisionVersion,
+              expectedBudgetFactVersion: input.expectedBudgetFactVersion,
+              acknowledgeUnknownTokens: input.acknowledgeUnknownTokens,
+              acknowledgeUnknownCost: input.acknowledgeUnknownCost,
             }),
           };
         } catch (err) {
@@ -336,11 +384,18 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
           mapWorkbenchError(err);
         }
       },
-      async resume(input: { runId: string; expectedDecisionVersion?: number }) {
+      async resume(input: {
+        runId: string;
+        expectedDecisionVersion?: number;
+        resumeMode?: 'auto' | 'user_pause' | 'budget' | 'attention' | 'clear_user_pause';
+        nodeId?: string;
+      }) {
         try {
           return {
             task: await runtime.resumeTask(input.runId, {
               expectedDecisionVersion: input.expectedDecisionVersion,
+              resumeMode: input.resumeMode,
+              nodeId: input.nodeId,
             }),
           };
         } catch (err) {

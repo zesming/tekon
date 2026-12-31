@@ -19,6 +19,7 @@ import {
   createWorkbenchRuntime,
   createWorkflowEngine,
   createWriteQueue,
+  computeBudgetNotificationDigest,
   deliverPendingBudgetNotifications,
   extractTokenUsageFromError,
   getRunBudgetSnapshot,
@@ -184,7 +185,7 @@ describe('Run-level 5-dimension hard budget fuse', () => {
       }
 
       // Reset to running for bounded reservation check
-      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_b1'`).run();
+      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_b1'`).run();
 
       // 2a. Model-less call declaring maxCallCostUsd MUST be rejected under maxCostUsd!
       const noModel = reserveRunBudgetSlot(db, {
@@ -198,7 +199,7 @@ describe('Run-level 5-dimension hard budget fuse', () => {
       if (!noModel.allowed) {
         expect(noModel.trip.reason).toBe('PRICING_OR_USAGE_UNKNOWN');
       }
-      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_b1'`).run();
+      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_b1'`).run();
 
       // 2b. Pure reassignment under maxTokens/maxCostUsd MUST NOT false-trip UNBOUNDED_CALL_FOR_HARD_BUDGET!
       const pureReassign = reserveRunBudgetSlot(db, {
@@ -290,7 +291,7 @@ describe('Run-level 5-dimension hard budget fuse', () => {
       expect(replay.usage.tokens).toBe(300);
 
       // Clear the earlier b2 trip so distinct invocationId `inv_b` can reserve & settle independently!
-      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_b1'`).run();
+      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_b1'`).run();
       const bInvB = reserveRunBudgetSlot(db, {
         runId: 'run_b1',
         kind: 'worker_job',
@@ -321,7 +322,7 @@ describe('Run-level 5-dimension hard budget fuse', () => {
 
       // 4. Unknown pricing fail-closed under maxCostUsd even at 0 tokens (with bound worker reservation)!
       setRunBudgetLimits(db, 'run_b1', { maxTokens: 1000 });
-      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_b1'`).run();
+      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_b1'`).run();
       const bUnknownZero = reserveRunBudgetSlot(db, {
         runId: 'run_b1',
         reservationId: 'wres:wjob_1:a1:inv_unknown_zero',
@@ -339,7 +340,7 @@ describe('Run-level 5-dimension hard budget fuse', () => {
       expect(bUnknownZero.allowed, JSON.stringify(bUnknownZero)).toBe(true);
       setRunBudgetLimits(db, 'run_b1', { maxTokens: 1000, maxCostUsd: 1.0 });
       // Reset back to running to verify `settleRunBudgetEvent` itself trips on 0-token unknown pricing
-      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_b1'`).run();
+      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_b1'`).run();
       const sUnknownZero = settleRunBudgetEvent(db, {
         runId: 'run_b1',
         idempotencyKey: 'worker_job:wjob_1:1:inv_unknown_zero',
@@ -359,7 +360,7 @@ describe('Run-level 5-dimension hard budget fuse', () => {
       //     Fresh event for attempt 1 carrying attempt 2's reservationId MUST THROW BUDGET_RESERVATION_MISMATCH
       //     (neither recording the mismatched event nor deleting attempt 2's reservation!)
       setRunBudgetLimits(db, 'run_b1', { maxTokens: 5000, maxCostUsd: 5.0 });
-      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_b1'`).run();
+      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_b1'`).run();
       const activeRes = reserveRunBudgetSlot(db, {
         runId: 'run_b1',
         reservationId: 'wres:wjob_1:a2:inv1',
@@ -507,15 +508,27 @@ describe('Run-level 5-dimension hard budget fuse', () => {
         }
       ).cnt;
       expect(auditCount).toBeGreaterThanOrEqual(1);
-      // Cannot resume from unknown consumption trip without explicit operator budget update!
+      // Cannot resume from unknown consumption trip without EXPLICIT per-dimension operator acknowledgment!
       expect(canResumeBudgetPausedRun(db, 'run_b1').ok).toBe(false);
-      // Explicit operator budget adjustment acknowledges unknown consumption!
-      setRunBudgetLimits(db, 'run_b1', { maxTokens: 10000, maxCostUsd: 10.0 });
+      // Plain budget update without explicit acknowledgeUnknownTokens/Cost MUST NOT silently acknowledge!
+      const snapBeforeAck1 = setRunBudgetLimits(db, 'run_b1', { maxTokens: 10000, maxCostUsd: 10.0 });
+      expect(canResumeBudgetPausedRun(db, 'run_b1').ok).toBe(false);
+      // Explicit per-dimension acknowledgment requires expectedBudgetFactVersion and unblocks resume!
+      setRunBudgetLimits(
+        db,
+        'run_b1',
+        { maxTokens: 10000, maxCostUsd: 10.0 },
+        {
+          acknowledgeUnknownTokens: true,
+          acknowledgeUnknownCost: true,
+          expectedBudgetFactVersion: snapBeforeAck1.budgetFactVersion,
+        },
+      );
       expect(canResumeBudgetPausedRun(db, 'run_b1').ok).toBe(true);
 
       // 5. Missing usage fail-closed under maxTokens!
       setRunBudgetLimits(db, 'run_b1', { maxTokens: 5000 });
-      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_b1'`).run();
+      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_b1'`).run();
       const bMissingUsage = reserveRunBudgetSlot(db, {
         runId: 'run_b1',
         reservationId: 'wres:wjob_2:a1:inv_no_usage',
@@ -543,7 +556,7 @@ describe('Run-level 5-dimension hard budget fuse', () => {
       expect(sMissingUsage.trip?.reason).toBe('USAGE_UNKNOWN');
 
       // 6. Remote interrupt conservative settlement trips budget_exceeded and clears fanout reservation!
-      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_b1'`).run();
+      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_b1'`).run();
       const bRemote = reserveRunBudgetSlot(db, {
         runId: 'run_b1',
         reservationId: 'wres:wjob_9:a1',
@@ -653,7 +666,7 @@ describe('Run-level 5-dimension hard budget fuse', () => {
       expect(!mockEmpty.allowed && mockEmpty.trip.reason).toBe('PRICING_OR_USAGE_UNKNOWN');
 
       // Reset trip and verify unknown model on mock driver is also rejected
-      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_b1'`).run();
+      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_b1'`).run();
       const mockUnknown = reserveRunBudgetSlot(db, {
         runId: 'run_b1',
         kind: 'local_invocation',
@@ -667,7 +680,7 @@ describe('Run-level 5-dimension hard budget fuse', () => {
       expect(mockUnknown.allowed).toBe(false);
 
       // Paid reservation (codex/gpt-5) MUST NOT allow settlement spoofing driver='mock' / model='mock-default'!
-      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null where id = 'run_b1'`).run();
+      db.prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_trip_json = null, budget_stop_active = 0 where id = 'run_b1'`).run();
       const paidRes = reserveRunBudgetSlot(db, {
         runId: 'run_b1',
         reservationId: 'res_paid_1',
@@ -1128,8 +1141,19 @@ describe('Run-level 5-dimension hard budget fuse', () => {
         expect(snap2.trip?.dimension).toBe('maxTokens');
         expect(snap2.trip?.reason).toBe('USAGE_UNKNOWN');
         expect(canResumeBudgetPausedRun(dbRev, 'run_b1').ok).toBe(false);
-        // Explicitly updating maxTokens again after the maxTokens trip acknowledges unknownTokensCount
-        const snap3 = setRunBudgetLimits(dbRev, 'run_b1', { maxTokens: 2000 });
+        // Plain update without explicit acknowledgeUnknownTokens MUST NOT silently acknowledge!
+        const snapBeforeAck = setRunBudgetLimits(dbRev, 'run_b1', { maxTokens: 2000 });
+        expect(canResumeBudgetPausedRun(dbRev, 'run_b1').ok).toBe(false);
+        // Explicitly acknowledging unknown tokens requires expectedBudgetFactVersion and enables resume!
+        const snap3 = setRunBudgetLimits(
+          dbRev,
+          'run_b1',
+          { maxTokens: 2000 },
+          {
+            acknowledgeUnknownTokens: true,
+            expectedBudgetFactVersion: snapBeforeAck.budgetFactVersion,
+          },
+        );
         expect(snap3.trip).toBeTruthy();
         expect(canResumeBudgetPausedRun(dbRev, 'run_b1').ok).toBe(true);
       } finally {
@@ -1715,14 +1739,57 @@ describe('Run-level 5-dimension hard budget fuse', () => {
           // R4-21 (21-B): Multi-item notification claim with slow item A (>5s lease) + concurrent 2nd claimer
           // MUST renew item A and deliver item B EXACTLY ONCE (zero duplicate B side-effects)!
           const nowMulti = new Date().toISOString();
+          const tripA = {
+            dimension: 'maxAttempts' as const,
+            reason: 'RUN_BUDGET_ATTEMPTS_EXCEEDED',
+            limit: 1,
+            current: 1,
+            projected: 2,
+            trippedAt: nowMulti,
+          };
+          const tripB = {
+            dimension: 'maxAttempts' as const,
+            reason: 'RUN_BUDGET_ATTEMPTS_EXCEEDED',
+            limit: 2,
+            current: 2,
+            projected: 3,
+            trippedAt: nowMulti,
+          };
+          const digestA = computeBudgetNotificationDigest({
+            notificationId: 'notif_multi_a',
+            runId: 'run_b1',
+            decisionVersion: 10,
+            trip: tripA,
+            sourceKind: 'reserve_reject',
+            sourceId: null,
+          });
+          const digestB = computeBudgetNotificationDigest({
+            notificationId: 'notif_multi_b',
+            runId: 'run_b1',
+            decisionVersion: 11,
+            trip: tripB,
+            sourceKind: 'reserve_reject',
+            sourceId: null,
+          });
           lDb.prepare(`delete from run_budget_notifications`).run();
           lDb
             .prepare(
-              `insert into run_budget_notifications (id, run_id, decision_version, trip_json, created_at, updated_at)
-               values ('notif_multi_a', 'run_b1', 10, '{}', ?, ?),
-                      ('notif_multi_b', 'run_b1', 11, '{}', ?, ?)`,
+              `insert into run_budget_notifications (
+                 id, run_id, decision_version, trip_json, source_kind, source_id, fact_digest_sha256, created_at, updated_at
+               ) values
+                 ('notif_multi_a', 'run_b1', 10, ?, 'reserve_reject', null, ?, ?, ?),
+                 ('notif_multi_b', 'run_b1', 11, ?, 'reserve_reject', null, ?, ?, ?)`,
             )
-            .run(nowMulti, nowMulti, nowMulti, nowMulti);
+            .run(
+              JSON.stringify(tripA),
+              digestA,
+              nowMulti,
+              nowMulti,
+              JSON.stringify(tripB),
+              digestB,
+              nowMulti,
+              nowMulti,
+            );
           const deliveredLog: string[] = [];
           const claimer1P = deliverPendingBudgetNotifications(lDb, {
             runId: 'run_b1',
@@ -2197,7 +2264,8 @@ describe('Run-level 5-dimension hard budget fuse', () => {
           const notifRows21b = dbR13
             .prepare('select id from run_budget_notifications where run_id = ? order by id asc')
             .all('run_r13_2') as Array<{ id: string }>;
-          expect(notifRows21b.map((r) => r.id)).toEqual(['budget_trip:run_r13_2:v1']);
+          expect(notifRows21b).toHaveLength(1);
+          expect(notifRows21b[0]!.id).toMatch(/^budget_trip_[0-9a-f-]+$/u);
           const decVer21b = (
             dbR13.prepare('select decision_version from workflow_instances where id = ?').get('run_r13_2') as {
               decision_version: number;
@@ -2281,7 +2349,8 @@ describe('Run-level 5-dimension hard budget fuse', () => {
           const notifsNullP = dbR13
             .prepare('select id from run_budget_notifications where run_id = ?')
             .all('run_r14_null_pause') as Array<{ id: string }>;
-          expect(notifsNullP.map((n) => n.id)).toEqual(['budget_trip:run_r14_null_pause:v1']);
+          expect(notifsNullP).toHaveLength(1);
+          expect(notifsNullP[0]!.id).toMatch(/^budget_trip_[0-9a-f-]+$/u);
           expect(canResumeBudgetPausedRun(dbR13, 'run_r14_null_pause').ok).toBe(false);
           expect(
             reserveRunBudgetSlot(dbR13, {

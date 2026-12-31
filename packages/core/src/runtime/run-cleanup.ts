@@ -28,7 +28,7 @@ export interface RunCleanupReport {
 
 export class RunCleanupError extends Error {
   constructor(
-    readonly code: 'RUN_NOT_FOUND' | 'RUN_NOT_TERMINAL' | 'RUN_HAS_ACTIVE_JOB',
+    readonly code: 'RUN_NOT_FOUND' | 'RUN_NOT_TERMINAL' | 'RUN_HAS_ACTIVE_JOB' | 'RUN_QUARANTINED',
     message: string,
   ) {
     super(message);
@@ -68,9 +68,15 @@ export function createRunCleanup(deps: {
 
   function assertCleanable(runId: string): string {
     const run = deps.db
-      .prepare('select status from workflow_instances where id = ?')
-      .get(runId) as { status: string } | undefined;
+      .prepare('select status, quarantine_reason from workflow_instances where id = ?')
+      .get(runId) as { status: string; quarantine_reason: string | null } | undefined;
     if (!run) throw new RunCleanupError('RUN_NOT_FOUND', `找不到运行 ${runId}`);
+    if (run.quarantine_reason) {
+      throw new RunCleanupError(
+        'RUN_QUARANTINED',
+        `运行 ${runId} 已处于隔离取证保护状态 (${run.quarantine_reason})，禁止自动清理。`,
+      );
+    }
     if (!(CLEANABLE_RUN_STATUSES as readonly string[]).includes(run.status)) {
       throw new RunCleanupError(
         'RUN_NOT_TERMINAL',
@@ -99,11 +105,19 @@ export function createRunCleanup(deps: {
     const leases = (await deps.repositories.listWorktreeLeases(runId))
       .filter((lease) => isLeaseOfRepo(lease, repoPath));
     const existing = new Set(await deps.worktreeManager.listRunBranches(runId, repoPath));
+    // Include proven remote generation branches recorded on nodes (`tekon-gen/<runId>/*`, closes B-MF-25!)
+    const nodeBranchRows = deps.db
+      .prepare('select branch_name from nodes where run_id = ? and branch_name is not null')
+      .all(runId) as Array<{ branch_name: string }>;
+    const candidateBranches = new Set<string>([
+      ...leases.map((lease) => lease.branchName),
+      ...nodeBranchRows.map((r) => r.branch_name),
+    ]);
     return {
       runId,
       status,
       worktrees: leases.filter((lease) => !lease.releasedAt).map((lease) => lease.worktreePath),
-      branches: [...new Set(leases.map((lease) => lease.branchName))]
+      branches: [...candidateBranches]
         .filter((name) => existing.has(name))
         .sort(),
     };
@@ -113,11 +127,16 @@ export function createRunCleanup(deps: {
     async plan(runId) {
       if (runId) return [await candidate(runId, assertCleanable(runId))];
       const placeholders = CLEANABLE_RUN_STATUSES.map(() => '?').join(', ');
+      // Include BOTH local-lease runs AND full-remote runs that recorded node branches (closes B-MF-25!)
       const runs = deps.db
         .prepare(
           `select distinct w.id, w.status from workflow_instances w
-           join worktree_leases l on l.run_id = w.id
            where w.status in (${placeholders})
+             and w.quarantine_reason is null
+             and (
+               exists (select 1 from worktree_leases l where l.run_id = w.id)
+               or exists (select 1 from nodes n where n.run_id = w.id and n.branch_name is not null)
+             )
            order by w.created_at, w.id`,
         )
         .all(...CLEANABLE_RUN_STATUSES) as Array<{ id: string; status: string }>;

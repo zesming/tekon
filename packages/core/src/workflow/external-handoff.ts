@@ -2112,13 +2112,30 @@ export function assertHandoffOfferEligibleInTx(
 
 export function acquireRemoteWritebackLock(
   db: TekonDatabase,
-  input: AcquireRemoteWritebackLockInput,
+  input: AcquireRemoteWritebackLockInput & {
+    expectedRunExecutionEpoch?: number | null;
+    managedBy?: 'manual' | 'engine';
+  },
 ): { locked: true; externalTaskId: string | null } {
   const tx = db.transaction(() => {
     const nowIso = input.nowIso ?? new Date().toISOString();
     const run = db
-      .prepare('select id, status from workflow_instances where id = ?')
-      .get(input.runId) as { id: string; status: string } | undefined;
+      .prepare(
+        `select id, status, user_pause_active, budget_stop_active, quarantine_reason,
+                merge_conflict_json, coalesce(run_execution_epoch, 1) as run_execution_epoch
+         from workflow_instances where id = ?`,
+      )
+      .get(input.runId) as
+      | {
+          id: string;
+          status: string;
+          user_pause_active: number | null;
+          budget_stop_active: number | null;
+          quarantine_reason: string | null;
+          merge_conflict_json: string | null;
+          run_execution_epoch: number;
+        }
+      | undefined;
     if (!run) {
       throw new Error(`TASK_NOT_FOUND: 找不到项目运行 '${input.runId}'。`);
     }
@@ -2127,7 +2144,8 @@ export function acquireRemoteWritebackLock(
     }
     const node = db
       .prepare(
-        `select id, workspace, attempt_generation, pending_writeback_job_id
+        `select id, workspace, attempt_generation, pending_writeback_job_id,
+                active_owner_kind, active_worker_job_id
          from nodes where id = ? and run_id = ?`,
       )
       .get(input.nodeId, input.runId) as
@@ -2136,10 +2154,52 @@ export function acquireRemoteWritebackLock(
           workspace: string;
           attempt_generation: number;
           pending_writeback_job_id: string | null;
+          active_owner_kind: string | null;
+          active_worker_job_id: string | null;
         }
       | undefined;
     if (!node) {
       throw new Error(`NODE_NOT_FOUND: 找不到节点 '${input.nodeId}'。`);
+    }
+    // Distinguish first-time writeback lock acquisition from idempotent recovery of an already-acquired lock (closes B-MF-31 / C-MF-20!)
+    const isFirstTimeAcquisition = node.pending_writeback_job_id !== input.jobId;
+    if (isFirstTimeAcquisition) {
+      if (run.quarantine_reason !== null) {
+        throw new Error(
+          `WRITEBACK_RUN_QUARANTINED: 运行 '${input.runId}' 处于取证隔离状态 (${run.quarantine_reason})，拒绝开启新回写。`,
+        );
+      }
+      if (Number(run.user_pause_active ?? 0) === 1) {
+        throw new Error(
+          `WRITEBACK_RUN_PAUSED: 运行 '${input.runId}' 处于人工暂停状态，拒绝开启新回写。`,
+        );
+      }
+      if (Number(run.budget_stop_active ?? 0) === 1) {
+        throw new Error(
+          `WRITEBACK_BUDGET_STOPPED: 运行 '${input.runId}' 处于预算停机状态，拒绝开启新回写。`,
+        );
+      }
+      if (run.merge_conflict_json !== null) {
+        throw new Error(
+          `WRITEBACK_MERGE_CONFLICT_PENDING: 运行 '${input.runId}' 存在未决的合并冲突意图，拒绝开启新回写。`,
+        );
+      }
+      if (
+        input.expectedRunExecutionEpoch != null &&
+        Number(run.run_execution_epoch) !== input.expectedRunExecutionEpoch
+      ) {
+        throw new Error(
+          `WRITEBACK_EPOCH_STALE: 回写执行代次 (${input.expectedRunExecutionEpoch}) 与项目当前 epoch (${run.run_execution_epoch}) 不一致，拒绝开启新回写。`,
+        );
+      }
+      if (
+        input.managedBy === 'engine' &&
+        (node.active_owner_kind !== 'remote_engine' || node.active_worker_job_id !== input.jobId)
+      ) {
+        throw new Error(
+          `WRITEBACK_OWNERSHIP_STALE: 引擎任务 '${input.jobId}' 不再持有节点 '${input.nodeId}' 所有权，拒绝开启新回写。`,
+        );
+      }
     }
     if (node.workspace === 'none') {
       throw new Error(`WRITEBACK_READONLY_FORBIDDEN: 只读节点 '${input.nodeId}' 禁止代码回写。`);

@@ -36,10 +36,12 @@ import {
   type AuditLogger,
   type HubSettings,
   type ModelCircuitBreaker,
+  type PlacementHubBridge,
   type ProviderAdapterResolver,
   type ProviderPreflight,
   type RunPlan,
   type SubprocessRegistry,
+  type TekonDatabase,
   type TekonRepositories,
   type WorkflowEngine,
 } from '@tekon/core';
@@ -167,6 +169,7 @@ export async function createApiCaller(
     workbenchResolver?: ProviderAdapterResolver;
     circuitBreaker?: ModelCircuitBreaker;
     getHubSettings?: () => HubSettings;
+    placementHubBridgeFactory?: (db: TekonDatabase) => PlacementHubBridge | null;
     userHome?: string;
     /** When true, opens `.tekon/tekon.sqlite` with `fileMustExist: true` (no O_CREAT) to forbid empty DB creation. */
     fileMustExist?: boolean;
@@ -382,6 +385,7 @@ export async function createApiCaller(
   const workbenchWorktreeManager = createWorktreeManager({
     repositories: dualRepositories,
     gateway: workbenchGateway,
+    db,
   });
   const workbenchResolver =
     input.workbenchResolver ??
@@ -403,6 +407,7 @@ export async function createApiCaller(
     worktreeManager: workbenchWorktreeManager,
     circuitBreaker: input.circuitBreaker,
     getHubSettings: input.getHubSettings,
+    placementHubBridge: input.placementHubBridgeFactory?.(db) ?? undefined,
     legacyController: {
       async pauseRun(runId) {
         const res = await sessionService.requestPause({ runId });
@@ -466,6 +471,12 @@ export async function createApiCaller(
     bus,
     db,
     projectRoot: projectContext.projectRoot,
+    async notifyWorkerJobEvent(runId: string) {
+      await workbenchRuntime.notifyWorkerJobEvent(runId);
+    },
+    async reconcileRemoteWorkerJobs(runId: string) {
+      await workbenchRuntime.reconcileRemoteWorkerJobs(runId);
+    },
     async close() {
       // Stop admitting automation work, detach listeners, clear timers, and
       // wait for callbacks that had already crossed the listener boundary.

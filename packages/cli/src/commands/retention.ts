@@ -1,8 +1,8 @@
 import { parseArgs } from 'node:util';
 
 import {
-  applyRetentionPolicy,
-  evaluateRetentionPlan,
+  applyRetentionPolicyWithLock,
+  evaluateRetentionPlanWithLock,
   migrateDatabase,
 } from '@tekon/core';
 
@@ -31,7 +31,7 @@ export async function commandRetention(argv: string[], io: CliIO): Promise<numbe
     const db = openProjectDb(repoPath);
     migrateDatabase(db);
     try {
-      const plan = evaluateRetentionPlan(db, repoPath, {
+      const plan = await evaluateRetentionPlanWithLock(db, repoPath, {
         maxAgeDays: Number(args.values.days),
         keepMinRuns: Number(args.values.keep),
       });
@@ -65,7 +65,7 @@ export async function commandRetention(argv: string[], io: CliIO): Promise<numbe
     const db = openProjectDb(repoPath);
     migrateDatabase(db);
     try {
-      const result = applyRetentionPolicy(db, repoPath, {
+      const result = await applyRetentionPolicyWithLock(db, repoPath, {
         policy: {
           maxAgeDays: Number(args.values.days),
           keepMinRuns: Number(args.values.keep),

@@ -10,7 +10,7 @@ import {
 } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 
-import type { TekonDatabase } from '../db/connection.js';
+import { withProjectLifecycleLock, type TekonDatabase } from '../db/connection.js';
 import { appendAuditEventTxn } from '../audit/logger.js';
 
 export interface RetentionPolicyConfig {
@@ -40,7 +40,8 @@ export interface RetentionProtectedRun {
     | 'human_touched_worktree'
     | 'pending_external_handoff'
     | 'already_purged'
-    | 'artifacts_missing';
+    | 'artifacts_missing'
+    | 'quarantined_forensic_hold';
 }
 
 export interface RetentionPlan {
@@ -266,9 +267,9 @@ export function evaluateRetentionPlan(
   const snapshot = db.transaction(() => {
     const rows = db
       .prepare(
-        `select id, status, updated_at from workflow_instances order by updated_at desc, id desc`,
+        `select id, status, updated_at, quarantine_reason from workflow_instances order by updated_at desc, id desc`,
       )
-      .all() as Array<{ id: string; status: string; updated_at: string }>;
+      .all() as Array<{ id: string; status: string; updated_at: string; quarantine_reason: string | null }>;
 
     const activeLeaseRuns = new Set(
       (
@@ -311,6 +312,10 @@ export function evaluateRetentionPlan(
   let terminalRank = 0;
 
   for (const row of snapshot.rows) {
+    if (row.quarantine_reason) {
+      protectedRuns.push({ runId: row.id, status: row.status, reason: 'quarantined_forensic_hold' });
+      continue;
+    }
     if (!TERMINAL_STATUSES.has(row.status)) {
       protectedRuns.push({ runId: row.id, status: row.status, reason: 'non_terminal' });
       continue;
@@ -377,6 +382,17 @@ function isRunEligibleUnderPolicy(
   policy: RetentionPolicyConfig,
   nowMs: number,
 ): boolean {
+  // Never purge or finish purging a forensically quarantined run (closes B-MF-25!)
+  try {
+    const qRow = db
+      .prepare('select quarantine_reason from workflow_instances where id = ?')
+      .get(runId) as { quarantine_reason: string | null } | undefined;
+    if (qRow?.quarantine_reason) {
+      return false;
+    }
+  } catch {
+    // older schema without quarantine_reason column
+  }
   const rows = db
     .prepare(
       `select id, status, updated_at from workflow_instances order by updated_at desc, id desc`,
@@ -450,6 +466,13 @@ function recoverInterruptedPurgesLocked(
     .all() as Array<{ run_id: string; quarantine_path: string | null; reclaimed_bytes: number }>;
 
   for (const r of pendingRmRows) {
+    // Re-check forensic quarantine BEFORE physical rmSync so a run quarantined mid-purge is NEVER destroyed! (Closes B-MF-25!)
+    const wfQuar = db
+      .prepare('select quarantine_reason from workflow_instances where id = ?')
+      .get(r.run_id) as { quarantine_reason: string | null } | undefined;
+    if (wfQuar?.quarantine_reason) {
+      continue;
+    }
     const check = inspectDirInsideRoot(quarantineRoot, r.quarantine_path);
     if (check.state === 'unsafe') {
       throw new Error(
@@ -732,4 +755,29 @@ export function applyRetentionPolicy(
   } finally {
     releaseLock();
   }
+}
+
+export async function evaluateRetentionPlanWithLock(
+  db: TekonDatabase,
+  repoPath: string,
+  policyInput: Partial<RetentionPolicyConfig> = {},
+  nowMs = Date.now(),
+): Promise<RetentionPlan> {
+  return withProjectLifecycleLock(repoPath, async () =>
+    evaluateRetentionPlan(db, repoPath, policyInput, nowMs),
+  );
+}
+
+export async function applyRetentionPolicyWithLock(
+  db: TekonDatabase,
+  repoPath: string,
+  options: {
+    policy?: Partial<RetentionPolicyConfig>;
+    apply?: boolean;
+    nowMs?: number;
+  } = {},
+): Promise<RetentionApplyResult> {
+  return withProjectLifecycleLock(repoPath, async () =>
+    applyRetentionPolicy(db, repoPath, options),
+  );
 }

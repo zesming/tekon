@@ -117,6 +117,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
       hasGui: true,
       computerUse: true,
       labels: ['ios-sim'],
+      protocolFeatures: ['writeback_v1', 'progress_v1', 'wip_v1', 'execution_token_v1'],
     };
     const creds = await enrollWorkerWithHub({
       hubUrl: server.url,
@@ -340,7 +341,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
       hasGui: true,
       computerUse: true,
       labels: ['ios'],
-      protocolFeatures: ['writeback_v1', 'progress_v1', 'wip_v1'],
+      protocolFeatures: ['writeback_v1', 'progress_v1', 'wip_v1', 'execution_token_v1'],
     };
     const creds = await enrollWorkerWithHub({
       hubUrl: server.url,
@@ -630,7 +631,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
       userHome: hubHome,
     })!;
     expect(nbClaim.jobId).toBe(noBundleEnq.body.result!.job.id);
-    startWorkerJobLease(server.hub.hubDb, {
+    const startedNb = startWorkerJobLease(server.hub.hubDb, {
       jobId: nbClaim.jobId,
       workerId: creds.workerId,
       principalId: workerRow.principal_id,
@@ -649,6 +650,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
         jobId: nbClaim.jobId,
         workerId: creds.workerId,
         leaseId: nbClaim.envelope.leaseId,
+        executionToken: startedNb.activeExecutionToken,
         status: 'failed',
         errorMessage: 'failed with forged artifact ref',
         result: { artifactIds: ['wart_forged_cross_job'] },
@@ -663,6 +665,7 @@ describe('M2 Hardened Worker Mesh HTTP Transport, Outbound Daemon & L2 Tool Sync
         jobId: nbClaim.jobId,
         workerId: creds.workerId,
         leaseId: nbClaim.envelope.leaseId,
+        executionToken: startedNb.activeExecutionToken,
         status: 'failed',
         errorMessage: 'cleanup',
       }),

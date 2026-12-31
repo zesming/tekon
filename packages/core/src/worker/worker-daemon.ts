@@ -61,7 +61,12 @@ import {
 } from './worker-policy.js';
 import type { WorkerCapabilities, WorkerExecutorAuthState } from './worker-registry.js';
 
-export const WORKER_PROTOCOL_FEATURES = ['writeback_v1', 'progress_v1', 'wip_v1'] as const;
+export const WORKER_PROTOCOL_FEATURES = [
+  'writeback_v1',
+  'progress_v1',
+  'wip_v1',
+  'execution_token_v1',
+] as const;
 export const DEFAULT_FAILURE_RETENTION_TTL_MS = 24 * 60 * 60 * 1000;
 const WIP_UPLOAD_TIMEOUT_MS = 15_000;
 
@@ -101,8 +106,8 @@ export interface WorkerJobExecutionInput {
 }
 
 export interface WorkerJobUsageReport {
-  inputTokens: number;
-  outputTokens: number;
+  inputTokens?: number;
+  outputTokens?: number;
   cachedTokens?: number;
   cacheWriteTokens?: number;
   costUsd?: number | null;
@@ -1474,19 +1479,39 @@ export function createProductionWorkerExecutor(options: {
         },
       });
 
-      const hasKnownUsage =
+      const hasValidTokens =
         result.tokenUsage != null &&
         typeof result.tokenUsage.inputTokens === 'number' &&
         Number.isFinite(result.tokenUsage.inputTokens) &&
+        result.tokenUsage.inputTokens >= 0 &&
         typeof result.tokenUsage.outputTokens === 'number' &&
-        Number.isFinite(result.tokenUsage.outputTokens);
+        Number.isFinite(result.tokenUsage.outputTokens) &&
+        result.tokenUsage.outputTokens >= 0;
+      const hasValidCostUsd =
+        result.tokenUsage != null &&
+        typeof result.tokenUsage.costUsd === 'number' &&
+        Number.isFinite(result.tokenUsage.costUsd) &&
+        result.tokenUsage.costUsd >= 0;
+      const hasKnownUsage = hasValidTokens || hasValidCostUsd;
       const usage: WorkerJobUsageReport | undefined = hasKnownUsage
         ? {
-            inputTokens: result.tokenUsage!.inputTokens!,
-            outputTokens: result.tokenUsage!.outputTokens!,
-            cachedTokens: result.tokenUsage!.cachedInputTokens,
-            cacheWriteTokens: result.tokenUsage!.cacheWriteTokens,
-            costUsd: result.tokenUsage!.costUsd ?? null,
+            ...(hasValidTokens
+              ? {
+                  inputTokens: result.tokenUsage!.inputTokens!,
+                  outputTokens: result.tokenUsage!.outputTokens!,
+                  ...(result.tokenUsage!.cachedInputTokens !== undefined
+                    ? { cachedTokens: result.tokenUsage!.cachedInputTokens }
+                    : {}),
+                  ...(result.tokenUsage!.cacheWriteTokens !== undefined
+                    ? { cacheWriteTokens: result.tokenUsage!.cacheWriteTokens }
+                    : {}),
+                }
+              : {}),
+            ...(hasValidCostUsd
+              ? { costUsd: result.tokenUsage!.costUsd! }
+              : hasValidTokens
+                ? { costUsd: result.tokenUsage!.costUsd ?? null }
+                : {}),
             driver,
             model: typeof job.payload.model === 'string' ? job.payload.model : undefined,
           }
@@ -1626,6 +1651,7 @@ export class TekonWorkerDaemon {
   private activePollAbortControllers = new Set<AbortController>();
   private activeAbortControllers = new Set<AbortController>();
   private consumedLeases = new Set<string>();
+  private readonly hasCustomExecutor: boolean;
 
   constructor(options: TekonWorkerDaemonOptions) {
     this.creds = options.credentials;
@@ -1666,6 +1692,7 @@ export class TekonWorkerDaemon {
     this.keepAlive = options.keepAlive ?? false;
     this.doFetch = options.fetchFn ?? fetch;
     this.onLog = options.onLog ?? (() => undefined);
+    this.hasCustomExecutor = typeof options.executeJob === 'function';
     this.executeJobFn =
       options.executeJob ??
       createProductionWorkerExecutor({
@@ -1705,11 +1732,239 @@ export class TekonWorkerDaemon {
     }
   }
 
+  private pendingStopAckDir(): string {
+    return join(resolveTekonHome(this.userHome), 'worker', 'pending-stop-acks');
+  }
+
+  private persistPendingStopAck(record: {
+    hubBaseUrl?: string;
+    workerId?: string;
+    jobId: string;
+    attempt: number;
+    leaseId: string;
+    stopGeneration: number | null;
+    executionToken?: string;
+    physicalExitVerified: boolean;
+    usage?: WorkerJobUsageReport;
+    usageUnverifiable?: boolean;
+    permanentError?: string;
+  }): void {
+    const dir = this.pendingStopAckDir();
+    ensurePrivateDir(dir);
+    const safeName = `${record.jobId.replace(/[^a-zA-Z0-9._-]/gu, '_')}-a${record.attempt}.json`;
+    const target = join(dir, safeName);
+    const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+    const payload = {
+      ...record,
+      hubBaseUrl: record.hubBaseUrl ?? this.hubBaseUrl,
+      workerId: record.workerId ?? this.creds.workerId,
+      persistedAt: new Date().toISOString(),
+    };
+    writeFileSync(tmp, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
+    ensurePrivateFileMode(tmp);
+    renameSync(tmp, target);
+  }
+
+  private removePendingStopAck(jobId: string, attempt: number): void {
+    try {
+      const safeName = `${jobId.replace(/[^a-zA-Z0-9._-]/gu, '_')}-a${attempt}.json`;
+      unlinkSync(join(this.pendingStopAckDir(), safeName));
+    } catch {
+      // ignore if absent
+    }
+  }
+
+  private async deliverStopAckWithRetry(input: {
+    jobId: string;
+    attempt: number;
+    leaseId: string;
+    stopGeneration: number | null;
+    executionToken?: string;
+    physicalExitVerified: boolean;
+    usage?: WorkerJobUsageReport;
+    usageUnverifiable?: boolean;
+    maxAttempts?: number;
+  }): Promise<boolean> {
+    // Persist pending stop-ack BEFORE first network send so mid-send crashes never lose the proof!
+    try {
+      this.persistPendingStopAck(input);
+    } catch (persistErr) {
+      this.onLog(
+        `[worker] failed to persist pending stop-ack for ${input.jobId}#${input.attempt}: ${persistErr instanceof Error ? persistErr.message : String(persistErr)}`,
+      );
+    }
+
+    let stopGen = input.stopGeneration;
+    if (stopGen === null) {
+      try {
+        let stResp = await this.doFetch(`${this.hubBaseUrl}/api/worker/job/stop-status`, {
+          method: 'POST',
+          redirect: 'error',
+          headers: this.headers(),
+          signal: AbortSignal.timeout(10_000),
+          body: JSON.stringify({
+            jobId: input.jobId,
+            workerId: this.creds.workerId,
+            leaseId: input.leaseId,
+            attempt: input.attempt,
+          }),
+        });
+        if (stResp.status === 405) {
+          stResp = await this.doFetch(
+            `${this.hubBaseUrl}/api/worker/job/stop-status?jobId=${encodeURIComponent(input.jobId)}&workerId=${encodeURIComponent(this.creds.workerId)}&leaseId=${encodeURIComponent(input.leaseId)}&attempt=${encodeURIComponent(String(input.attempt))}`,
+            {
+              method: 'GET',
+              redirect: 'error',
+              headers: this.headers(),
+              signal: AbortSignal.timeout(10_000),
+            },
+          );
+        }
+        if (stResp.ok) {
+          const stBody = (await stResp.json().catch(() => ({}))) as {
+            found?: boolean;
+            stopRequested?: boolean;
+            stopGeneration?: number | null;
+          };
+          if (stBody.found === false || stBody.stopRequested === false) {
+            this.removePendingStopAck(input.jobId, input.attempt);
+            return true;
+          }
+          if (
+            stBody.stopRequested &&
+            typeof stBody.stopGeneration === 'number' &&
+            Number.isInteger(stBody.stopGeneration)
+          ) {
+            stopGen = stBody.stopGeneration;
+          }
+        }
+      } catch {
+        // Transient network/timeout error -> persisted file replays on next tick/startup
+      }
+    }
+    if (stopGen === null) {
+      return false;
+    }
+
+    const tries = input.maxAttempts ?? 4;
+    for (let ackTry = 0; ackTry < tries; ackTry += 1) {
+      try {
+        const ackResp = await this.doFetch(`${this.hubBaseUrl}/api/worker/job/stop-ack`, {
+          method: 'POST',
+          redirect: 'error',
+          headers: this.headers(),
+          signal: AbortSignal.timeout(10_000),
+          body: JSON.stringify({
+            jobId: input.jobId,
+            attempt: input.attempt,
+            workerId: this.creds.workerId,
+            leaseId: input.leaseId,
+            stopGeneration: stopGen,
+            ...(input.executionToken ? { executionToken: input.executionToken } : {}),
+            physicalExitVerified: input.physicalExitVerified,
+            ...(input.usage ? { usage: input.usage } : { usageUnverifiable: true }),
+          }),
+        });
+        if (ackResp.ok) {
+          const ackBody = (await ackResp.json().catch(() => ({}))) as {
+            ok?: boolean;
+            stopAckPersisted?: boolean;
+          };
+          if (ackBody.stopAckPersisted === true || ackBody.ok === true) {
+            this.removePendingStopAck(input.jobId, input.attempt);
+            return true;
+          }
+        } else if (ackResp.status >= 400 && ackResp.status < 500 && ackResp.status !== 429) {
+          // Permanent client/conflict rejection: persist diagnostic instead of deleting as success!
+          const errText = await ackResp.text().catch(() => `HTTP ${ackResp.status}`);
+          try {
+            this.persistPendingStopAck({
+              ...input,
+              stopGeneration: stopGen,
+              permanentError: `HTTP ${ackResp.status}: ${errText.slice(0, 300)}`,
+            });
+          } catch {
+            // ignore
+          }
+          return false;
+        }
+      } catch {
+        // retryable transient network/timeout failure
+      }
+      if (ackTry + 1 < tries) {
+        await new Promise((r) => setTimeout(r, 150 * (ackTry + 1)));
+      }
+    }
+    try {
+      this.persistPendingStopAck({ ...input, stopGeneration: stopGen });
+    } catch {
+      // ignore
+    }
+    return false;
+  }
+
+  private async replayPendingStopAcks(): Promise<void> {
+    const dir = this.pendingStopAckDir();
+    if (!existsSync(dir)) return;
+    let entries: string[] = [];
+    try {
+      entries = readdirSync(dir).filter((f) => f.endsWith('.json'));
+    } catch {
+      return;
+    }
+    for (const file of entries) {
+      try {
+        const raw = readFileSync(join(dir, file), 'utf8');
+        const rec = JSON.parse(raw) as {
+          jobId?: string;
+          attempt?: number;
+          leaseId?: string;
+          stopGeneration?: number | null;
+          executionToken?: string;
+          physicalExitVerified?: boolean;
+          usage?: WorkerJobUsageReport;
+          usageUnverifiable?: boolean;
+          hubBaseUrl?: string;
+          workerId?: string;
+          permanentError?: string;
+        };
+        if (rec.permanentError) {
+          // Preserve permanent client/conflict rejection diagnostics without hammering Hub! (A4-MF-18)
+          continue;
+        }
+        if (rec.hubBaseUrl && rec.hubBaseUrl !== this.hubBaseUrl) {
+          continue;
+        }
+        if (rec.workerId && rec.workerId !== this.creds.workerId) {
+          continue;
+        }
+        if (!rec.jobId || !rec.leaseId || typeof rec.attempt !== 'number') {
+          unlinkSync(join(dir, file));
+          continue;
+        }
+        await this.deliverStopAckWithRetry({
+          jobId: rec.jobId,
+          attempt: rec.attempt,
+          leaseId: rec.leaseId,
+          stopGeneration: typeof rec.stopGeneration === 'number' ? rec.stopGeneration : null,
+          executionToken: rec.executionToken,
+          physicalExitVerified: rec.physicalExitVerified === true,
+          usage: rec.usage,
+          usageUnverifiable: rec.usageUnverifiable,
+          maxAttempts: 2,
+        });
+      } catch {
+        // Keep file for next retry
+      }
+    }
+  }
+
   private async postJobProgress(
     jobId: string,
     leaseId: string,
     events: Array<{ type: string; ts: string; payload: Record<string, unknown> }>,
     abortController: AbortController,
+    onStopSignal?: (stopGeneration: number | null) => void,
   ): Promise<void> {
     if (events.length === 0 || abortController.signal.aborted) return;
     try {
@@ -1728,9 +1983,22 @@ export class TekonWorkerDaemon {
       if (!resp.ok) {
         const body = (await resp.json().catch(() => ({}))) as {
           cancelRequested?: boolean;
+          stopRequested?: boolean;
+          stopGeneration?: number;
           error?: { message?: string };
         };
         if (
+          body.stopRequested === true ||
+          typeof body.stopGeneration === 'number'
+        ) {
+          const gen =
+            typeof body.stopGeneration === 'number' && Number.isInteger(body.stopGeneration)
+              ? body.stopGeneration
+              : null;
+          onStopSignal?.(gen);
+        }
+        if (
+          body.stopRequested === true ||
           body.cancelRequested === true ||
           body.error?.message?.startsWith('WORKER_JOB_CANCELLED')
         ) {
@@ -1905,11 +2173,15 @@ export class TekonWorkerDaemon {
     let progressTimer: ReturnType<typeof setInterval> | null = null;
     let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
     let verifiedJobId: string | null = null;
+    let verifiedAttempt = 1;
     let verifiedLeaseId: string | null = null;
     let verifiedDriver: string | null = null;
     let verifiedModel: string | null = null;
     let failedInsideExecutor = false;
     let capturedExecUsage: WorkerJobUsageReport | undefined;
+    let executionToken: string | undefined;
+    let observedStopGeneration: number | null = null;
+    let budgetStopSignaled = false;
 
     const armLocalDeadline = (expiresAtIso: string | undefined): boolean => {
       if (deadlineTimer) {
@@ -1961,6 +2233,7 @@ export class TekonWorkerDaemon {
       });
       const env = verified.envelope;
       verifiedJobId = env.jobId;
+      verifiedAttempt = env.attempt;
       verifiedLeaseId = env.leaseId;
       verifiedDriver = env.driver;
       verifiedModel =
@@ -2011,7 +2284,14 @@ export class TekonWorkerDaemon {
           errBody.error?.message || `WORKER_LEASE_START_REJECTED: 启动租约被拒 (HTTP ${startResp.status})`,
         );
       }
-      const startBody = (await startResp.json().catch(() => ({}))) as { leaseExpiresAt?: string };
+      const startBody = (await startResp.json().catch(() => ({}))) as {
+        leaseExpiresAt?: string;
+        executionToken?: string;
+      };
+      executionToken =
+        typeof startBody.executionToken === 'string' && startBody.executionToken.trim()
+          ? startBody.executionToken.trim()
+          : undefined;
       if (this.stopped) return;
 
       // P1-04: Arm local lease deadline synchronously; if already expired on arrival, throw IMMEDIATELY (0 executor calls!)
@@ -2037,21 +2317,41 @@ export class TekonWorkerDaemon {
             if (!r.ok) {
               const rb = (await r.json().catch(() => ({}))) as {
                 cancelRequested?: boolean;
+                stopRequested?: boolean;
+                stopGeneration?: number;
                 error?: { message?: string };
               };
+              if (typeof rb.stopGeneration === 'number' && Number.isInteger(rb.stopGeneration)) {
+                observedStopGeneration = rb.stopGeneration;
+                budgetStopSignaled = true;
+              }
               if (
+                rb.stopRequested === true ||
                 rb.cancelRequested === true ||
                 rb.error?.message?.startsWith('WORKER_JOB_CANCELLED')
               ) {
-                this.onLog(`[worker] cancel signal received via renew (${r.status}) for ${env.jobId}, aborting`);
-                abortController.abort(new Error('WORKER_JOB_CANCELLED: 任务已被取消，立即中止执行。'));
+                this.onLog(`[worker] cancel/stop signal received via renew (${r.status}) for ${env.jobId}, aborting`);
+                abortController.abort(new Error('WORKER_JOB_CANCELLED: 任务已被取消或预算停止，立即中止执行。'));
                 return;
               }
               this.onLog(`[worker] lease renewal rejected (${r.status}) for ${env.jobId}, aborting`);
               abortController.abort(new Error(`WORKER_LEASE_LOST: 续租被拒 (${r.status})`));
               return;
             }
-            const rb = (await r.json().catch(() => ({}))) as { leaseExpiresAt?: string };
+            const rb = (await r.json().catch(() => ({}))) as {
+              leaseExpiresAt?: string;
+              stopRequested?: boolean;
+              stopGeneration?: number;
+            };
+            if (rb.stopRequested === true) {
+              if (typeof rb.stopGeneration === 'number' && Number.isInteger(rb.stopGeneration)) {
+                observedStopGeneration = rb.stopGeneration;
+              }
+              budgetStopSignaled = true;
+              this.onLog(`[worker] budget stop signal received via renew for ${env.jobId}, aborting`);
+              abortController.abort(new Error('WORKER_JOB_CANCELLED: 收到预算停止信号，立即中止执行。'));
+              return;
+            }
             if (rb.leaseExpiresAt) {
               armLocalDeadline(rb.leaseExpiresAt);
             }
@@ -2070,6 +2370,10 @@ export class TekonWorkerDaemon {
       let pendingLines = 0;
       let pendingActivityChunks = 0;
       let latestTail = '';
+      const handleProgressStopSignal = (gen: number | null) => {
+        budgetStopSignaled = true;
+        if (gen !== null) observedStopGeneration = gen;
+      };
       void this.postJobProgress(
         env.jobId,
         env.leaseId,
@@ -2081,6 +2385,7 @@ export class TekonWorkerDaemon {
           },
         ],
         abortController,
+        handleProgressStopSignal,
       );
       const jobNoProgMs =
         typeof verified.payload.noProgressTimeoutMs === 'number' &&
@@ -2119,6 +2424,7 @@ export class TekonWorkerDaemon {
             },
           ],
           abortController,
+          handleProgressStopSignal,
         );
       }, effectiveProgressIntervalMs);
       if (!this.keepAlive && typeof progressTimer.unref === 'function') {
@@ -2189,7 +2495,13 @@ export class TekonWorkerDaemon {
         ts: new Date().toISOString(),
         payload: { nodeId: env.nodeId, status: 'passed' },
       });
-      await this.postJobProgress(env.jobId, env.leaseId, finalEvents, abortController);
+      await this.postJobProgress(
+        env.jobId,
+        env.leaseId,
+        finalEvents,
+        abortController,
+        handleProgressStopSignal,
+      );
       if (abortController.signal.aborted) {
         const reasonErr = abortController.signal.reason;
         const reasonMsg =
@@ -2290,6 +2602,7 @@ export class TekonWorkerDaemon {
           jobId: env.jobId,
           workerId: this.creds.workerId,
           leaseId: env.leaseId,
+          ...(executionToken ? { executionToken } : {}),
           status: 'completed',
           result: {
             summary: output.summary,
@@ -2303,7 +2616,17 @@ export class TekonWorkerDaemon {
         }),
       });
       if (!completeResp.ok) {
-        const compErr = (await completeResp.json().catch(() => ({}))) as { error?: { message?: string } };
+        const compErr = (await completeResp.json().catch(() => ({}))) as {
+          stopRequested?: boolean;
+          stopGeneration?: number;
+          error?: { message?: string };
+        };
+        if (compErr.stopRequested === true || typeof compErr.stopGeneration === 'number') {
+          budgetStopSignaled = true;
+          if (typeof compErr.stopGeneration === 'number' && Number.isInteger(compErr.stopGeneration)) {
+            observedStopGeneration = compErr.stopGeneration;
+          }
+        }
         throw new Error(
           compErr.error?.message || `WORKER_COMPLETE_REJECTED: 提交完成状态被拒 (HTTP ${completeResp.status})`,
         );
@@ -2348,24 +2671,66 @@ export class TekonWorkerDaemon {
         err instanceof WorkerExecutorError && err.usage ? err.usage : capturedExecUsage;
       if (!failureUsage) {
         const postExecTok = extractTokenUsageFromError(err);
-        if (
-          postExecTok &&
+        const postHasTokens =
+          postExecTok != null &&
           typeof postExecTok.inputTokens === 'number' &&
-          typeof postExecTok.outputTokens === 'number'
-        ) {
+          Number.isFinite(postExecTok.inputTokens) &&
+          postExecTok.inputTokens >= 0 &&
+          typeof postExecTok.outputTokens === 'number' &&
+          Number.isFinite(postExecTok.outputTokens) &&
+          postExecTok.outputTokens >= 0;
+        const postHasCost =
+          postExecTok != null &&
+          typeof postExecTok.costUsd === 'number' &&
+          Number.isFinite(postExecTok.costUsd) &&
+          postExecTok.costUsd >= 0;
+        if (postHasTokens || postHasCost) {
           failureUsage = {
-            inputTokens: postExecTok.inputTokens,
-            outputTokens: postExecTok.outputTokens,
-            ...(postExecTok.cachedInputTokens !== undefined
-              ? { cachedTokens: postExecTok.cachedInputTokens }
+            ...(postHasTokens
+              ? {
+                  inputTokens: postExecTok!.inputTokens!,
+                  outputTokens: postExecTok!.outputTokens!,
+                  ...(postExecTok!.cachedInputTokens !== undefined
+                    ? { cachedTokens: postExecTok!.cachedInputTokens }
+                    : {}),
+                  ...(postExecTok!.cacheWriteTokens !== undefined
+                    ? { cacheWriteTokens: postExecTok!.cacheWriteTokens }
+                    : {}),
+                }
               : {}),
-            ...(postExecTok.cacheWriteTokens !== undefined
-              ? { cacheWriteTokens: postExecTok.cacheWriteTokens }
-              : {}),
-            ...(postExecTok.costUsd !== undefined ? { costUsd: postExecTok.costUsd } : {}),
+            ...(postHasCost ? { costUsd: postExecTok!.costUsd! } : {}),
             ...(verifiedDriver ? { driver: verifiedDriver } : {}),
             ...(verifiedModel ? { model: verifiedModel } : {}),
           };
+        }
+      }
+      // Honest physicalExitVerified boundary: custom injected executeJob backends cannot prove descendant exit by driver name alone!
+      const physicalExitVerified =
+        !this.hasCustomExecutor &&
+        verifiedDriver === 'mock' &&
+        this.policy.sandboxMode !== 'container';
+      if (
+        verifiedJobId &&
+        verifiedLeaseId &&
+        (budgetStopSignaled ||
+          rawMsg.startsWith('WORKER_JOB_CANCELLED') ||
+          rawMsg.startsWith('WORKER_JOB_ABORTED'))
+      ) {
+        try {
+          await this.deliverStopAckWithRetry({
+            jobId: verifiedJobId,
+            attempt: verifiedAttempt,
+            leaseId: verifiedLeaseId,
+            stopGeneration: observedStopGeneration,
+            executionToken,
+            physicalExitVerified,
+            usage: failureUsage,
+            usageUnverifiable: !failureUsage,
+          });
+        } catch (stopAckErr) {
+          this.onLog(
+            `[worker] stop-ack failed for ${verifiedJobId}: ${stopAckErr instanceof Error ? stopAckErr.message : String(stopAckErr)}`,
+          );
         }
       }
       // Report local execution & local writeback generation failures immediately; skip ONLY Hub commit-pending/lost-lease rejections!
@@ -2379,19 +2744,44 @@ export class TekonWorkerDaemon {
         rawMsg.startsWith('WRITEBACK_COMMIT_OUTCOME_UNKNOWN');
       if (verifiedJobId && verifiedLeaseId && !isHubCommitOrLeaseError) {
         try {
-          await this.doFetch(`${this.hubBaseUrl}/api/worker/job/complete`, {
+          const failResp = await this.doFetch(`${this.hubBaseUrl}/api/worker/job/complete`, {
             method: 'POST',
             redirect: 'error',
             headers: this.headers(),
+            signal: AbortSignal.timeout(15_000),
             body: JSON.stringify({
               jobId: verifiedJobId,
               workerId: this.creds.workerId,
               leaseId: verifiedLeaseId,
+              ...(executionToken ? { executionToken } : {}),
               status: 'failed',
               errorMessage: safeMsg,
               ...(failureUsage ? { result: { usage: failureUsage } } : {}),
             }),
           });
+          // Parse failure /complete response too so a budget stop first returned here STILL delivers Stop-Ack! (A5-MF-14)
+          if (!failResp.ok) {
+            const failBody = (await failResp.json().catch(() => ({}))) as {
+              stopRequested?: boolean;
+              stopGeneration?: number | null;
+            };
+            if (failBody.stopRequested === true) {
+              const stopGenFromFail =
+                typeof failBody.stopGeneration === 'number' && Number.isInteger(failBody.stopGeneration)
+                  ? failBody.stopGeneration
+                  : observedStopGeneration;
+              await this.deliverStopAckWithRetry({
+                jobId: verifiedJobId,
+                attempt: verifiedAttempt,
+                leaseId: verifiedLeaseId,
+                stopGeneration: stopGenFromFail,
+                executionToken,
+                physicalExitVerified,
+                usage: failureUsage,
+                usageUnverifiable: !failureUsage,
+              });
+            }
+          }
         } catch {
           // Best-effort failure report; Hub lease sweeper will mark interrupted if unreachable.
         }
@@ -2435,6 +2825,7 @@ export class TekonWorkerDaemon {
       this.running = false;
       throw err;
     }
+    void this.replayPendingStopAcks().catch(() => undefined);
     this.onLog(`[worker] connected to ${this.hubBaseUrl} as ${this.creds.workerId}`);
 
     this.heartbeatTimer = setInterval(() => {

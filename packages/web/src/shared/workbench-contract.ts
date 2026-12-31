@@ -64,6 +64,17 @@ export const fallbackPolicySchema = z.enum([
   'ask',
 ]);
 
+export const nodePlacementRpcSchema = z
+  .object({
+    mode: z.enum(['local', 'prefer', 'pin']),
+    workerId: z.string().trim().min(1).max(128).optional(),
+    targetOs: z.enum(['darwin', 'linux', 'win32']).optional(),
+    preferredLabels: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
+    queueTtlMs: z.number().int().positive().max(86_400_000).optional(),
+    noProgressTimeoutMs: z.number().int().positive().max(86_400_000).optional(),
+  })
+  .strict();
+
 export const roleRecordSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -77,6 +88,7 @@ export const roleRecordSchema = z.object({
   effort: z.string(),
   isolated: z.boolean(),
   executionTarget: z.enum(['local', 'external', 'human']).optional(),
+  placement: nodePlacementRpcSchema.optional(),
   capabilities: z.array(z.string()).optional(),
   skills: z.array(z.string()).optional(),
   mcps: z.array(roleMcpRefSchema).optional(),
@@ -101,6 +113,7 @@ export const linearWorkflowNodeSchema = z.object({
   contextMode: z.enum(['auto', 'full', 'isolated', 'reuse']).optional(),
   confirmAfter: z.boolean().optional(),
   executionTarget: z.enum(['local', 'external', 'human']).optional(),
+  placement: nodePlacementRpcSchema.optional(),
   requires: z.array(z.string()).optional(),
   dependsOn: z.array(z.string()).optional(),
   writeScope: z.array(z.string()).optional(),
@@ -207,6 +220,7 @@ export const dynamicBlueprintNodeRpcSchema = z.object({
   overrideEffort: z.string().optional(),
   contextMode: z.enum(['auto', 'full', 'isolated', 'reuse']).optional(),
   executionTarget: z.enum(['local', 'external', 'human']).optional(),
+  placement: nodePlacementRpcSchema.optional(),
   requires: z.array(z.string()).optional(),
   dependsOn: z.array(z.string()).optional(),
   writeScope: z.array(z.string()).optional(),
@@ -404,6 +418,13 @@ export const taskNodeViewSchema = z.object({
   branchName: z.string().nullable().optional(),
   commitSha: z.string().nullable().optional(),
   fallbackState: z.record(z.string(), z.unknown()).nullable().optional(),
+  placement: nodePlacementRpcSchema.nullable().optional(),
+  activeOwnerKind: z.string().nullable().optional(),
+  activeWorkerJobId: z.string().nullable().optional(),
+  activeWorkerAttempt: z.number().nullable().optional(),
+  resolvedWorkerId: z.string().nullable().optional(),
+  pauseReason: z.string().nullable().optional(),
+  attentionMessage: z.string().nullable().optional(),
 });
 
 export const persistedMergeStateSchema = z.object({
@@ -468,8 +489,16 @@ export const runBudgetSnapshotRpcSchema = z.object({
     reservedCostUsd: z.number(),
     reservedAttempts: z.number(),
     reservedReassignments: z.number(),
+    unknownTokensCount: z.number().optional(),
     unknownCostCount: z.number(),
   }),
+  budgetFactVersion: z.number().int().min(0).optional(),
+  acknowledgedUnknownTokensRowid: z.number().int().min(0).optional(),
+  acknowledgedUnknownCostRowid: z.number().int().min(0).optional(),
+  acknowledgedUnknownTokensMaxRowid: z.number().int().min(0).optional(),
+  acknowledgedUnknownCostMaxRowid: z.number().int().min(0).optional(),
+  unresolvedUnknownTokensMaxRowid: z.number().int().min(0).optional(),
+  unresolvedUnknownCostMaxRowid: z.number().int().min(0).optional(),
   trip: z
     .object({
       dimension: z.string(),
@@ -496,6 +525,11 @@ export const taskDetailViewSchema = z.object({
   pauseReason: z.string().nullable(),
   decisionVersion: z.number().default(0),
   sourceCommit: z.string().nullable().optional(),
+  initialBaseCommit: z.string().nullable().optional(),
+  diffState: z
+    .enum(['no_changes', 'ready', 'pending_remote_merge', 'mixed_partial'])
+    .optional(),
+  hasUnmergedRemoteBranches: z.boolean().optional(),
   mergeConflict: persistedMergeStateSchema.nullable().optional(),
   activeWorktreePath: z.string().nullable().optional(),
   blueprintStatus: z.string().nullable(),
@@ -604,6 +638,7 @@ export const workbenchProcedureSpecs = {
       effort: z.string().optional(),
       isolated: z.boolean().optional(),
       executionTarget: z.enum(['local', 'external', 'human']).optional(),
+      placement: nodePlacementRpcSchema.optional(),
       capabilities: z.array(z.string()).optional(),
       scope: z.enum(['global', 'project']).optional(),
       skills: z.array(z.string()).optional(),
@@ -725,6 +760,9 @@ export const workbenchProcedureSpecs = {
       runId: z.string().min(1),
       budget: runBudgetLimitsRpcSchema.nullable(),
       expectedDecisionVersion: z.number().int().min(0),
+      expectedBudgetFactVersion: z.number().int().min(0).optional(),
+      acknowledgeUnknownTokens: z.boolean().optional(),
+      acknowledgeUnknownCost: z.boolean().optional(),
     }),
     output: z.object({ task: taskDetailViewSchema }),
   },
@@ -738,8 +776,22 @@ export const workbenchProcedureSpecs = {
     input: z.object({
       runId: z.string().min(1),
       expectedDecisionVersion: z.number().int().min(0).optional(),
+      resumeMode: z
+        .enum(['auto', 'user_pause', 'budget', 'attention', 'clear_user_pause'])
+        .optional(),
+      nodeId: z.string().min(1).optional(),
     }),
-    output: z.object({ task: taskDetailViewSchema }),
+    output: z.object({
+      task: taskDetailViewSchema,
+      reprobeResult: z
+        .object({
+          resumedNodeIds: z.array(z.string()),
+          stillBlockedNodes: z.array(
+            z.object({ nodeId: z.string(), reason: z.string() }),
+          ),
+        })
+        .optional(),
+    }),
   },
   'task.cancel': {
     auth: 'session' as const,
@@ -1168,7 +1220,31 @@ export const workbenchProcedureSpecs = {
       nodeId: z.string().optional(),
       ignoreWhitespace: z.boolean().optional(),
     }),
-    output: z.record(z.string(), z.unknown()),
+    output: z.object({
+      scopeKind: z.enum(['run', 'node', 'live']),
+      baseSha: z.string(),
+      headSha: z.string(),
+      initialBaseCommit: z.string().nullable().optional(),
+      diffState: z
+        .enum(['no_changes', 'ready', 'pending_remote_merge', 'mixed_partial'])
+        .optional(),
+      hasUnmergedRemoteBranches: z.boolean().optional(),
+      liveDigest: z.string().optional(),
+      files: z.array(
+        z.object({
+          path: z.string(),
+          oldPath: z.string().optional(),
+          status: z.enum(['A', 'M', 'D', 'R']),
+          additions: z.number(),
+          deletions: z.number(),
+          isBinary: z.boolean(),
+          isGenerated: z.boolean(),
+          hasSecretWarning: z.boolean(),
+        }),
+      ),
+      totalAdditions: z.number(),
+      totalDeletions: z.number(),
+    }),
   },
   'diff.file': {
     auth: 'session' as const,
@@ -1635,8 +1711,100 @@ export const workbenchProcedureSpecs = {
       jobId: z.string().trim().min(1),
       targetWorkerId: z.string().trim().min(1).optional(),
       trustZone: z.string().trim().min(1).max(64).optional(),
+      expectedAttempt: z.number().int().positive().optional(),
+      expectedNodeAttemptGeneration: z.number().int().positive().optional(),
     }),
     output: z.object({ job: z.record(z.string(), z.unknown()) }),
+  },
+  'worker.getAttemptSnapshot': {
+    auth: 'session' as const,
+    input: z.object({
+      jobId: z.string().trim().min(1),
+      attempt: z.number().int().positive(),
+    }),
+    output: z.object({
+      snapshot: z.object({
+        jobId: z.string(),
+        projectId: z.string(),
+        runId: z.string(),
+        nodeId: z.string(),
+        attempt: z.number().int().positive(),
+        currentJobAttempt: z.number().int().positive(),
+        attemptStatus: z.string(),
+        leaseId: z.string().nullable(),
+        workerId: z.string().nullable(),
+        executed: z.number().nullable(),
+        stopRequestedGeneration: z.number().nullable(),
+        stopAckedGeneration: z.number().nullable(),
+        stopExitVerified: z.boolean(),
+        operatorExitAckedAt: z.string().nullable(),
+        legacyMigrated: z.boolean(),
+      }),
+    }),
+  },
+  'worker.acknowledgeAttemptExit': {
+    auth: 'session' as const,
+    input: z.object({
+      jobId: z.string().trim().min(1),
+      attempt: z.number().int().positive(),
+      reason: z.string().trim().min(1).max(500),
+      expectedLeaseId: z.string().trim().min(1).nullable().optional(),
+      expectedStatus: z.string().trim().min(1).optional(),
+      expectedStopGeneration: z.number().int().nonnegative().nullable().optional(),
+    }),
+    output: z.object({
+      acknowledged: z.literal(true),
+      jobId: z.string(),
+      attempt: z.number(),
+    }),
+  },
+  'worker.acknowledgeLegacyAttempt': {
+    auth: 'session' as const,
+    input: z.object({
+      jobId: z.string().trim().min(1),
+      attempt: z.number().int().positive(),
+      reason: z.string().trim().min(1).max(500),
+      expectedLeaseId: z.string().trim().min(1).nullable().optional(),
+      expectedStatus: z.string().trim().min(1).optional(),
+    }),
+    output: z.object({
+      acknowledged: z.literal(true),
+      jobId: z.string(),
+      attempt: z.number(),
+    }),
+  },
+  'worker.acknowledgeAccountingException': {
+    auth: 'session' as const,
+    input: z.object({
+      idempotencyKey: z.string().trim().min(1),
+      reason: z.string().trim().min(1).max(500),
+      expectedExceptionReason: z.string().trim().min(1),
+    }),
+    output: z.object({
+      acknowledged: z.literal(true),
+      idempotencyKey: z.string(),
+    }),
+  },
+  'worker.reconcileNotificationLink': {
+    auth: 'session' as const,
+    input: z.object({
+      projectId: z.string().trim().min(1).optional(),
+      runId: z.string().trim().min(1),
+      idempotencyKey: z.string().trim().min(1),
+      resolutionMode: z.enum(['restore_binding', 'confirm_no_notification']),
+      notificationId: z.string().trim().min(1).nullable().optional(),
+      expectedNotificationId: z.string().trim().min(1).nullable().optional(),
+      expectedExceptionReason: z.string().nullable().optional(),
+      expectedNotificationBlockReason: z.string().nullable().optional(),
+      acknowledgeReplacedNotificationId: z.string().nullable().optional(),
+      acknowledgeOriginalNotificationId: z.string().nullable().optional(),
+      confirmMissingHubOutbox: z.boolean().optional(),
+      reason: z.string().trim().min(1).max(500),
+    }),
+    output: z.object({
+      reconciled: z.literal(true),
+      resolutionMode: z.enum(['restore_binding', 'confirm_no_notification']),
+    }),
   },
   'worker.resumeJob': {
     auth: 'session' as const,

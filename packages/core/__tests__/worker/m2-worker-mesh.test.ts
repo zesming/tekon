@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import {
+  acknowledgeWorkerAttemptExit,
   addLockedCliTool,
   approveCrossBoundaryWorkerJob,
   assertJobAllowedByWorkerPolicy,
@@ -29,12 +30,14 @@ import {
   createProductionWorkerExecutor,
   createWorkerEnrollment,
   createWorkerReassignIntent,
+  markWorkerReassignIntentReservationState,
   defaultWorkerLocalPolicy,
   drainHubWorker,
   enqueueWorkerJob,
   ensureHubWorkerSigningKeyPair,
   evaluateVersionConstraint,
   executeDelegatedCliToolInstall,
+  getWorkerAttemptObservationSnapshot,
   heartbeatWorker,
   issueScopedToken,
   listHubWorkers,
@@ -377,6 +380,7 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
           hasGui: true,
           computerUse: false,
           labels: ['android'],
+          protocolFeatures: ['writeback_v1', 'progress_v1', 'wip_v1', 'execution_token_v1'],
         },
         policySummary: summarizeWorkerPolicy(defaultWorkerLocalPolicy()),
         userHome: fakeHome,
@@ -414,6 +418,7 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
           hasGui: true,
           computerUse: false,
           labels: ['android'],
+          protocolFeatures: ['writeback_v1', 'progress_v1', 'wip_v1', 'execution_token_v1'],
         },
         policySummary: summarizeWorkerPolicy(defaultWorkerLocalPolicy()),
         userHome: fakeHome,
@@ -570,7 +575,7 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
 
       // Independent P1-03 test: Running job directly calling `completeWorkerJob` AFTER lease expires
       // (WITHOUT calling renew first!) MUST reject and transition to `interrupted`!
-      startWorkerJobLease(db, {
+      const startedTail = startWorkerJobLease(db, {
         jobId: tailJob.id,
         workerId: win2.worker.id,
         principalId: win2.principal.id,
@@ -583,6 +588,7 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
           workerId: win2.worker.id,
           principalId: win2.principal.id,
           leaseId: claimedTail!.envelope.leaseId,
+          executionToken: startedTail.activeExecutionToken,
           status: 'completed',
           result: { summary: 'expired direct complete' },
           nowMs: Date.now() + 30_000,
@@ -668,6 +674,30 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
         jobId: winJob.id,
         expectedAttempt: 1,
         nextAttempt: 2,
+      });
+      markWorkerReassignIntentReservationState(db, winReassignResId, 1);
+      markWorkerReassignIntentReservationState(db, winReassignResId, 2);
+      expect(() =>
+        resumeOrReconcileWorkerJob(db, {
+          jobId: winJob.id,
+          actor: owner,
+          reservationId: winReassignResId,
+          readExternalTask: () => ({ status: 'offered', idempotencyKey: null }),
+        }),
+      ).toThrow(/WORKER_PROCESS_EXIT_UNVERIFIED/u);
+      const winSnap = getWorkerAttemptObservationSnapshot(db, {
+        jobId: winJob.id,
+        attempt: 1,
+        actor: owner,
+      });
+      acknowledgeWorkerAttemptExit(db, {
+        jobId: winJob.id,
+        attempt: 1,
+        actor: owner,
+        reason: 'Operator confirmed expired attempt 1 exited before reassignment',
+        expectedLeaseId: winSnap.leaseId,
+        expectedStatus: winSnap.attemptStatus,
+        expectedStopGeneration: winSnap.stopRequestedGeneration,
       });
       const resumedRes = resumeOrReconcileWorkerJob(db, {
         jobId: winJob.id,
@@ -791,7 +821,16 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
         os: process.platform,
         arch: process.arch,
         hostname: 'art-host',
-        capabilities: { executors: ['mock'], models: {}, tools: [], capabilities: [], hasGui: false, computerUse: false, labels: [] },
+        capabilities: {
+          executors: ['mock'],
+          models: {},
+          tools: [],
+          capabilities: [],
+          hasGui: false,
+          computerUse: false,
+          labels: [],
+          protocolFeatures: ['writeback_v1', 'progress_v1', 'wip_v1', 'execution_token_v1'],
+        },
         policySummary: summarizeWorkerPolicy(defaultWorkerLocalPolicy({ allowedExecutors: ['mock'] })),
         userHome: fakeHome,
       });
@@ -919,6 +958,7 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
           workerId: artWorker.worker.id,
           principalId: artWorker.principal.id,
           leaseId: claimedArt.envelope.leaseId,
+          executionToken: runningArtJob.activeExecutionToken,
           status: 'failed',
           result: { artifactIds: [123] },
           errorMessage: 'fail with bad ref',
@@ -930,6 +970,7 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
           workerId: artWorker.worker.id,
           principalId: artWorker.principal.id,
           leaseId: claimedArt.envelope.leaseId,
+          executionToken: runningArtJob.activeExecutionToken,
           status: 'failed',
           result: { artifactIds: [recordedIds[0]!, recordedIds[0]!] },
           errorMessage: 'fail with dup ref',
@@ -942,6 +983,7 @@ describe('M2 Hardened Core: Ed25519 Binding, Policy Ceiling, Auth Isolation, Lea
           workerId: artWorker.worker.id,
           principalId: artWorker.principal.id,
           leaseId: claimedArt.envelope.leaseId,
+          executionToken: runningArtJob.activeExecutionToken,
           status: 'failed',
           result: { artifactIds: [recordedIds[0]!] },
           errorMessage: 'fail with tampered ref',

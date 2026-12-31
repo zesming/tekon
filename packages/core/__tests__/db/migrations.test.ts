@@ -2,6 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 
 import { migrateDatabase, openTekonDatabase } from '../../src/index.js';
@@ -91,8 +92,12 @@ describe('database migrations', () => {
       'gate_results',
       'human_decisions',
       'jobs',
+      'legacy_ambiguous_doc_versions',
+      'local_budget_releases',
+      'local_invocation_leases',
       'nodes',
       'phases',
+      'project_instance_meta',
       'project_memory_entries',
       'projection_checkpoints',
       'projects',
@@ -106,6 +111,8 @@ describe('database migrations', () => {
       'run_budget_notifications',
       'run_budget_releases',
       'run_budget_reservations',
+      'run_document_version_hwm',
+      'run_document_version_ledger',
       'run_locks',
       'run_provider_configs',
       'schema_migrations',
@@ -164,7 +171,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(12);
+    expect(versions[0].version).toBe(13);
 
     db.close();
   });
@@ -196,7 +203,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(12);
+    expect(versions[0].version).toBe(13);
 
     db.close();
   });
@@ -334,7 +341,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(12);
+    expect(versions[0].version).toBe(13);
 
     db.close();
   });
@@ -342,7 +349,8 @@ describe('database migrations', () => {
   it('adds missing columns to tables that were created under an older schema version', () => {
     const dir = mkdtempSync(join(tmpdir(), 'tekon-db-'));
     tempDirs.push(dir);
-    const db = openTekonDatabase({ filename: join(dir, 'tekon.sqlite') });
+    const dbPath = join(dir, 'tekon.sqlite');
+    let db = openTekonDatabase({ filename: dbPath });
 
     // First create the full current schema
     migrateDatabase(db);
@@ -362,12 +370,12 @@ describe('database migrations', () => {
     expect(wfCols.some((c) => c.name === 'plan_snapshot')).toBe(true);
     expect(wfCols.some((c) => c.name === 'plan_digest')).toBe(true);
 
-    // Simulate an older schema: recreate tables without the columns that were
-    // added via addColumnIfMissing. Foreign keys are temporarily disabled so
-    // that referenced tables can be dropped and recreated.
-    db.pragma('foreign_keys = OFF');
+    // Simulate an older schema using raw SQLite (simulating a pre-v13 binary on disk)
+    db.close();
+    const raw = new Database(dbPath);
+    raw.pragma('foreign_keys = OFF');
 
-    db.exec(`
+    raw.exec(`
       drop table nodes;
       create table nodes (
         id text primary key,
@@ -382,7 +390,7 @@ describe('database migrations', () => {
       );
     `);
 
-    db.exec(`
+    raw.exec(`
       drop table gate_results;
       create table gate_results (
         id text primary key,
@@ -399,7 +407,7 @@ describe('database migrations', () => {
       );
     `);
 
-    db.exec(`
+    raw.exec(`
       drop table worktree_leases;
       create table worktree_leases (
         id text primary key,
@@ -414,7 +422,7 @@ describe('database migrations', () => {
       );
     `);
 
-    db.exec(`
+    raw.exec(`
       drop table workflow_instances;
       create table workflow_instances (
         id text primary key,
@@ -427,7 +435,9 @@ describe('database migrations', () => {
       );
     `);
 
-    db.pragma('foreign_keys = ON');
+    raw.pragma('foreign_keys = ON');
+    raw.close();
+    db = openTekonDatabase({ filename: dbPath });
 
     // Verify columns are now missing
     cols = db.pragma('table_info(nodes)') as Array<{ name: string }>;
@@ -467,15 +477,18 @@ describe('database migrations', () => {
   it('CD-09: adds nodes.workspace idempotently and defaults legacy rows to worktree isolation', () => {
     const dir = mkdtempSync(join(tmpdir(), 'tekon-db-'));
     tempDirs.push(dir);
-    const db = openTekonDatabase({ filename: join(dir, 'tekon.sqlite') });
+    const dbPath = join(dir, 'tekon.sqlite');
+    let db = openTekonDatabase({ filename: dbPath });
 
     migrateDatabase(db);
     let cols = db.pragma('table_info(nodes)') as Array<{ name: string }>;
     expect(cols.some((c) => c.name === 'workspace')).toBe(true);
 
     // 模拟 CD-09 之前的 nodes 表（无 workspace 列）并写一行旧数据。
-    db.pragma('foreign_keys = OFF');
-    db.exec(`
+    db.close();
+    const raw = new Database(dbPath);
+    raw.pragma('foreign_keys = OFF');
+    raw.exec(`
       create table nodes_old (
         id text primary key,
         run_id text not null,
@@ -493,9 +506,11 @@ describe('database migrations', () => {
       insert into nodes_old (id, run_id, role, status, gates, dependencies, created_at, updated_at)
         values ('legacy_node', 'run_legacy', 'goal', 'passed', '[]', '[]', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z');
     `);
-    db.exec('drop table nodes;');
-    db.exec('alter table nodes_old rename to nodes;');
-    db.pragma('foreign_keys = ON');
+    raw.exec('drop table nodes;');
+    raw.exec('alter table nodes_old rename to nodes;');
+    raw.pragma('foreign_keys = ON');
+    raw.close();
+    db = openTekonDatabase({ filename: dbPath });
     cols = db.pragma('table_info(nodes)') as Array<{ name: string }>;
     expect(cols.some((c) => c.name === 'workspace')).toBe(false);
 
@@ -519,15 +534,18 @@ describe('database migrations', () => {
   it('PD-31: adds jobs.resume_options idempotently and keeps legacy job rows readable', () => {
     const dir = mkdtempSync(join(tmpdir(), 'tekon-db-'));
     tempDirs.push(dir);
-    const db = openTekonDatabase({ filename: join(dir, 'tekon.sqlite') });
+    const dbPath = join(dir, 'tekon.sqlite');
+    let db = openTekonDatabase({ filename: dbPath });
 
     migrateDatabase(db);
     let cols = db.pragma('table_info(jobs)') as Array<{ name: string }>;
     expect(cols.some((c) => c.name === 'resume_options')).toBe(true);
 
     // 模拟 PD-31 之前的 jobs 表。
-    db.pragma('foreign_keys = OFF');
-    db.exec(`
+    db.close();
+    const raw = new Database(dbPath);
+    raw.pragma('foreign_keys = OFF');
+    raw.exec(`
       create table jobs_old (
         id text primary key,
         session_id text not null,
@@ -542,9 +560,11 @@ describe('database migrations', () => {
         updated_at text not null
       );
     `);
-    db.exec('drop table jobs;');
-    db.exec('alter table jobs_old rename to jobs;');
-    db.pragma('foreign_keys = ON');
+    raw.exec('drop table jobs;');
+    raw.exec('alter table jobs_old rename to jobs;');
+    raw.pragma('foreign_keys = ON');
+    raw.close();
+    db = openTekonDatabase({ filename: dbPath });
     cols = db.pragma('table_info(jobs)') as Array<{ name: string }>;
     expect(cols.some((c) => c.name === 'resume_options')).toBe(false);
 
@@ -563,14 +583,17 @@ describe('database migrations', () => {
   it('PD-18: adds human_decisions.request_note idempotently', () => {
     const dir = mkdtempSync(join(tmpdir(), 'tekon-db-'));
     tempDirs.push(dir);
-    const db = openTekonDatabase({ filename: join(dir, 'tekon.sqlite') });
+    const dbPath = join(dir, 'tekon.sqlite');
+    let db = openTekonDatabase({ filename: dbPath });
 
     migrateDatabase(db);
     let cols = db.pragma('table_info(human_decisions)') as Array<{ name: string }>;
     expect(cols.some((c) => c.name === 'request_note')).toBe(true);
 
-    db.pragma('foreign_keys = OFF');
-    db.exec(`
+    db.close();
+    const raw = new Database(dbPath);
+    raw.pragma('foreign_keys = OFF');
+    raw.exec(`
       create table human_decisions_old (
         id text primary key,
         run_id text not null,
@@ -583,9 +606,11 @@ describe('database migrations', () => {
         decided_at text
       );
     `);
-    db.exec('drop table human_decisions;');
-    db.exec('alter table human_decisions_old rename to human_decisions;');
-    db.pragma('foreign_keys = ON');
+    raw.exec('drop table human_decisions;');
+    raw.exec('alter table human_decisions_old rename to human_decisions;');
+    raw.pragma('foreign_keys = ON');
+    raw.close();
+    db = openTekonDatabase({ filename: dbPath });
     cols = db.pragma('table_info(human_decisions)') as Array<{ name: string }>;
     expect(cols.some((c) => c.name === 'request_note')).toBe(false);
 
@@ -603,7 +628,8 @@ describe('database migrations', () => {
   it('P1-UX-02: adds sessions.acknowledged_at idempotently and defaults legacy rows to NULL (unacknowledged)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'tekon-db-'));
     tempDirs.push(dir);
-    const db = openTekonDatabase({ filename: join(dir, 'tekon.sqlite') });
+    const dbPath = join(dir, 'tekon.sqlite');
+    let db = openTekonDatabase({ filename: dbPath });
 
     migrateDatabase(db);
 
@@ -613,8 +639,10 @@ describe('database migrations', () => {
 
     // Simulate a legacy sessions table created before the column existed, with
     // an existing failed row.
-    db.pragma('foreign_keys = OFF');
-    db.exec(`
+    db.close();
+    const raw = new Database(dbPath);
+    raw.pragma('foreign_keys = OFF');
+    raw.exec(`
       drop table sessions;
       create table sessions (
         id text primary key,
@@ -633,7 +661,9 @@ describe('database migrations', () => {
         ('legacy_sess', 'ws_1', 'old', 'human-web', 'failed', 'run_legacy',
          '2020-01-01T00:00:00.000Z', '2020-01-01T00:00:00.000Z');
     `);
-    db.pragma('foreign_keys = ON');
+    raw.pragma('foreign_keys = ON');
+    raw.close();
+    db = openTekonDatabase({ filename: dbPath });
 
     cols = db.pragma('table_info(sessions)') as Array<{ name: string }>;
     expect(cols.some((c) => c.name === 'acknowledged_at')).toBe(false);

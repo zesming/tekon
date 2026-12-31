@@ -1,5 +1,18 @@
 # 变更日志
 
+## 0.50.0 — 2026-12-31
+
+- **M4-G4 里程碑 — Worker 一等执行位置（统一本机/远端调度抽象与跨库强一致性加固）**：
+  - **节点执行位置声明与调度器自动派发（`@tekon/core` / `@tekon/web`）**：
+    - 工作流模板节点与角色新增 `placement`（`local` / `pin` / `prefer` / `any-remote`）及 `targetOs`、`preferredLabels`、`requiresCapabilities` 约束，随任务启动快照冻结；调度器通过 `PlacementDispatcher` 与 `PlacementHubBridge` 直接将远端节点自动入队为引擎托管任务（`managed_by = 'engine'`），按 `dispatchKey` 幂等锚定并支持在 Web 工作台或 CLI（`tekon worker approve`）执行三元组跨边界审批，不再借道 `external_tasks` 外部交接。
+    - 串行远端可写节点通过 `tekon-gen/<run>/<node>/g<gen>` 增量回写并原子提升交付分支 `refs/heads/tekon-delivery/<run>`；并行混合波次（远端 + 本机）按 `writeScope` 互斥并在下游 `merge: true` 节点统一 Fan-in 汇合，Run Diff 直接展示两侧交付变更并标注部分远端交付状态。
+  - **跨库账务核销、协议能力演进与锁域保护（Project Schema v13 / Hub Schema v6）**：
+    - 新增 `execution_token_v1` 协议能力与专用 `POST /api/worker/job/stop-status`、`POST /api/worker/job/stop-ack` 停止回执链路，支持按维度（tokens / cost）补报 `worker_usage_adjustment`、累计 Token 溢出拦截（`BUDGET_USAGE_OVERFLOW`）与分作用域轮转游标出箱结算。
+    - `openTekonDatabase` 复用跨进程快照锁句柄并强化锁域唯一绑定与同步事务约束；新增 `tekon project relocate-lock` 锁域迁移、v12 遗留本机预占自动隔离恢复（`local_invocation_leases`）以及受权限保护的尝试观察快照与人工退出确认命令（`tekon worker show-attempt`、`ack-exit`、`ack-legacy`、`ack-exception`）。
+    - Web 工作台新增预算熔断恢复卡片（按未知 Token / 未知费用分维度显式复选确认、支持调整 `maxParallelFanout` 与解除预算限制并带 `expectedBudgetFactVersion` 恢复运行）。
+  - **独立对抗审阅与跨设备实测验收**：
+    - 经 Neon × Partner 架构设计协作及 Codex `gpt-6.3-astra` 多轮独立对抗方案与代码审阅最终清零（**`APPROVE / Must Fix: 0`**）；全仓构建、类型检查与全量自动化回归通过（310/310 文件，3,119 passed）；完成内置浏览器操作本地 Hub + 远端 Linux `dbc`（`wkr_4c9ce58b-6d5`）跨设备引擎自动派发串行闭环（`run_fb4483ab-5b5`）与并行隔离分支 Fan-in 汇合 Run Diff 核验（`run_6f2e18b1-1bf` / `83d363cd7a3e9a1ca968b38c6c9bd1351d0097b0`，控制台与 HTTP >= 400 均 0 错误），完整证据与已知限制归档于 [v0.50.0 M4-G4 验收归档](docs/reviews/2026-12-31-v0.50.0-m4-g4-acceptance.md)。
+
 ## 0.49.0 — 2026-12-31
 
 - **M4-G0 里程碑 — 补齐 M2 Worker 增量回写执行闭环与 Run 级硬熔断**：

@@ -3,9 +3,22 @@ import { createHash, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { openTekonDatabase, type TekonDatabase } from '../db/connection.js';
+import {
+  HUB_WRITER_PROTOCOL_VERSION,
+  openTekonDatabase,
+  type TekonDatabase,
+} from '../db/connection.js';
+import { parseJsonObjectStrict } from '../db/json-strict.js';
+import { TekonDomainError } from '../workflow/errors.js';
+import { isProcessAlive, readHubLock, resolveHubLockPath } from './hub-lock.js';
+import {
+  isCanonicalReassignReservationId,
+  isCrossTargetCollisionRow,
+  quarantineForeignOrCrossTargetRowsInTx,
+  type RawOutboxRowForCollision,
+} from './outbox-collision.js';
 
-export const HUB_SCHEMA_VERSION = 5;
+export const HUB_SCHEMA_VERSION = 6;
 
 export function resolveTekonHome(userHome?: string): string {
   const base = userHome ?? process.env.TEKON_USER_HOME ?? homedir();
@@ -41,17 +54,115 @@ export function ensurePrivateFileMode(filePath: string): void {
   }
 }
 
-export function openHubDatabase(options: { userHome?: string; dbPath?: string } = {}): TekonDatabase {
+export function openHubDatabase(
+  options: { userHome?: string; dbPath?: string; readonly?: boolean; skipHubLockCheck?: boolean } = {},
+): TekonDatabase {
   const dbPath = options.dbPath ?? resolveHubDbPath(options.userHome);
-  ensurePrivateDir(join(dbPath, '..'));
-  const db = openTekonDatabase({ filename: dbPath });
-  ensurePrivateFileMode(dbPath);
-  migrateHubDatabase(db);
+  const isMemory = dbPath === ':memory:' || dbPath.startsWith('file::memory:');
+  if (!isMemory && !options.readonly) {
+    ensurePrivateDir(join(dbPath, '..'));
+  }
+  const db = openTekonDatabase({
+    filename: dbPath,
+    role: 'hub',
+    readonly: options.readonly,
+  });
+  if (!isMemory && !options.readonly) {
+    ensurePrivateFileMode(dbPath);
+  }
+  if (!options.readonly) {
+    migrateHubDatabase(db, {
+      userHome: options.userHome,
+      skipHubLockCheck: options.skipHubLockCheck || isMemory,
+    });
+  }
   return db;
 }
 
-export function migrateHubDatabase(db: TekonDatabase): void {
+export function migrateHubDatabase(
+  db: TekonDatabase,
+  options: { userHome?: string; skipHubLockCheck?: boolean } = {},
+): void {
+  // Exclusive upgrade gate ONLY when upgrading an existing pre-v6 file DB (never leave fresh/current WAL connections in EXCLUSIVE mode!)
+  const isFileDb =
+    !db.isReadOnlyConnection &&
+    db.filenamePath !== ':memory:' &&
+    !db.filenamePath.startsWith('file::memory:');
+  let needsUpgrade = false;
+  const preHasMig = db
+    .prepare("select 1 from sqlite_master where type = 'table' and name = 'hub_schema_migrations'")
+    .get();
+  if (preHasMig) {
+    const verRow = db
+      .prepare('select max(version) as max_ver from hub_schema_migrations')
+      .get() as { max_ver: number | null } | undefined;
+    const ver = verRow?.max_ver ?? 0;
+    if (ver > HUB_SCHEMA_VERSION) {
+      throw new TekonDomainError(
+        'SCHEMA_TOO_NEW_DOWNGRADE_FORBIDDEN',
+        `SCHEMA_TOO_NEW_DOWNGRADE_FORBIDDEN: Hub DB 版本 (${ver}) 高于当前程序支持版本 (${HUB_SCHEMA_VERSION})，禁止降级打开。`,
+        409,
+        { dbVersion: ver, supportedVersion: HUB_SCHEMA_VERSION },
+      );
+    }
+    needsUpgrade = ver > 0 && ver < HUB_SCHEMA_VERSION;
+  }
+
+  let heldExclusiveLockingMode = false;
+  if (isFileDb && needsUpgrade && !options.skipHubLockCheck) {
+    const lockPath = resolveHubLockPath(options.userHome);
+    const lockInfo = readHubLock(lockPath);
+    if (lockInfo && lockInfo.pid !== process.pid && isProcessAlive(lockInfo.pid)) {
+      throw new TekonDomainError(
+        'UPGRADE_REQUIRES_EXCLUSIVE_SHUTDOWN',
+        `UPGRADE_REQUIRES_EXCLUSIVE_SHUTDOWN: 检测到旧版 Hub 进程 (PID ${lockInfo.pid}) 仍在运行，请先停止该进程后再升级至 Hub Schema v${HUB_SCHEMA_VERSION}。`,
+        409,
+        { existingPid: lockInfo.pid, lockPath },
+      );
+    }
+    try {
+      const ckptRows = db.pragma('wal_checkpoint(TRUNCATE)') as Array<{ busy?: number }>;
+      if (ckptRows.some((r) => Number(r.busy ?? 0) !== 0)) {
+        throw new TekonDomainError(
+          'UPGRADE_REQUIRES_EXCLUSIVE_SHUTDOWN',
+          'UPGRADE_REQUIRES_EXCLUSIVE_SHUTDOWN: Hub DB 仍存在未关闭的并发 WAL 连接，请停止旧进程后再升级。',
+          409,
+        );
+      }
+      db.pragma('locking_mode = EXCLUSIVE');
+      heldExclusiveLockingMode = true;
+    } catch (err) {
+      if (err instanceof TekonDomainError) throw err;
+      throw new TekonDomainError(
+        'UPGRADE_REQUIRES_EXCLUSIVE_SHUTDOWN',
+        `UPGRADE_REQUIRES_EXCLUSIVE_SHUTDOWN: Hub DB 无法获取独占升级锁 (${err instanceof Error ? err.message : String(err)})，请关闭所有旧版 Hub/CLI 连接后重试。`,
+        409,
+      );
+    }
+  }
+
   const migrate = db.transaction(() => {
+    // Forward-version downgrade guard INSIDE exclusive transaction (closes A-MF-24!)
+    const hasMigrationsTable = db
+      .prepare(
+        "select 1 from sqlite_master where type = 'table' and name = 'hub_schema_migrations'",
+      )
+      .get();
+    if (hasMigrationsTable) {
+      const preRow = db
+        .prepare('select max(version) as max_ver from hub_schema_migrations')
+        .get() as { max_ver: number | null } | undefined;
+      const preVer = preRow?.max_ver ?? 0;
+      if (preVer > HUB_SCHEMA_VERSION) {
+        throw new TekonDomainError(
+          'SCHEMA_TOO_NEW_DOWNGRADE_FORBIDDEN',
+          `SCHEMA_TOO_NEW_DOWNGRADE_FORBIDDEN: Hub DB 版本 (${preVer}) 高于当前程序支持版本 (${HUB_SCHEMA_VERSION})，禁止降级打开。`,
+          409,
+          { dbVersion: preVer, supportedVersion: HUB_SCHEMA_VERSION },
+        );
+      }
+    }
+
     db.exec(`
       create table if not exists hub_schema_migrations (
         version integer primary key,
@@ -463,11 +574,569 @@ export function migrateHubDatabase(db: TekonDatabase): void {
     addColumnIfMissing('hub_worker_jobs', 'wip_pull_new_oid', 'text');
     addColumnIfMissing('hub_worker_jobs', 'wip_pull_artifact_id', 'text');
 
+    // -----------------------------------------------------------------------
+    // Hub Schema v6 (M4-G4: Worker First-Class Placement & Integrity)
+    // -----------------------------------------------------------------------
+    addColumnIfMissing('hub_worker_jobs', 'managed_by', "text not null default 'manual'");
+    addColumnIfMissing('hub_worker_jobs', 'legacy_migrated', 'integer not null default 0');
+    addColumnIfMissing('hub_worker_jobs', 'workspace_db_id', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'owner_workspace_db_id', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'anchor_committed', 'integer not null default 1');
+    addColumnIfMissing('hub_worker_jobs', 'dispatch_key', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'placement_json', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'required_labels_json', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'expected_run_execution_epoch', 'integer');
+    addColumnIfMissing('hub_worker_jobs', 'verified_write_scope_sha256', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_started_at', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'writeback_deadline_at', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'queue_ttl_remaining_ms', 'integer');
+    addColumnIfMissing('hub_worker_jobs', 'active_execution_token', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'cancel_source', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'stop_acked_attempt', 'integer');
+    addColumnIfMissing('hub_worker_jobs', 'stop_acked_lease_id', 'text');
+    addColumnIfMissing('hub_worker_jobs', 'stop_acked_stop_generation', 'integer');
+    addColumnIfMissing('hub_worker_jobs', 'stop_acked_at', 'text');
+    db.exec(`
+      create unique index if not exists idx_hub_worker_jobs_dispatch_key
+        on hub_worker_jobs(dispatch_key)
+        where dispatch_key is not null;
+    `);
+
+    addColumnIfMissing('hub_worker_reassign_intents', 'reservation_state', 'integer not null default 0');
+    addColumnIfMissing('hub_worker_reassign_intents', 'legacy_migrated', 'integer not null default 0');
+
+    addColumnIfMissing('hub_worker_budget_outbox', 'accounting_exception_reason', 'text');
+    addColumnIfMissing('hub_worker_budget_outbox', 'accounting_exception_at', 'text');
+    addColumnIfMissing('hub_worker_budget_outbox', 'accounting_exception_acked_at', 'text');
+    addColumnIfMissing('hub_worker_budget_outbox', 'accounting_exception_acked_by', 'text');
+    addColumnIfMissing('hub_worker_budget_outbox', 'accounting_exception_acked_by_kind', 'text');
+    addColumnIfMissing('hub_worker_budget_outbox', 'accounting_exception_ack_reason', 'text');
+    addColumnIfMissing('hub_worker_budget_outbox', 'notification_id', 'text');
+    addColumnIfMissing('hub_worker_budget_outbox', 'notification_conflict_evidence_json', 'text');
+    addColumnIfMissing('hub_worker_budget_outbox', 'notification_exception_reason', 'text');
+
+    db.exec(`
+      create table if not exists hub_meta (
+        id integer primary key check (id = 1),
+        snapshot_lock_domain_id text not null,
+        snapshot_lock_domain_path text not null,
+        min_writer_schema_version integer not null default 6,
+        upgraded_by_version text not null,
+        created_at text not null
+      );
+
+      create table if not exists hub_worker_job_attempts (
+        job_id text not null references hub_worker_jobs(id) on delete cascade,
+        attempt integer not null,
+        worker_id text,
+        lease_id text,
+        reservation_id text not null,
+        requires_approval integer not null default 0,
+        execution_token_hash text,
+        legacy_pre_upgrade_lease_id text,
+        started_proof_at text,
+        queued_at text not null,
+        initial_queue_ttl_ms integer not null,
+        frozen_in_epoch integer,
+        unfrozen_after_epoch integer not null default 0,
+        reservation_state integer,
+        dispatch_admitted integer,
+        ever_dispatch_admitted integer,
+        executed integer,
+        legacy_migrated integer not null default 0,
+        legacy_ack_at text,
+        stop_requested_generation integer,
+        stop_requested_at text,
+        stop_acked_generation integer,
+        stop_acked_at text,
+        stop_exit_verified integer not null default 0,
+        operator_exit_acked_at text,
+        stop_acked_tokens_json text,
+        stop_acked_cost_json text,
+        stop_acked_tokens_state text,
+        stop_acked_cost_state text,
+        stop_acked_pricing_json text,
+        created_at text not null,
+        updated_at text not null,
+        primary key (job_id, attempt)
+      );
+      create index if not exists idx_hub_worker_job_attempts_job
+        on hub_worker_job_attempts(job_id, attempt);
+
+      create table if not exists hub_worker_pending_classification_accounting (
+        idempotency_key text primary key,
+        project_id text not null,
+        run_id text not null,
+        job_id text not null,
+        attempt integer not null,
+        lease_id text,
+        accounting_action text not null check (
+          accounting_action in (
+            'enqueue_outbox',
+            'no_accounting_required',
+            'verify_zero_reservation_admitted',
+            'verify_zero_reservation_executed'
+          )
+        ),
+        invocation_id text,
+        reservation_id text,
+        source text,
+        attempt_units integer not null default 0,
+        reassignment_units integer not null default 0,
+        usage_json text,
+        unknown_reason text,
+        executed integer,
+        reservation_state integer,
+        dispatch_admitted integer,
+        source_event text not null,
+        created_at text not null,
+        resolved_at text,
+        resolution_kind text
+      );
+      create index if not exists idx_hub_worker_pending_class_job
+        on hub_worker_pending_classification_accounting(job_id, resolved_at);
+
+      create table if not exists hub_worker_outbox_quarantined_keys (
+        idempotency_key text primary key not null,
+        conflict_key text not null,
+        detected_at text not null
+      );
+
+      create table if not exists hub_worker_outbox_notification_blocks (
+        idempotency_key text primary key not null,
+        block_reason text not null check (
+          block_reason in (
+            'SOURCE_EVENT_MISSING',
+            'SOURCE_EVENT_CORRUPT',
+            'PROJECT_LINK_REVIEW_PENDING',
+            'HUB_JOB_PAYLOAD_CORRUPT'
+          )
+        ),
+        observed_notification_id text,
+        detail_json text,
+        blocked_at text not null,
+        updated_at text not null
+      );
+    `);
+
+    const nowIso = new Date().toISOString();
+
+    const hubMetaExists = db.prepare('select 1 from hub_meta where id = 1').get();
+    if (!hubMetaExists) {
+      db.prepare(
+        `insert into hub_meta
+         (id, snapshot_lock_domain_id, snapshot_lock_domain_path, min_writer_schema_version, upgraded_by_version, created_at)
+         values (1, ?, ?, ?, ?, ?)`,
+      ).run(
+        db.snapshotLockDomainId ?? `snapdom_hub_${randomUUID()}`,
+        db.snapshotLockDomainPath ?? db.filenamePath ?? ':memory:',
+        HUB_SCHEMA_VERSION,
+        '0.50.0',
+        nowIso,
+      );
+    }
+
+    // Re-check Hub schema version INSIDE exclusive transaction before v5 -> v6 data migration!
+    const insideVerRow = db
+      .prepare('select max(version) as max_ver from hub_schema_migrations')
+      .get() as { max_ver: number | null } | undefined;
+    const lockedPrevMaxVersion = insideVerRow?.max_ver ?? 0;
+    if (lockedPrevMaxVersion > HUB_SCHEMA_VERSION) {
+      throw new TekonDomainError(
+        'SCHEMA_TOO_NEW_DOWNGRADE_FORBIDDEN',
+        `SCHEMA_TOO_NEW_DOWNGRADE_FORBIDDEN: Hub DB 版本 (${lockedPrevMaxVersion}) 高于当前程序支持版本 (${HUB_SCHEMA_VERSION})，禁止降级打开。`,
+        409,
+        { dbVersion: lockedPrevMaxVersion, supportedVersion: HUB_SCHEMA_VERSION },
+      );
+    }
+
+    // Strict 3-step v5 -> v6 migration (only when upgrading from < 6)
+    if (lockedPrevMaxVersion > 0 && lockedPrevMaxVersion < HUB_SCHEMA_VERSION) {
+      migrateHubV5ToV6Data(db, nowIso);
+    }
+
+    // Install Hub v6 integrity & read-only quarantine triggers + universal v6 writer-protocol triggers
+    installHubV6Triggers(db);
+
     db.prepare(
       'insert or ignore into hub_schema_migrations (version, applied_at) values (?, ?)',
-    ).run(HUB_SCHEMA_VERSION, new Date().toISOString());
+    ).run(HUB_SCHEMA_VERSION, nowIso);
   });
-  migrate.immediate();
+  try {
+    migrate.exclusive();
+  } catch (err) {
+    if (err instanceof TekonDomainError && err.code === 'SCHEMA_TOO_NEW_DOWNGRADE_FORBIDDEN') {
+      throw err;
+    }
+    if (heldExclusiveLockingMode) {
+      try {
+        db.close();
+      } catch {
+        // ignore close error
+      }
+      throw new TekonDomainError(
+        'UPGRADE_REQUIRES_EXCLUSIVE_SHUTDOWN',
+        `UPGRADE_REQUIRES_EXCLUSIVE_SHUTDOWN: Hub DB 独占升级失败 (${err instanceof Error ? err.message : String(err)})。`,
+        409,
+      );
+    }
+    throw err;
+  } finally {
+    if (heldExclusiveLockingMode && !db.isClosed()) {
+      try {
+        db.pragma('locking_mode = NORMAL');
+        // In SQLite WAL mode, transitioning EXCLUSIVE -> NORMAL requires a write transaction to release the OS lock!
+        db.transaction(() => {}).immediate();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function migrateHubV5ToV6Data(db: TekonDatabase, nowIso: string): void {
+  // Step 1a: Mark legacy v5 jobs & backfill cancel_source strictly from hub_audit_events (never guess from attention_reason)
+  db.prepare(
+    `update hub_worker_jobs
+     set legacy_migrated = 1,
+         workspace_db_id = null,
+         owner_workspace_db_id = null`,
+  ).run();
+
+  const legacyJobs = db
+    .prepare(
+      `select id, project_id, run_id, status, attempt, assigned_worker_id, lease_id,
+              target_worker_id, requires_write, budget_reservation_attempted,
+              dispatch_admitted, last_progress_at, created_at, updated_at
+       from hub_worker_jobs`,
+    )
+    .all() as Array<{
+      id: string;
+      project_id: string;
+      run_id: string;
+      status: string;
+      attempt: number;
+      assigned_worker_id: string | null;
+      lease_id: string | null;
+      target_worker_id: string | null;
+      requires_write: number;
+      budget_reservation_attempted: number | null;
+      dispatch_admitted: number | null;
+      last_progress_at: string | null;
+      created_at: string;
+      updated_at: string;
+    }>;
+
+  const cancelAudits = db
+    .prepare(
+      `select project_id, payload from hub_audit_events
+       where type = 'hub.worker.job_cancelled'`,
+    )
+    .all() as Array<{ project_id: string | null; payload: string }>;
+
+  const cancelSourceByTriple = new Map<string, 'run_cancel' | 'operator' | 'conflict'>();
+  for (const ev of cancelAudits) {
+    const parsed = parseJsonObjectStrict(ev.payload);
+    if (!parsed.ok) continue;
+    const jobId = parsed.value.jobId;
+    const runId = parsed.value.runId;
+    const attempt = parsed.value.attempt;
+    if (typeof jobId !== 'string' || typeof runId !== 'string' || typeof attempt !== 'number') {
+      continue;
+    }
+    const key = `${ev.project_id ?? ''}\0${jobId}\0${runId}\0${attempt}`;
+    const kind: 'run_cancel' | 'operator' =
+      parsed.value.cascadedFromRun === true ? 'run_cancel' : 'operator';
+    const prev = cancelSourceByTriple.get(key);
+    if (prev && prev !== kind) {
+      cancelSourceByTriple.set(key, 'conflict');
+    } else {
+      cancelSourceByTriple.set(key, kind);
+    }
+  }
+
+  const defaultQueueTtlMs = 10 * 60 * 1000;
+  for (const job of legacyJobs) {
+    if (job.status === 'cancelled') {
+      const key = `${job.project_id}\0${job.id}\0${job.run_id}\0${job.attempt}`;
+      const src = cancelSourceByTriple.get(key);
+      if (src === 'run_cancel' || src === 'operator') {
+        db.prepare('update hub_worker_jobs set cancel_source = ? where id = ?').run(src, job.id);
+      }
+    }
+
+    const totalAttempts = Math.max(1, Number.isSafeInteger(job.attempt) ? job.attempt : 1);
+    const queuedAt = job.updated_at || job.created_at || nowIso;
+    const validResState =
+      job.budget_reservation_attempted === 0 ||
+      job.budget_reservation_attempted === 1 ||
+      job.budget_reservation_attempted === 2
+        ? job.budget_reservation_attempted
+        : null;
+    const validDispatched =
+      job.dispatch_admitted === 0 || job.dispatch_admitted === 1
+        ? job.dispatch_admitted
+        : null;
+
+    // Conservative requires_approval for migrated attempts
+    let reqApproval = 0;
+    if (job.requires_write === 1) {
+      if (!job.target_worker_id) {
+        reqApproval = 1;
+      } else {
+        const wRow = db
+          .prepare('select trust_zone, revoked_at from hub_workers where id = ?')
+          .get(job.target_worker_id) as
+          | { trust_zone: string; revoked_at: string | null }
+          | undefined;
+        if (!wRow || wRow.revoked_at !== null || wRow.trust_zone !== 'local') {
+          reqApproval = 1;
+        }
+      }
+    }
+
+    for (let a = 1; a <= totalAttempts; a += 1) {
+      const isCurrent = a === totalAttempts;
+      const isRunning = isCurrent && job.status === 'running';
+      const isQueuedOrLeased = isCurrent && (job.status === 'queued' || job.status === 'leased');
+      const isActiveLease = isCurrent && (job.status === 'leased' || job.status === 'running');
+
+      const workerId = isCurrent ? job.assigned_worker_id : null;
+      const leaseId = isCurrent ? job.lease_id : null;
+      const legacyPreUpgradeLeaseId = isActiveLease ? job.lease_id : null;
+      const resState = isCurrent ? validResState : null;
+      const dispAdmitted = isCurrent ? validDispatched : null;
+      const everDispAdmitted = isCurrent ? validDispatched : null;
+      const executed = isRunning ? 1 : isQueuedOrLeased ? 0 : null;
+      const startedProofAt = isCurrent && job.last_progress_at ? job.last_progress_at : null;
+      const reservationId = `wres:${job.id}:a${a}:inv1`;
+
+      db.prepare(
+        `insert or ignore into hub_worker_job_attempts (
+          job_id, attempt, worker_id, lease_id, reservation_id, requires_approval,
+          legacy_pre_upgrade_lease_id, started_proof_at, queued_at, initial_queue_ttl_ms,
+          reservation_state, dispatch_admitted, ever_dispatch_admitted, executed,
+          legacy_migrated, created_at, updated_at
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+      ).run(
+        job.id,
+        a,
+        workerId,
+        leaseId,
+        reservationId,
+        reqApproval,
+        legacyPreUpgradeLeaseId,
+        startedProofAt,
+        queuedAt,
+        defaultQueueTtlMs,
+        resState,
+        dispAdmitted,
+        everDispAdmitted,
+        executed,
+        job.created_at || nowIso,
+        nowIso,
+      );
+    }
+  }
+
+  // Step 1b: Mark legacy v5 reassign intents
+  db.prepare(
+    `update hub_worker_reassign_intents
+     set legacy_migrated = 1,
+         reservation_state = case
+           when status = 'committed' then 2
+           when status in ('aborted', 'pending') then 1
+           else 0
+         end`,
+  ).run();
+
+  // Step 2: Classify ALL existing hub_worker_budget_outbox rows via shared isCrossTargetCollisionRow
+  const allOutboxRows = db
+    .prepare(
+      `select rowid, idempotency_key, project_id, run_id, job_id, attempt,
+              invocation_id, reservation_id, source, attempt_units, reassignment_units,
+              unknown_reason, settled_at, accounting_exception_reason
+       from hub_worker_budget_outbox`,
+    )
+    .all() as RawOutboxRowForCollision[];
+
+  const quarantinedRowIds = new Set<number>();
+  for (const row of allOutboxRows) {
+    if (isCrossTargetCollisionRow(db, row)) {
+      if (row.rowid !== undefined) quarantinedRowIds.add(row.rowid);
+      quarantineForeignOrCrossTargetRowsInTx(db, [row], null, nowIso);
+    }
+  }
+
+  // Step 3: Backfill unknown_reason = 'MAYBE_UNPERSISTED' ONLY on non-colliding, non-quarantined
+  // historical unsettled reassign release rows that satisfy the FULL T689 reassign release identity check
+  for (const row of allOutboxRows) {
+    if (row.rowid !== undefined && quarantinedRowIds.has(row.rowid)) continue;
+    if (row.idempotency_key === null) continue;
+    if (
+      row.source !== 'release_reservation' ||
+      row.invocation_id !== 'reassign' ||
+      row.settled_at !== null ||
+      row.unknown_reason !== null ||
+      row.attempt_units !== 0 ||
+      row.reassignment_units !== 0 ||
+      row.reservation_id === null
+    ) {
+      continue;
+    }
+    if (isCrossTargetCollisionRow(db, row)) continue;
+
+    const job = db
+      .prepare('select id, project_id, run_id, attempt from hub_worker_jobs where id = ?')
+      .get(row.job_id) as
+      | { id: string; project_id: string; run_id: string; attempt: number }
+      | undefined;
+    if (!job) continue;
+
+    const intent = db
+      .prepare(
+        `select reservation_id, project_id, run_id, job_id, expected_attempt, next_attempt,
+                status, legacy_migrated, reservation_state
+         from hub_worker_reassign_intents
+         where reservation_id = ?`,
+      )
+      .get(row.reservation_id) as
+      | {
+          reservation_id: string;
+          project_id: string;
+          run_id: string;
+          job_id: string;
+          expected_attempt: number;
+          next_attempt: number;
+          status: string;
+          legacy_migrated: number;
+          reservation_state: number;
+        }
+      | undefined;
+    if (!intent) continue;
+
+    const validReassignRelease =
+      intent.legacy_migrated === 1 &&
+      intent.reservation_state === 1 &&
+      (intent.status === 'aborted' || intent.status === 'pending') &&
+      Number.isSafeInteger(intent.next_attempt) &&
+      intent.next_attempt >= 2 &&
+      intent.next_attempt <= job.attempt + 1 &&
+      intent.expected_attempt === intent.next_attempt - 1 &&
+      isCanonicalReassignReservationId(intent.reservation_id, intent.job_id, intent.next_attempt) &&
+      row.project_id === intent.project_id &&
+      row.run_id === intent.run_id &&
+      row.job_id === intent.job_id &&
+      row.attempt === intent.next_attempt &&
+      row.reservation_id === intent.reservation_id &&
+      row.idempotency_key === `orphan_release:${intent.reservation_id}` &&
+      job.project_id === intent.project_id &&
+      job.run_id === intent.run_id;
+
+    if (!validReassignRelease) continue;
+
+    db.prepare(
+      `update hub_worker_budget_outbox
+       set unknown_reason = 'MAYBE_UNPERSISTED'
+       where idempotency_key = ?
+         and unknown_reason is null
+         and settled_at is null
+         and not exists (
+           select 1 from hub_worker_outbox_quarantined_keys q
+           where q.idempotency_key = hub_worker_budget_outbox.idempotency_key
+         )`,
+    ).run(row.idempotency_key);
+  }
+}
+
+function installHubV6Triggers(db: TekonDatabase): void {
+  // 1. Unanchored or frozen job claim guard
+  db.exec(`
+    drop trigger if exists trg_hub_v6_unanchored_claim;
+    create trigger trg_hub_v6_unanchored_claim
+    before update of status on hub_worker_jobs
+    when NEW.status = 'leased'
+      and OLD.status = 'queued'
+      and (NEW.anchor_committed != 1 or NEW.queue_ttl_remaining_ms is not null)
+    begin
+      select raise(abort, 'HUB_SCHEMA_V6_UNANCHORED_OR_FROZEN_CLAIM');
+    end;
+  `);
+
+  // 2. hub_worker_budget_outbox NULL-key forbidden insert + quarantined/NULL-key read-only triggers
+  db.exec(`
+    drop trigger if exists trg_outbox_no_null_key_insert;
+    create trigger trg_outbox_no_null_key_insert
+    before insert on hub_worker_budget_outbox
+    when NEW.idempotency_key is null
+    begin
+      select raise(abort, 'HUB_OUTBOX_NULL_IDEMPOTENCY_KEY_FORBIDDEN');
+    end;
+
+    drop trigger if exists trg_outbox_quarantined_no_update;
+    create trigger trg_outbox_quarantined_no_update
+    before update on hub_worker_budget_outbox
+    begin
+      select case when OLD.idempotency_key is null
+        or NEW.idempotency_key is null
+        or exists (
+          select 1 from hub_worker_outbox_quarantined_keys q
+          where q.idempotency_key = OLD.idempotency_key
+        )
+        then raise(abort, 'HUB_OUTBOX_QUARANTINED_KEY_READONLY')
+      end;
+    end;
+
+    drop trigger if exists trg_outbox_quarantined_no_delete;
+    create trigger trg_outbox_quarantined_no_delete
+    before delete on hub_worker_budget_outbox
+    begin
+      select case when OLD.idempotency_key is null
+        or exists (
+          select 1 from hub_worker_outbox_quarantined_keys q
+          where q.idempotency_key = OLD.idempotency_key
+        )
+        then raise(abort, 'HUB_OUTBOX_QUARANTINED_KEY_READONLY')
+      end;
+    end;
+
+    drop trigger if exists trg_quarantined_keys_no_update;
+    create trigger trg_quarantined_keys_no_update
+    before update on hub_worker_outbox_quarantined_keys
+    begin
+      select raise(abort, 'HUB_QUARANTINED_KEYS_APPEND_ONLY');
+    end;
+
+    drop trigger if exists trg_quarantined_keys_no_delete;
+    create trigger trg_quarantined_keys_no_delete
+    before delete on hub_worker_outbox_quarantined_keys
+    begin
+      select raise(abort, 'HUB_QUARANTINED_KEYS_APPEND_ONLY');
+    end;
+  `);
+
+  // 3. Universal v6 writer-protocol triggers across ALL non-sqlite_* user tables
+  const tables = db
+    .prepare(
+      "select name from sqlite_master where type = 'table' and name not like 'sqlite_%'",
+    )
+    .all() as Array<{ name: string }>;
+
+  for (const { name } of tables) {
+    const safeIdent = name.replace(/"/gu, '""');
+    for (const op of ['insert', 'update', 'delete'] as const) {
+      const trigName = `trg_v6_writer_${op}_${name}`.replace(/"/gu, '""');
+      db.exec(`
+        drop trigger if exists "${trigName}";
+        create trigger "${trigName}"
+        before ${op} on "${safeIdent}"
+        when tekon_hub_writer_protocol_version() < ${HUB_WRITER_PROTOCOL_VERSION}
+        begin
+          select raise(abort, 'HUB_SCHEMA_V6_WRITER_REQUIRED');
+        end;
+      `);
+    }
+  }
 }
 
 export interface HubAuditEventRecord {

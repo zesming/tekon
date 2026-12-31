@@ -15,14 +15,32 @@ import {
 } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 
-import type { Artifact, ArtifactType } from '../types/domain.js';
+import { artifactSchema, type Artifact, type ArtifactType } from '../types/domain.js';
+import type { TekonDatabase } from '../db/connection.js';
 import type { TekonRepositories } from '../db/repositories.js';
 import { scanTextForSecrets } from '../security/secrets.js';
 
 export interface CreateArtifactStoreOptions {
   repoPath: string;
   repositories: TekonRepositories;
+  /** Optional authoritative Project DB for atomic v13 HWM + document-version ledger allocation. */
+  db?: TekonDatabase;
   maxPromptChars?: number;
+}
+
+/**
+ * Single canonical artifact relative path builder shared by write & repair verification.
+ */
+export function buildCanonicalArtifactRelativePath(
+  runId: string,
+  nodeId: string,
+  type: string,
+  version: number,
+): string {
+  const runSegment = assertSafePathSegment(runId);
+  const nodeSegment = assertSafePathSegment(nodeId);
+  const typeSegment = assertSafePathSegment(type);
+  return `.tekon/runs/${runSegment}/artifacts/${nodeSegment}/${typeSegment}.v${version}.md`;
 }
 
 export interface WriteArtifactInput {
@@ -166,8 +184,217 @@ export function createArtifactStore(
         );
       }
 
-      // Cross-node document family versioning when docKey is set; otherwise
-      // legacy per-(runId, nodeId, type) versioning.
+      const docFamily = docKey ?? input.type;
+      const contentSha256 = createHash('sha256').update(input.content).digest('hex');
+      const artifactId = input.id?.trim() || `artifact_${randomUUID()}`;
+      const createdAt = new Date().toISOString();
+
+      // Atomic v13 6-bound HWM + immutable ledger allocation when Project DB is provided
+      if (options.db) {
+        const db = options.db;
+        const alloc = db.transaction(() => {
+          const wf = db
+            .prepare('select quarantine_reason from workflow_instances where id = ?')
+            .get(input.runId) as { quarantine_reason: string | null } | undefined;
+          if (wf?.quarantine_reason) {
+            throw new Error(
+              `RUN_QUARANTINED: 运行 '${input.runId}' 已处于隔离状态 (${wf.quarantine_reason})，禁止写入新产物。`,
+            );
+          }
+
+          // Deterministic ID idempotent replay BEFORE allocating a new version or writing orphan files! (Closes B-MF-23!)
+          if (input.id?.trim()) {
+            const existingRow = db
+              .prepare(
+                `select id, run_id, node_id, type, version, path, sha256, size_bytes, summary,
+                        doc_key, title, pinned, archived, created_at
+                 from artifacts where id = ? and run_id = ?`,
+              )
+              .get(artifactId, input.runId) as
+              | {
+                  id: string;
+                  run_id: string;
+                  node_id: string;
+                  type: string;
+                  version: number;
+                  path: string;
+                  sha256: string;
+                  size_bytes: number;
+                  summary: string | null;
+                  doc_key: string | null;
+                  title: string | null;
+                  pinned: number;
+                  archived: number;
+                  created_at: string;
+                }
+              | undefined;
+            if (existingRow) {
+              if (
+                existingRow.sha256 !== contentSha256 ||
+                existingRow.node_id !== input.nodeId ||
+                existingRow.type !== input.type
+              ) {
+                throw new Error(
+                  `ARTIFACT_ID_CONFLICT: 确定性产物 ID '${artifactId}' 已存在但内容或归属不匹配，拒绝覆盖。`,
+                );
+              }
+              // Repair missing file on disk atomically if needed
+              const existingAbs = resolveSafeTekonPath(options.repoPath, existingRow.path);
+              if (!existsSync(existingAbs)) {
+                writeFileAtomically(existingAbs, input.content);
+              }
+              return artifactSchema.parse({
+                id: existingRow.id,
+                runId: existingRow.run_id,
+                nodeId: existingRow.node_id,
+                type: existingRow.type,
+                version: existingRow.version,
+                path: existingRow.path,
+                sha256: existingRow.sha256,
+                sizeBytes: existingRow.size_bytes,
+                summary: existingRow.summary ?? undefined,
+                docKey: existingRow.doc_key ?? undefined,
+                title: existingRow.title ?? undefined,
+                pinned: Boolean(existingRow.pinned),
+                archived: Boolean(existingRow.archived),
+                createdAt: existingRow.created_at,
+              });
+            }
+          }
+
+          const familyMax = Number(
+            (
+              db
+                .prepare(
+                  'select coalesce(max(version), 0) as m from artifacts where run_id = ? and coalesce(doc_key, type) = ?',
+                )
+                .get(input.runId, docFamily) as { m: number }
+            ).m,
+          );
+          const hwmMax = Number(
+            (
+              db
+                .prepare(
+                  'select coalesce(max_version, 0) as m from run_document_version_hwm where run_id = ? and doc_family = ?',
+                )
+                .get(input.runId, docFamily) as { m: number } | undefined
+            )?.m ?? 0,
+          );
+          const ledgerFamilyMax = Number(
+            (
+              db
+                .prepare(
+                  'select coalesce(max(version), 0) as m from run_document_version_ledger where run_id = ? and doc_family = ?',
+                )
+                .get(input.runId, docFamily) as { m: number }
+            ).m,
+          );
+          const attachmentMax = db
+            .prepare('select 1 from task_attachments where run_id = ? and doc_key = ? limit 1')
+            .get(input.runId, docFamily)
+            ? 1
+            : 0;
+          const nodeTypeMax = Number(
+            (
+              db
+                .prepare(
+                  'select coalesce(max(version), 0) as m from artifacts where run_id = ? and node_id = ? and type = ?',
+                )
+                .get(input.runId, input.nodeId, input.type) as { m: number }
+            ).m,
+          );
+          const ledgerNodeTypeMax = Number(
+            (
+              db
+                .prepare(
+                  `select coalesce(max(version), 0) as m from run_document_version_ledger
+                   where run_id = ? and source_kind = 'artifact' and node_id = ? and type = ?`,
+                )
+                .get(input.runId, input.nodeId, input.type) as { m: number }
+            ).m,
+          );
+
+          const nextVersion =
+            Math.max(
+              familyMax,
+              hwmMax,
+              ledgerFamilyMax,
+              attachmentMax,
+              nodeTypeMax,
+              ledgerNodeTypeMax,
+            ) + 1;
+          const relPath = buildCanonicalArtifactRelativePath(
+            input.runId,
+            input.nodeId,
+            input.type,
+            nextVersion,
+          );
+          const absPath = resolveSafeTekonPath(options.repoPath, relPath);
+          writeFileAtomically(absPath, input.content);
+
+          const sizeBytes = statSync(absPath).size;
+          const summary = input.summary ?? deriveSummary(input.content);
+          const parsedArtifact = artifactSchema.parse({
+            id: artifactId,
+            runId: input.runId,
+            nodeId: input.nodeId,
+            type: input.type,
+            version: nextVersion,
+            path: relPath,
+            sha256: contentSha256,
+            sizeBytes,
+            summary,
+            ...(docKey ? { docKey } : {}),
+            ...(input.title ? { title: input.title } : {}),
+            ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
+            createdAt,
+          });
+
+          db.prepare(
+            `insert into artifacts (
+               id, run_id, node_id, type, version, path, sha256, size_bytes, summary,
+               doc_key, title, pinned, archived, created_at
+             ) values (
+               @id, @runId, @nodeId, @type, @version, @path, @sha256, @sizeBytes, @summary,
+               @docKey, @title, @pinned, @archived, @createdAt
+             )`,
+          ).run({
+            ...parsedArtifact,
+            summary: parsedArtifact.summary ?? null,
+            docKey: parsedArtifact.docKey ?? null,
+            title: parsedArtifact.title ?? null,
+            pinned: parsedArtifact.pinned ? 1 : 0,
+            archived: parsedArtifact.archived ? 1 : 0,
+          });
+
+          db.prepare(
+            `insert into run_document_version_hwm (run_id, doc_family, max_version)
+             values (?, ?, ?)
+             on conflict(run_id, doc_family) do update set max_version = max(max_version, excluded.max_version)`,
+          ).run(input.runId, docFamily, nextVersion);
+
+          db.prepare(
+            `insert into run_document_version_ledger (
+               run_id, doc_family, version, source_kind, source_id, node_id, type, path, sha256
+             ) values (?, ?, ?, 'artifact', ?, ?, ?, ?, ?)`,
+          ).run(
+            input.runId,
+            docFamily,
+            nextVersion,
+            artifactId,
+            input.nodeId,
+            input.type,
+            relPath,
+            contentSha256,
+          );
+
+          return parsedArtifact;
+        }).immediate();
+
+        return alloc;
+      }
+
+      // Legacy fallback when caller only supplies mock repositories without Project DB
       let version: number;
       if (docKey) {
         const allRunArtifacts = await options.repositories.listArtifacts(
@@ -194,24 +421,29 @@ export function createArtifactStore(
           ) + 1;
       }
 
-      const relativePath = `.tekon/runs/${runSegment}/artifacts/${nodeSegment}/${input.type}.v${version}.md`;
+      const relativePath = buildCanonicalArtifactRelativePath(
+        runSegment,
+        nodeSegment,
+        input.type,
+        version,
+      );
       const absolutePath = resolveSafeTekonPath(options.repoPath, relativePath);
       writeFileAtomically(absolutePath, input.content);
 
       const artifact: Artifact = {
-        id: input.id?.trim() || `artifact_${randomUUID()}`,
+        id: artifactId,
         runId: input.runId,
         nodeId: input.nodeId,
         type: input.type,
         version,
         path: relativePath,
-        sha256: createHash('sha256').update(input.content).digest('hex'),
+        sha256: contentSha256,
         sizeBytes: statSync(absolutePath).size,
         summary: input.summary ?? deriveSummary(input.content),
         ...(docKey ? { docKey } : {}),
         ...(input.title ? { title: input.title } : {}),
         ...(input.pinned !== undefined ? { pinned: input.pinned } : {}),
-        createdAt: new Date().toISOString(),
+        createdAt,
       };
 
       return options.repositories.recordArtifact(artifact);

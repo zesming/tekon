@@ -684,7 +684,7 @@ export function revokeHubWorker(
     const wipDeadlineIso = new Date(Date.now() + 15 * 60 * 1000).toISOString();
     const toInterrupt = db
       .prepare(
-        `select id, project_id, run_id, attempt, dispatch_admitted, budget_reservation_attempted, payload_json
+        `select id, project_id, run_id, attempt, status, dispatch_admitted, budget_reservation_attempted, payload_json
          from hub_worker_jobs
          where assigned_worker_id = ? and status in ('leased', 'running')
            and (handoff_commit_state is null or handoff_commit_state != 'pending')
@@ -695,6 +695,7 @@ export function revokeHubWorker(
       project_id: string;
       run_id: string;
       attempt: number;
+      status: string;
       dispatch_admitted: number;
       budget_reservation_attempted: number;
       payload_json: string;
@@ -724,7 +725,11 @@ export function revokeHubWorker(
         isStandalone = false;
       }
       if (!isStandalone) {
-        if (row.dispatch_admitted === 1) {
+        const attRow = db
+          .prepare('select executed, reservation_state from hub_worker_job_attempts where job_id = ? and attempt = ?')
+          .get(row.id, row.attempt) as { executed: number | null; reservation_state: number | null } | undefined;
+        const wasActuallyExecuted = attRow ? attRow.executed === 1 : row.status === 'running';
+        if (wasActuallyExecuted) {
           db.prepare(
             `insert or ignore into hub_worker_budget_outbox (
                idempotency_key, project_id, run_id, job_id, attempt,
@@ -741,7 +746,7 @@ export function revokeHubWorker(
             nowIso,
             nowIso,
           );
-        } else if (Number(row.budget_reservation_attempted ?? 0) > 0) {
+        } else if (Number(row.budget_reservation_attempted ?? 0) > 0 || Number(attRow?.reservation_state ?? 0) >= 1) {
           db.prepare(
             `insert or ignore into hub_worker_budget_outbox (
                idempotency_key, project_id, run_id, job_id, attempt,
@@ -815,7 +820,7 @@ export function sweepExpiredWorkerLeases(
 
     const expiredJobs = db
       .prepare(
-        `select id, attempt, lease_id, assigned_worker_id, project_id, run_id, node_id, dispatch_admitted, budget_reservation_attempted, payload_json
+        `select id, attempt, status, lease_id, assigned_worker_id, project_id, run_id, node_id, dispatch_admitted, budget_reservation_attempted, payload_json
          from hub_worker_jobs
          where status in ('leased', 'running')
            and lease_expires_at is not null
@@ -826,6 +831,7 @@ export function sweepExpiredWorkerLeases(
       .all(nowIso) as Array<{
       id: string;
       attempt: number;
+      status: string;
       lease_id: string | null;
       assigned_worker_id: string | null;
       project_id: string;
@@ -876,7 +882,11 @@ export function sweepExpiredWorkerLeases(
         isStandalone = false;
       }
       if (!isStandalone) {
-        if (j.dispatch_admitted === 1) {
+        const attRow = db
+          .prepare('select executed, reservation_state from hub_worker_job_attempts where job_id = ? and attempt = ?')
+          .get(j.id, j.attempt) as { executed: number | null; reservation_state: number | null } | undefined;
+        const wasActuallyExecuted = attRow ? attRow.executed === 1 : j.status === 'running';
+        if (wasActuallyExecuted) {
           db.prepare(
             `insert or ignore into hub_worker_budget_outbox (
                idempotency_key, project_id, run_id, job_id, attempt,
@@ -893,8 +903,8 @@ export function sweepExpiredWorkerLeases(
             nowIso,
             nowIso,
           );
-        } else if (Number(j.budget_reservation_attempted ?? 0) > 0) {
-          // Undispatched lease expired AFTER reservation was attempted: enqueue durable `release_reservation` (0 attempts)!
+        } else if (Number(j.budget_reservation_attempted ?? 0) > 0 || Number(attRow?.reservation_state ?? 0) >= 1) {
+          // Undispatched or unstarted lease expired AFTER reservation was attempted: enqueue durable `release_reservation` (0 attempts)!
           db.prepare(
             `insert or ignore into hub_worker_budget_outbox (
                idempotency_key, project_id, run_id, job_id, attempt,
@@ -931,14 +941,24 @@ export function sweepExpiredWorkerLeases(
       });
     }
 
-    // Queued pin TTL expiration — NEVER touches hub_workers.active_jobs!
+    // Queued pin TTL expiration — NEVER touches hub_workers.active_jobs, frozen jobs,
+    // or engine jobs awaiting cross-boundary approval / Project anchor commit (closes B-MF-14 / C-MF-12!)
     const expiredQueued = db
       .prepare(
-        `select id, attempt, project_id, run_id, node_id, target_worker_id
-         from hub_worker_jobs
-         where status = 'queued'
-           and queue_deadline_at is not null
-           and queue_deadline_at <= ?`,
+        `select j.id, j.attempt, j.project_id, j.run_id, j.node_id, j.target_worker_id
+         from hub_worker_jobs j
+         left join hub_worker_job_attempts a on a.job_id = j.id and a.attempt = j.attempt
+         where j.status = 'queued'
+           and j.queue_ttl_remaining_ms is null
+           and j.queue_deadline_at is not null
+           and j.queue_deadline_at <= ?
+           and not (
+             j.managed_by = 'engine'
+             and (
+               j.anchor_committed = 0
+               or (coalesce(a.requires_approval, 0) = 1 and j.cross_boundary_approved = 0)
+             )
+           )`,
       )
       .all(nowIso) as Array<{
       id: string;
@@ -961,6 +981,7 @@ export function sweepExpiredWorkerLeases(
            where id = ?
              and attempt = ?
              and status = 'queued'
+             and queue_ttl_remaining_ms is null
              and queue_deadline_at is not null
              and queue_deadline_at <= ?`,
         )

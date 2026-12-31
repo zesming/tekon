@@ -154,6 +154,9 @@ function statusLabel(task: TaskDetail): string {
   if (task.status === 'failed') return '失败';
   if (task.status === 'paused' && task.pauseReason === 'confirm_checkpoint') return '待确认';
   if (task.status === 'paused' && task.pauseReason === 'merge_conflict') return '待解决合并冲突';
+  if (task.status === 'paused' && task.pauseReason === 'awaiting_worker_approval') return '待审批远端执行';
+  if (task.status === 'paused' && task.pauseReason === 'worker_attention') return '远端需处理';
+  if (task.status === 'paused' && task.pauseReason === 'budget_exceeded') return '预算熔断';
   if (task.status === 'paused') return '已暂停';
   return '运行中';
 }
@@ -391,6 +394,17 @@ export function WorkbenchPage() {
   const [bpSaveName, setBpSaveName] = useState('');
   const [bpSaveOpen, setBpSaveOpen] = useState(false);
   const [busyControl, setBusyControl] = useState(false);
+  const [budgetAckUnknownTokens, setBudgetAckUnknownTokens] = useState(false);
+  const [budgetAckUnknownCost, setBudgetAckUnknownCost] = useState(false);
+  const [budgetFanoutInput, setBudgetFanoutInput] = useState<string>('');
+  const budgetResetRunId = activeTask?.runId ?? null;
+  const budgetResetFactVer = activeTask?.budget?.budgetFactVersion ?? 0;
+  useEffect(() => {
+    // Reset explicit unknown-consumption acknowledgments whenever Run or budgetFactVersion changes! (MF-09)
+    setBudgetAckUnknownTokens(false);
+    setBudgetAckUnknownCost(false);
+    setBudgetFanoutInput('');
+  }, [budgetResetRunId, budgetResetFactVer]);
 
   // ── P1-A External Handoff Form State ──
   const [handoffSummary, setHandoffSummary] = useState('');
@@ -990,7 +1004,17 @@ export function WorkbenchPage() {
     const gen = authContextGenRef.current;
     setBusyControl(true);
     try {
-      const res = await rpc.call('task.resume', { runId: targetRunId });
+      const resumeMode =
+        currentTask.pauseReason === 'budget_exceeded'
+          ? ('budget' as const)
+          : currentTask.pauseReason === 'user_pause'
+            ? ('user_pause' as const)
+            : ('auto' as const);
+      const res = await rpc.call('task.resume', {
+        runId: targetRunId,
+        expectedDecisionVersion: currentTask.decisionVersion,
+        resumeMode,
+      });
       if (gen !== authContextGenRef.current) return;
       if (routeRunIdRef.current === targetRunId) setActiveTask(res.task);
       await refreshTaskList();
@@ -2394,6 +2418,313 @@ export function WorkbenchPage() {
                       </div>
                     ) : null}
 
+                    {/* M4-G4: Cross-Boundary Remote Worker Approval Card */}
+                    {currentTask.status === 'paused' &&
+                    currentTask.pauseReason === 'awaiting_worker_approval' ? (
+                      <div className="wb-action-strip amber" style={{ marginBottom: 12 }} data-testid="worker-approval-card">
+                        {currentTask.nodes
+                          .filter(
+                            (n) =>
+                              Boolean(n.activeWorkerJobId) &&
+                              n.pauseReason === 'awaiting_worker_approval' &&
+                              Boolean(n.activeWorkerAttempt) &&
+                              Boolean(n.resolvedWorkerId || n.placement?.workerId),
+                          )
+                          .map((n) => (
+                            <div key={n.id} className="wb-as-row" style={{ marginBottom: 4 }}>
+                              <div>
+                                <strong className="wb-as-title">
+                                  等待跨边界远端执行审批：{n.name}
+                                </strong>
+                                <div style={{ fontSize: 12, color: 'var(--text-s)', marginTop: 2 }}>
+                                  目标节点：{n.resolvedWorkerId || n.placement?.workerId || '远端 Worker'} ·
+                                  Job <span className="wb-mono">{n.activeWorkerJobId}</span>
+                                </div>
+                              </div>
+                              <div className="wb-as-btns">
+                                <button
+                                  type="button"
+                                  className="wb-btn wb-btn-xs wb-btn-primary"
+                                  data-testid={`approve-worker-btn-${n.id}`}
+                                  disabled={busyControl}
+                                  onClick={async () => {
+                                    const targetRunId = currentTask.runId;
+                                    const gen = authContextGenRef.current;
+                                    setBusyControl(true);
+                                    try {
+                                      await rpc.call('worker.approveCrossBoundary', {
+                                        jobId: n.activeWorkerJobId!,
+                                        ...(n.resolvedWorkerId || n.placement?.workerId
+                                          ? { targetWorkerId: n.resolvedWorkerId || n.placement?.workerId }
+                                          : {}),
+                                        ...(n.activeWorkerAttempt ? { expectedAttempt: n.activeWorkerAttempt } : {}),
+                                        expectedNodeAttemptGeneration: n.attemptGeneration,
+                                      });
+                                      if (gen !== authContextGenRef.current) return;
+                                      const refreshed = await rpc.call('task.get', { runId: targetRunId });
+                                      if (gen !== authContextGenRef.current) return;
+                                      if (routeRunIdRef.current === targetRunId) setActiveTask(refreshed.task);
+                                      await refreshTaskList();
+                                      notify('已批准远端执行，工作流将继续运行');
+                                    } catch (err) {
+                                      if (gen === authContextGenRef.current) {
+                                        notify(err instanceof Error ? err.message : '审批失败');
+                                      }
+                                    } finally {
+                                      if (gen === authContextGenRef.current) setBusyControl(false);
+                                    }
+                                  }}
+                                >
+                                  批准远端执行
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                      </div>
+                    ) : null}
+
+                    {/* M4-G4: Budget Exceeded Recovery Card (C5-MF-16) */}
+                    {currentTask.status === 'paused' &&
+                    currentTask.pauseReason === 'budget_exceeded' &&
+                    currentTask.budget ? (
+                      <div className="wb-action-strip amber" style={{ marginBottom: 12 }} data-testid="budget-exceeded-card">
+                        <div className="wb-as-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+                          <div>
+                            <strong className="wb-as-title">预算上限触发停机</strong>
+                            <div style={{ fontSize: 12, color: 'var(--text-s)', marginTop: 2 }}>
+                              {currentTask.budget.trip?.reason
+                                ? `触发原因：${currentTask.budget.trip.reason}（维度 ${currentTask.budget.trip.dimension}） · `
+                                : ''}
+                              当前已用：{currentTask.budget.usage.tokens} tokens / $
+                              {currentTask.budget.usage.costUsd.toFixed(4)} / {currentTask.budget.usage.attempts} 次尝试
+                            </div>
+                          </div>
+                          {((currentTask.budget?.usage?.unknownTokensCount ?? 0) > 0 ||
+                            (currentTask.budget?.usage?.unknownCostCount ?? 0) > 0 ||
+                            currentTask.budget?.limits?.maxParallelFanout !== undefined) && (
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8, fontSize: 12 }}>
+                              {(currentTask.budget?.usage?.unknownTokensCount ?? 0) > 0 && (
+                                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                                  <input
+                                    type="checkbox"
+                                    data-testid="budget-ack-unknown-tokens-checkbox"
+                                    checked={budgetAckUnknownTokens}
+                                    onChange={(e) => setBudgetAckUnknownTokens(e.target.checked)}
+                                  />
+                                  <span>
+                                    我已确认历史存在 {currentTask.budget?.usage?.unknownTokensCount} 条未知 Token 消耗记录
+                                  </span>
+                                </label>
+                              )}
+                              {(currentTask.budget?.usage?.unknownCostCount ?? 0) > 0 && (
+                                <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                                  <input
+                                    type="checkbox"
+                                    data-testid="budget-ack-unknown-cost-checkbox"
+                                    checked={budgetAckUnknownCost}
+                                    onChange={(e) => setBudgetAckUnknownCost(e.target.checked)}
+                                  />
+                                  <span>
+                                    我已确认历史存在 {currentTask.budget?.usage?.unknownCostCount} 条未知费用消耗记录
+                                  </span>
+                                </label>
+                              )}
+                              {currentTask.budget?.limits?.maxParallelFanout !== undefined && (
+                                <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                                  <span>调整最大并行扇出（maxParallelFanout）：</span>
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    data-testid="budget-max-fanout-input"
+                                    value={
+                                      budgetFanoutInput ||
+                                      String(Math.max(currentTask.budget.limits.maxParallelFanout + 2, 2))
+                                    }
+                                    onChange={(e) => setBudgetFanoutInput(e.target.value)}
+                                    style={{ width: 72, padding: '2px 6px' }}
+                                  />
+                                </label>
+                              )}
+                            </div>
+                          )}
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs wb-btn-primary"
+                              data-testid="budget-raise-and-resume-btn"
+                              disabled={
+                                busyControl ||
+                                ((currentTask.budget?.usage?.unknownTokensCount ?? 0) > 0 && !budgetAckUnknownTokens) ||
+                                ((currentTask.budget?.usage?.unknownCostCount ?? 0) > 0 && !budgetAckUnknownCost)
+                              }
+                              onClick={async () => {
+                                const targetRunId = currentTask.runId;
+                                const gen = authContextGenRef.current;
+                                const curLim = currentTask.budget?.limits ?? {};
+                                const curUsage = currentTask.budget?.usage;
+                                const parsedFanout = Number(budgetFanoutInput);
+                                const nextFanout =
+                                  curLim.maxParallelFanout !== undefined
+                                    ? Number.isInteger(parsedFanout) && parsedFanout >= 1
+                                      ? parsedFanout
+                                      : Math.max(curLim.maxParallelFanout + 2, (curUsage?.activeFanout ?? 0) + 2)
+                                    : undefined;
+                                const nextBudget = {
+                                  ...(curLim.maxTokens !== undefined
+                                    ? { maxTokens: Math.max(curLim.maxTokens * 2, (curUsage?.tokens ?? 0) + 10_000) }
+                                    : {}),
+                                  ...(curLim.maxCostUsd !== undefined
+                                    ? { maxCostUsd: Number(Math.max(curLim.maxCostUsd * 2, (curUsage?.costUsd ?? 0) + 5).toFixed(4)) }
+                                    : {}),
+                                  ...(curLim.maxAttempts !== undefined
+                                    ? { maxAttempts: Math.max(curLim.maxAttempts + 4, (curUsage?.attempts ?? 0) + 4) }
+                                    : {}),
+                                  ...(curLim.maxReassignments !== undefined
+                                    ? { maxReassignments: Math.max(curLim.maxReassignments + 2, (curUsage?.reassignments ?? 0) + 2) }
+                                    : {}),
+                                  ...(nextFanout !== undefined
+                                    ? { maxParallelFanout: nextFanout }
+                                    : {}),
+                                };
+                                setBusyControl(true);
+                                try {
+                                  const updRes = await rpc.call('task.updateBudget', {
+                                    runId: targetRunId,
+                                    budget: Object.keys(nextBudget).length > 0 ? nextBudget : null,
+                                    expectedDecisionVersion: currentTask.decisionVersion,
+                                    expectedBudgetFactVersion: currentTask.budget?.budgetFactVersion ?? 0,
+                                    acknowledgeUnknownTokens: budgetAckUnknownTokens,
+                                    acknowledgeUnknownCost: budgetAckUnknownCost,
+                                  });
+                                  if (gen !== authContextGenRef.current) return;
+                                  const resRes = await rpc.call('task.resume', {
+                                    runId: targetRunId,
+                                    expectedDecisionVersion: updRes.task.decisionVersion,
+                                    resumeMode: 'budget',
+                                  });
+                                  if (gen !== authContextGenRef.current) return;
+                                  if (routeRunIdRef.current === targetRunId) setActiveTask(resRes.task);
+                                  setBudgetAckUnknownTokens(false);
+                                  setBudgetAckUnknownCost(false);
+                                  setBudgetFanoutInput('');
+                                  await refreshTaskList();
+                                  notify('已调高预算并恢复运行');
+                                } catch (err) {
+                                  if (gen === authContextGenRef.current) {
+                                    notify(err instanceof Error ? err.message : '预算恢复失败');
+                                  }
+                                } finally {
+                                  if (gen === authContextGenRef.current) setBusyControl(false);
+                                }
+                              }}
+                            >
+                              调高预算并恢复运行
+                            </button>
+                            <button
+                              type="button"
+                              className="wb-btn wb-btn-xs"
+                              data-testid="budget-clear-and-resume-btn"
+                              disabled={
+                                busyControl ||
+                                ((currentTask.budget?.usage?.unknownTokensCount ?? 0) > 0 && !budgetAckUnknownTokens) ||
+                                ((currentTask.budget?.usage?.unknownCostCount ?? 0) > 0 && !budgetAckUnknownCost)
+                              }
+                              onClick={async () => {
+                                const targetRunId = currentTask.runId;
+                                const gen = authContextGenRef.current;
+                                setBusyControl(true);
+                                try {
+                                  const updRes = await rpc.call('task.updateBudget', {
+                                    runId: targetRunId,
+                                    budget: null,
+                                    expectedDecisionVersion: currentTask.decisionVersion,
+                                    expectedBudgetFactVersion: currentTask.budget?.budgetFactVersion ?? 0,
+                                    acknowledgeUnknownTokens: budgetAckUnknownTokens,
+                                    acknowledgeUnknownCost: budgetAckUnknownCost,
+                                  });
+                                  if (gen !== authContextGenRef.current) return;
+                                  const resRes = await rpc.call('task.resume', {
+                                    runId: targetRunId,
+                                    expectedDecisionVersion: updRes.task.decisionVersion,
+                                    resumeMode: 'budget',
+                                  });
+                                  if (gen !== authContextGenRef.current) return;
+                                  if (routeRunIdRef.current === targetRunId) setActiveTask(resRes.task);
+                                  setBudgetAckUnknownTokens(false);
+                                  setBudgetAckUnknownCost(false);
+                                  setBudgetFanoutInput('');
+                                  await refreshTaskList();
+                                  notify('已解除预算限制并恢复运行');
+                                } catch (err) {
+                                  if (gen === authContextGenRef.current) {
+                                    notify(err instanceof Error ? err.message : '解除预算失败');
+                                  }
+                                } finally {
+                                  if (gen === authContextGenRef.current) setBusyControl(false);
+                                }
+                              }}
+                            >
+                              解除预算限制并恢复
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {/* M4-G4: Remote Placement Blocked / Worker Attention Card */}
+                    {currentTask.status === 'paused' &&
+                    currentTask.pauseReason === 'worker_attention' ? (
+                      <div className="wb-action-strip rose" style={{ marginBottom: 12 }} data-testid="worker-attention-card">
+                        <div className="wb-as-row">
+                          <div>
+                            <strong className="wb-as-title">远端执行位置需要处理</strong>
+                            <div style={{ fontSize: 12, color: 'var(--text-s)', marginTop: 2 }}>
+                              {currentTask.nodes
+                                .filter((n) => n.attentionMessage)
+                                .map((n) => `${n.name}: ${n.attentionMessage}`)
+                                .join('；') || '请检查目标 Worker 在线状态或执行结果后重试。'}
+                            </div>
+                          </div>
+                          {currentTask.nodes.some((n) =>
+                            n.attentionMessage?.startsWith('PLACEMENT_BLOCKED:'),
+                          ) ? (
+                            <div className="wb-as-btns">
+                              <button
+                                type="button"
+                                className="wb-btn wb-btn-xs wb-btn-primary"
+                                data-testid="reprobe-placement-btn"
+                                disabled={busyControl}
+                                onClick={async () => {
+                                  const targetRunId = currentTask.runId;
+                                  const gen = authContextGenRef.current;
+                                  setBusyControl(true);
+                                  try {
+                                    const res = await rpc.call('task.resume', {
+                                      runId: targetRunId,
+                                      expectedDecisionVersion: currentTask.decisionVersion,
+                                      resumeMode: 'attention',
+                                    });
+                                    if (gen !== authContextGenRef.current) return;
+                                    if (routeRunIdRef.current === targetRunId) setActiveTask(res.task);
+                                    await refreshTaskList();
+                                    notify('已重新探测远端执行节点');
+                                  } catch (err) {
+                                    if (gen === authContextGenRef.current) {
+                                      notify(err instanceof Error ? err.message : '重新探测失败');
+                                    }
+                                  } finally {
+                                    if (gen === authContextGenRef.current) setBusyControl(false);
+                                  }
+                                }}
+                              >
+                                重新探测并继续
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+                    ) : null}
+
                     {/* M1a D5: Fan-In Merge Conflict Resolution Card */}
                     {currentTask.pauseReason === 'merge_conflict' && currentTask.mergeConflict ? (
                       <div className="wb-action-strip rose" style={{ marginBottom: 12 }} data-testid="merge-conflict-card">
@@ -2535,6 +2866,20 @@ export function WorkbenchPage() {
                               {node.reuseAnchorOrder ? (
                                 <span className="wb-tb-tag" title="复用同角色历史会话">
                                   ↻ 续接 #{node.reuseAnchorOrder}
+                                </span>
+                              ) : null}
+                              {node.placement && node.placement.mode !== 'local' ? (
+                                <span
+                                  className="wb-tb-tag"
+                                  data-testid={`placement-badge-${node.id}`}
+                                  title={`执行位置：${node.placement.mode}${node.resolvedWorkerId ? ` (${node.resolvedWorkerId})` : ''}`}
+                                >
+                                  {node.placement.mode === 'pin' ? '📌 远端固定' : '↗ 优先远端'}
+                                  {node.resolvedWorkerId
+                                    ? ` · ${node.resolvedWorkerId.slice(0, 12)}`
+                                    : node.placement.workerId
+                                      ? ` · ${node.placement.workerId.slice(0, 12)}`
+                                      : ''}
                                 </span>
                               ) : null}
                               {node.isMergeNode ? (
