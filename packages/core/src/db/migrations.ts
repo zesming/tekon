@@ -7,7 +7,7 @@ import {
 import { parseJsonObjectStrict } from './json-strict.js';
 import { TekonDomainError } from '../workflow/errors.js';
 
-export const PROJECT_SCHEMA_VERSION = 13;
+export const PROJECT_SCHEMA_VERSION = 14;
 const WORK_USABLE_SCHEMA_VERSION = PROJECT_SCHEMA_VERSION;
 
 function assertIntegrityOk(db: TekonDatabase): void {
@@ -1046,7 +1046,83 @@ export function migrateDatabase(db: TekonDatabase): void {
         version integer not null,
         primary key (run_id, doc_family, version)
       );
+
+      -- Project Schema v14 (M4-G2: Orchestrator Command Ledger, Post-Commit Outbox & Orthogonal Run Questions)
+      create table if not exists orchestrator_command_ledger (
+        principal_id text not null,
+        project_id text not null,
+        command_type text not null,
+        idempotency_key text not null,
+        command_id text not null unique,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        payload_sha256 text not null,
+        expected_decision_version integer,
+        expected_attempt_generation integer,
+        resulting_decision_version integer not null,
+        accepted_response_json text not null,
+        created_at text not null,
+        primary key (principal_id, project_id, command_type, idempotency_key)
+      );
+      create index if not exists idx_orch_cmd_ledger_run
+        on orchestrator_command_ledger(run_id, created_at);
+
+      create table if not exists orchestrator_post_commit_outbox (
+        id text primary key,
+        dedup_key text not null unique,
+        command_id text not null,
+        run_id text not null,
+        action_kind text not null
+          check (action_kind in ('hub_audit_mirror', 'cancel_remote_jobs', 'freeze_queued_jobs', 'unfreeze_queued_jobs')),
+        payload_json text not null,
+        attempts integer not null default 0,
+        last_error text,
+        completed_at text,
+        created_at text not null,
+        updated_at text not null
+      );
+      create index if not exists idx_orch_outbox_pending
+        on orchestrator_post_commit_outbox(completed_at, created_at);
+
+      create table if not exists run_questions (
+        id text primary key,
+        run_id text not null references workflow_instances(id) on delete cascade,
+        node_id text,
+        asked_by_principal_id text not null,
+        asked_by_principal_kind text not null,
+        question_text text not null,
+        options_json text not null default '[]',
+        status text not null default 'open'
+          check (status in ('open', 'answered', 'expired', 'cancelled')),
+        expires_at text,
+        answer_text text,
+        selected_option text,
+        answered_by_principal_id text,
+        answered_by_principal_kind text,
+        answered_at text,
+        created_at text not null,
+        updated_at text not null
+      );
+      create index if not exists idx_run_questions_run_status
+        on run_questions(run_id, status, created_at);
     `);
+
+    addColumnIfMissing(db, 'workflow_instances', 'planning_generation', 'integer not null default 0');
+    addColumnIfMissing(db, 'workflow_instances', 'blueprint_origin_principal_id', 'text');
+    addColumnIfMissing(db, 'workflow_instances', 'blueprint_origin_source', 'text');
+    addColumnIfMissing(db, 'workflow_instances', 'cancelled_by_principal_id', 'text');
+    addColumnIfMissing(db, 'workflow_instances', 'cancelled_by_principal_kind', 'text');
+
+    addColumnIfMissing(db, 'nodes', 'ephemeral_placement_override_json', 'text');
+    addColumnIfMissing(db, 'nodes', 'last_diagnostic_code', 'text');
+    addColumnIfMissing(db, 'nodes', 'last_diagnostic_source', 'text');
+
+    addColumnIfMissing(db, 'artifacts', 'origin_kind', "text not null default 'local'");
+    addColumnIfMissing(db, 'artifacts', 'origin_worker_id', 'text');
+    addColumnIfMissing(db, 'artifacts', 'origin_job_id', 'text');
+
+    addColumnIfMissing(db, 'task_context_entries', 'origin_kind', "text not null default 'local'");
+    addColumnIfMissing(db, 'task_context_entries', 'origin_worker_id', 'text');
+    addColumnIfMissing(db, 'task_context_entries', 'origin_job_id', 'text');
 
     const nowIso = new Date().toISOString();
 
@@ -1066,6 +1142,12 @@ export function migrateDatabase(db: TekonDatabase): void {
         PROJECT_SCHEMA_VERSION,
         nowIso,
       );
+    } else {
+      db.prepare(
+        `update project_instance_meta
+         set min_writer_schema_version = ?
+         where id = 1 and min_writer_schema_version < ?`,
+      ).run(PROJECT_SCHEMA_VERSION, PROJECT_SCHEMA_VERSION);
     }
 
     // Re-check schema_migrations max version INSIDE the exclusive transaction (closes A-MF-24 race!)
@@ -1082,12 +1164,17 @@ export function migrateDatabase(db: TekonDatabase): void {
       );
     }
 
-    // One-time v12 -> v13 Stage 1 data migration (pure Project DB, zero Hub writes)
-    if (lockedPrevMaxVersion < PROJECT_SCHEMA_VERSION) {
+    // One-time v12 -> v13 Stage 1 data migration (ONLY when upgrading from < 13 — NEVER re-run on v13 -> v14!)
+    if (lockedPrevMaxVersion > 0 && lockedPrevMaxVersion < 13) {
       migrateProjectV12ToV13Data(db, nowIso);
     }
 
-    // Install v13 domain integrity triggers + universal v13 writer-protocol triggers
+    // One-time v13 -> v14 fail-closed provenance backfill for historical artifacts & context entries
+    if (lockedPrevMaxVersion > 0 && lockedPrevMaxVersion < 14) {
+      migrateProjectV13ToV14Provenance(db);
+    }
+
+    // Install v14 domain integrity triggers + universal v14 writer-protocol triggers
     installProjectV13Triggers(db);
 
     db.prepare(
@@ -1595,6 +1682,7 @@ function installProjectV13Triggers(db: TekonDatabase): void {
     AND typeof(NEW.reserved_cost_usd) IN ('integer', 'real') AND NEW.reserved_cost_usd >= 0
     AND (NEW.kind != 'worker_job' OR (NEW.attempt_units = 1 AND NEW.reassignment_units = 0 AND NEW.fanout_slots = 1))
     AND (NEW.kind != 'worker_reassign' OR (NEW.attempt_units = 0 AND NEW.reassignment_units = 1 AND NEW.fanout_slots = 0))
+    AND (NEW.kind != 'orchestrator_reassign' OR (NEW.attempt_units = 0 AND NEW.reassignment_units = 1 AND NEW.fanout_slots = 0))
   `;
 
   db.exec(`
@@ -1617,7 +1705,17 @@ function installProjectV13Triggers(db: TekonDatabase): void {
     end;
   `);
 
-  // 3. Universal v13 writer-protocol triggers across ALL non-sqlite_* user tables
+  // 3. Universal v14 writer-protocol triggers across ALL non-sqlite_* user tables
+  // Drop legacy v13 writer triggers first while preserving all domain integrity triggers.
+  const oldWriterTriggers = db
+    .prepare(
+      "select name from sqlite_master where type = 'trigger' and name like 'trg_v13_writer_%'",
+    )
+    .all() as Array<{ name: string }>;
+  for (const { name } of oldWriterTriggers) {
+    db.exec(`drop trigger if exists "${name.replace(/"/gu, '""')}";`);
+  }
+
   const tables = db
     .prepare(
       "select name from sqlite_master where type = 'table' and name not like 'sqlite_%'",
@@ -1627,18 +1725,54 @@ function installProjectV13Triggers(db: TekonDatabase): void {
   for (const { name } of tables) {
     const safeIdent = name.replace(/"/gu, '""');
     for (const op of ['insert', 'update', 'delete'] as const) {
-      const trigName = `trg_v13_writer_${op}_${name}`.replace(/"/gu, '""');
+      const trigName = `trg_v14_writer_${op}_${name}`.replace(/"/gu, '""');
       db.exec(`
         drop trigger if exists "${trigName}";
         create trigger "${trigName}"
         before ${op} on "${safeIdent}"
         when tekon_project_writer_protocol_version() < ${PROJECT_WRITER_PROTOCOL_VERSION}
         begin
-          select raise(abort, 'PROJECT_SCHEMA_V13_WRITER_REQUIRED');
+          select raise(abort, 'PROJECT_SCHEMA_V14_WRITER_REQUIRED');
         end;
       `);
     }
   }
+}
+
+function migrateProjectV13ToV14Provenance(db: TekonDatabase): void {
+  // Backfill historical artifacts fail-closed:
+  // 1) Explicit worker artifacts -> remote_worker
+  // Backfill artifact & handoff/followup provenance strictly fail-closed:
+  // 1) Deterministic worker artifact IDs -> remote_worker
+  // 2) Deterministic external handoff artifact IDs -> external_handoff
+  // 3) ALL remaining pre-v14 artifacts whose per-row provenance cannot be positively proven -> unknown_legacy (untrusted)
+  //    (Never treat NULL placement_kind as local, and never infer local from an unrelated attempt on the same node.)
+  // 4) Pre-v14 task_context_entries (handoff/followup): deterministic worker IDs -> remote_worker;
+  //    all remaining rows whose per-row provenance cannot be positively proven -> unknown_legacy (untrusted).
+  db.exec(`
+    update artifacts
+    set origin_kind = 'remote_worker'
+    where id like 'artifact_wjob_%';
+
+    update artifacts
+    set origin_kind = 'external_handoff'
+    where origin_kind = 'local'
+      and id like 'artifact_ext_%';
+
+    update artifacts
+    set origin_kind = 'unknown_legacy'
+    where origin_kind = 'local';
+
+    update task_context_entries
+    set origin_kind = 'remote_worker'
+    where kind in ('handoff', 'followup', 'compaction_summary')
+      and id like 'ctx_wjob_%';
+
+    update task_context_entries
+    set origin_kind = 'unknown_legacy'
+    where origin_kind = 'local'
+      and kind in ('handoff', 'followup', 'compaction_summary');
+  `);
 }
 
 function addColumnIfMissing(

@@ -431,6 +431,8 @@ export async function createApiCaller(
   });
   const workbenchRouters = createWorkbenchRouters({
     runtime: workbenchRuntime,
+    db,
+    writeQueue,
     repoPath: projectContext.projectRoot,
     builtInRolesDir,
     builtInWorkflowsDir,
@@ -465,17 +467,25 @@ export async function createApiCaller(
     handoff: workbenchRouters.handoff,
     diff: workbenchRouters.diff,
     escape: workbenchRouters.escape,
+    orchestrator: workbenchRouters.orchestrator,
     progress: createProgressRouter(context),
     session: createSessionRouter(context),
     sessions,
     bus,
     db,
+    writeQueue,
     projectRoot: projectContext.projectRoot,
     async notifyWorkerJobEvent(runId: string) {
       await workbenchRuntime.notifyWorkerJobEvent(runId);
     },
     async reconcileRemoteWorkerJobs(runId: string) {
       await workbenchRuntime.reconcileRemoteWorkerJobs(runId);
+    },
+    async sweepExpiredRunQuestions(runId?: string) {
+      return workbenchRuntime.sweepExpiredRunQuestions(runId);
+    },
+    async flushOrchestratorOutbox(ctx, opts) {
+      return workbenchRuntime.flushOrchestratorOutbox(ctx, opts);
     },
     async close() {
       // Stop admitting automation work, detach listeners, clear timers, and

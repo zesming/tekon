@@ -17,15 +17,15 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 import Database from 'better-sqlite3';
 
 import { TekonDomainError } from '../workflow/errors.js';
 
-export const PROJECT_WRITER_PROTOCOL_VERSION = 13;
-export const HUB_WRITER_PROTOCOL_VERSION = 6;
+export const PROJECT_WRITER_PROTOCOL_VERSION = 14;
+export const HUB_WRITER_PROTOCOL_VERSION = 7;
 
 export type TekonDatabaseRole = 'project' | 'hub';
 
@@ -409,6 +409,151 @@ export async function withProjectLifecycleLock<T>(
     releaseInProc();
     if (inProcessLifecycleMutexes.get(canonicalRepo) === chained) {
       inProcessLifecycleMutexes.delete(canonicalRepo);
+    }
+  }
+}
+
+const heldOrchestratorAuthLocksAls = new AsyncLocalStorage<Set<string>>();
+const inProcessOrchestratorAuthMutexes = new Map<string, Promise<void>>();
+const syncHeldOrchestratorAuthLocks = new Set<string>();
+
+function resolveOrchestratorAuthLockPath(
+  userHome?: string,
+  hubDbPath?: string,
+): { lockDir: string; lockDbPath: string; key: string } | null {
+  if (hubDbPath && (hubDbPath === ':memory:' || hubDbPath.startsWith('file::memory:'))) {
+    return null;
+  }
+  let hubDir: string;
+  if (hubDbPath && !userHome) {
+    hubDir = dirname(resolve(hubDbPath));
+  } else {
+    const baseHome = resolve(userHome ?? process.env.TEKON_USER_HOME ?? homedir());
+    const canonicalHome = existsSync(baseHome) ? realpathSync(baseHome) : baseHome;
+    hubDir = join(canonicalHome, '.tekon', 'hub');
+  }
+  const canonicalHubDir = existsSync(hubDir) ? realpathSync(hubDir) : hubDir;
+  const lockDir = join(canonicalHubDir, 'locks');
+  ensureSafeLockDir(lockDir);
+  assertNotSymlink(lockDir, 'ORCHESTRATOR_AUTH_LOCK_SYMLINK');
+  const lockDbPath = join(lockDir, 'orchestrator-auth.lock.sqlite');
+  assertNotSymlink(lockDbPath, 'ORCHESTRATOR_AUTH_LOCK_SYMLINK');
+  return { lockDir, lockDbPath, key: lockDbPath };
+}
+
+/**
+ * Layer 2 cross-process serialization lock shared by:
+ * - `orchestrator.*` final auth-check + Project DB commit window
+ * - `revokeHubPrincipal` (when revoking an `orchestrator` principal)
+ * - `rebindHubProjectPath` / `removeHubProject`
+ * Global lock ordering: Layer 1 (`withProjectLifecycleLock`) -> Layer 2 (`withOrchestratorAuthLock`) -> Layer 3 (`writeQueue` / Project TX).
+ * Hub admin writes NEVER acquire Layer 1, guaranteeing deadlock freedom.
+ */
+export function withOrchestratorAuthLockSync<T>(
+  userHome: string | undefined,
+  fn: () => T,
+  options: { busyTimeoutMs?: number; hubDbPath?: string } = {},
+): T {
+  const resolved = resolveOrchestratorAuthLockPath(userHome, options.hubDbPath);
+  if (!resolved) {
+    return fn();
+  }
+  const { lockDbPath, key } = resolved;
+  const heldAsync = heldOrchestratorAuthLocksAls.getStore();
+  if (heldAsync?.has(key) || syncHeldOrchestratorAuthLocks.has(key)) {
+    throw new TekonDomainError(
+      'ORCHESTRATOR_AUTH_LOCK_REENTRANT',
+      `ORCHESTRATOR_AUTH_LOCK_REENTRANT: 检测到对 '${key}' 的层 2 同步主控鉴权锁重入。`,
+      500,
+    );
+  }
+  let lockDb: Database.Database | null = null;
+  try {
+    assertPreOpenRegularFileIfExists(lockDbPath, 'ORCHESTRATOR_AUTH_LOCK_SYMLINK');
+    lockDb = new Database(lockDbPath);
+    ensurePrivateFile(lockDbPath);
+    const busyMs = Math.max(500, Math.min(60_000, options.busyTimeoutMs ?? 30_000));
+    lockDb.pragma(`busy_timeout = ${busyMs}`);
+    lockDb.exec('BEGIN EXCLUSIVE');
+    syncHeldOrchestratorAuthLocks.add(key);
+    try {
+      return fn();
+    } finally {
+      syncHeldOrchestratorAuthLocks.delete(key);
+      try {
+        lockDb.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+    }
+  } finally {
+    if (lockDb) {
+      try {
+        lockDb.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export async function withOrchestratorAuthLock<T>(
+  userHome: string | undefined,
+  fn: () => Promise<T> | T,
+  options: { busyTimeoutMs?: number; hubDbPath?: string } = {},
+): Promise<T> {
+  const resolved = resolveOrchestratorAuthLockPath(userHome, options.hubDbPath);
+  if (!resolved) {
+    return await fn();
+  }
+  const { lockDbPath, key } = resolved;
+  const held = heldOrchestratorAuthLocksAls.getStore();
+  if (held?.has(key)) {
+    throw new TekonDomainError(
+      'ORCHESTRATOR_AUTH_LOCK_REENTRANT',
+      `ORCHESTRATOR_AUTH_LOCK_REENTRANT: 检测到对 '${key}' 的层 2 主控鉴权锁重入。`,
+      500,
+    );
+  }
+  const prev = inProcessOrchestratorAuthMutexes.get(key) ?? Promise.resolve();
+  let releaseInProc!: () => void;
+  const current = new Promise<void>((r) => {
+    releaseInProc = r;
+  });
+  const chained = prev.then(() => current);
+  inProcessOrchestratorAuthMutexes.set(key, chained);
+
+  await prev;
+  let lockDb: Database.Database | null = null;
+  try {
+    assertPreOpenRegularFileIfExists(lockDbPath, 'ORCHESTRATOR_AUTH_LOCK_SYMLINK');
+    lockDb = new Database(lockDbPath);
+    ensurePrivateFile(lockDbPath);
+    const busyMs = Math.max(500, Math.min(60_000, options.busyTimeoutMs ?? 30_000));
+    lockDb.pragma(`busy_timeout = ${busyMs}`);
+    lockDb.exec('BEGIN EXCLUSIVE');
+    const nextHeld = new Set(held ?? []);
+    nextHeld.add(key);
+    try {
+      return await heldOrchestratorAuthLocksAls.run(nextHeld, fn);
+    } finally {
+      try {
+        lockDb.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+    }
+  } finally {
+    if (lockDb) {
+      try {
+        lockDb.close();
+      } catch {
+        // ignore
+      }
+    }
+    releaseInProc();
+    if (inProcessOrchestratorAuthMutexes.get(key) === chained) {
+      inProcessOrchestratorAuthMutexes.delete(key);
     }
   }
 }

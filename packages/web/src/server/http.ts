@@ -29,13 +29,16 @@ import {
   cancelWorkerJobsForRun,
   checkCompletionUsagePricingMismatch,
   claimNextWorkerJob,
+  collectFreezeEpochReblockCandidates,
   completeWorkerJob,
   consumeStepUpToken,
   createGitBundleForRef,
   createOwnerLocalPrincipal,
   describeArtifactBytes,
   enqueueWorkerBudgetSettlementInTx,
+  executeOrchestratorQueryStatus,
   findHubWorkerByPrincipalId,
+  flushOrchestratorPostCommitOutbox,
   getHubProject,
   getHubSettings,
   getProjectWorkspaceDbId,
@@ -44,6 +47,7 @@ import {
   handleWorkerJobStopAckLocked,
   hasScope,
   heartbeatWorker,
+  inspectPrincipalToken,
   isGitRepoDir,
   isOwnerPrincipal,
   markWorkerJobDispatchAdmitted,
@@ -61,6 +65,8 @@ import {
   releaseWorkerBudgetReservationChecked,
   renewWorkerJobLease,
   renewWorkerJobLeaseWithStopCheck,
+  enqueueOrchestratorOutboxInTx,
+  requeueUnstartedLeasedJobForQuestionInTx,
   sanitizeToolsLockForTransport,
   startWorkerJobLease,
   storeWorkerArtifactBytes,
@@ -75,6 +81,7 @@ import {
   type AgentDiscoveryRegistry,
   type ArtifactDescriptor,
   type DeviceSurface,
+  type HubPrincipal,
   type ProviderAdapterResolver,
   type WorkerCapabilities,
   type WorkerPolicySummary,
@@ -82,6 +89,7 @@ import {
 import {
   dispatchApiCall,
 } from './api/root.js';
+import type { RpcCallContext } from './api/context.js';
 import { ApiError } from './api/errors.js';
 import { webProjectScope } from './api/queries.js';
 import { procedureSpecs, type ProcedureName } from '../shared/rpc-contract.js';
@@ -89,10 +97,15 @@ import { resolveProjectRoot } from './project-context.js';
 import { handleSessionEventsSse, handleWorkspaceSummarySse } from './sse.js';
 import {
   assertNoQueryStringToken,
+  auditAnyOrchestratorCandidateDenial,
   authenticateRequestPrincipal,
   authorizePrincipalForProcedure,
+  extractCredentialCandidates,
   extractHeaderToken,
+  extractQueryTokenValues,
   isRequestPrincipalStillActive,
+  ORCHESTRATOR_RPC_WHITELIST,
+  recordAccessDenialAudit,
 } from './hub-auth.js';
 import {
   createHubManager,
@@ -251,6 +264,14 @@ export async function createWebServer(
       try {
         assertNoQueryStringToken(request.url);
       } catch (err) {
+        const queryTokens = extractQueryTokenValues(request.url);
+        const headerTokens = extractCredentialCandidates(request).distinctTokens;
+        await auditAnyOrchestratorCandidateDenial(hub.hubDb, [...queryTokens, ...headerTokens], {
+          targetPath: rawPathname,
+          httpMethod: request.method,
+          reasonCode: 'QUERY_TOKEN_FORBIDDEN',
+          userHome: hub.userHome,
+        });
         writeJson(response, 400, {
           error: {
             code: 'BAD_REQUEST',
@@ -263,6 +284,27 @@ export async function createWebServer(
 
     // Health check endpoint for Hub single-instance lock verification
     if (request.method === 'GET' && rawPathname === '/api/hub/ping') {
+      const headerTokens = extractCredentialCandidates(request).distinctTokens;
+      if (headerTokens.length > 0) {
+        const check = await auditAnyOrchestratorCandidateDenial(hub.hubDb, headerTokens, {
+          targetPath: '/api/hub/ping',
+          httpMethod: request.method,
+          reasonCode: 'ORCHESTRATOR_ENDPOINT_FORBIDDEN',
+          userHome: hub.userHome,
+        });
+        if (check.foundOrchestrator) {
+          const hasActive = check.inspections.some(
+            (i) => i.state === 'active' && i.principal.kind === 'orchestrator',
+          );
+          writeJson(response, hasActive ? 403 : 401, {
+            error: {
+              code: hasActive ? 'FORBIDDEN' : 'UNAUTHORIZED',
+              message: 'ORCHESTRATOR_ENDPOINT_FORBIDDEN: 主控主体禁止访问 /api/hub/ping。',
+            },
+          });
+          return;
+        }
+      }
       writeJson(response, 200, {
         ok: true,
         version: TEKON_CORE_VERSION,
@@ -273,6 +315,27 @@ export async function createWebServer(
 
     // M1b: Zero-Trust single-use pairing code redemption (strictly rate-limited!)
     if (rawPathname === '/api/pair/redeem') {
+      const headerTokens = extractCredentialCandidates(request).distinctTokens;
+      if (headerTokens.length > 0) {
+        const check = await auditAnyOrchestratorCandidateDenial(hub.hubDb, headerTokens, {
+          targetPath: '/api/pair/redeem',
+          httpMethod: request.method,
+          reasonCode: 'ORCHESTRATOR_ENDPOINT_FORBIDDEN',
+          userHome: hub.userHome,
+        });
+        if (check.foundOrchestrator) {
+          const hasActive = check.inspections.some(
+            (i) => i.state === 'active' && i.principal.kind === 'orchestrator',
+          );
+          writeJson(response, hasActive ? 403 : 401, {
+            error: {
+              code: hasActive ? 'FORBIDDEN' : 'UNAUTHORIZED',
+              message: 'ORCHESTRATOR_ENDPOINT_FORBIDDEN: 主控主体禁止访问配对接口。',
+            },
+          });
+          return;
+        }
+      }
       await handlePairRedeem({
         hub,
         request,
@@ -487,7 +550,24 @@ async function handleRpc(input: {
   publicUrl?: string;
   trustProxy?: boolean;
 }): Promise<void> {
+  const rawSurfaceHeaderEarly =
+    typeof input.request.headers['x-tekon-surface'] === 'string'
+      ? input.request.headers['x-tekon-surface'].trim()
+      : '';
+  const requestSurfaceEarly: DeviceSurface =
+    rawSurfaceHeaderEarly === 'pwa' || rawSurfaceHeaderEarly === 'cli'
+      ? rawSurfaceHeaderEarly
+      : 'web';
+
   if (input.request.method !== 'POST') {
+    const hdrTokens = extractCredentialCandidates(input.request).distinctTokens;
+    await auditAnyOrchestratorCandidateDenial(input.hub.hubDb, hdrTokens, {
+      targetPath: '/api/rpc',
+      httpMethod: input.request.method,
+      reasonCode: 'METHOD_NOT_ALLOWED',
+      surface: requestSurfaceEarly,
+      userHome: input.hub.userHome,
+    });
     writeJson(input.response, 405, {
       error: { code: 'BAD_REQUEST', message: 'Only POST is supported' },
     });
@@ -509,18 +589,63 @@ async function handleRpc(input: {
       // Keep strict 1 MB cap for unauthenticated / invalid tokens
     }
 
-    const body = (await readJson(input.request, bodyLimit)) as {
-      path?: unknown;
-      input?: unknown;
-      projectId?: unknown;
-    };
-    if (typeof body.path !== 'string') {
-      throw new ApiError('BAD_REQUEST', 'RPC path is required');
+    let rawBody: unknown;
+    try {
+      rawBody = await readJson(input.request, bodyLimit);
+    } catch (parseErr) {
+      const hdrTokens = extractCredentialCandidates(input.request).distinctTokens;
+      await auditAnyOrchestratorCandidateDenial(input.hub.hubDb, hdrTokens, {
+        targetPath: '/api/rpc',
+        httpMethod: input.request.method,
+        reasonCode: 'INVALID_JSON',
+        surface: requestSurfaceEarly,
+        userHome: input.hub.userHome,
+      });
+      throw parseErr;
     }
 
-    // Origin (exact scheme + host) + Sec-Fetch-Site check for every procedure
-    const spec = procedureSpecs[body.path as ProcedureName];
-    assertRequestAllowed(input.request, input.expectedScheme);
+    // R3-07: Valid JSON literal `null`, primitives, or arrays MUST be rejected & audited BEFORE reading `body.input`!
+    if (!rawBody || typeof rawBody !== 'object' || Array.isArray(rawBody)) {
+      const hdrTokens = extractCredentialCandidates(input.request).distinctTokens;
+      await auditAnyOrchestratorCandidateDenial(input.hub.hubDb, hdrTokens, {
+        targetPath: '/api/rpc',
+        httpMethod: input.request.method,
+        reasonCode: 'INVALID_JSON',
+        surface: requestSurfaceEarly,
+        userHome: input.hub.userHome,
+      });
+      throw new ApiError('BAD_REQUEST', 'RPC request body must be a JSON object');
+    }
+    const body = rawBody as { path?: unknown; input?: unknown; projectId?: unknown };
+
+    const bodyInputObj =
+      body.input && typeof body.input === 'object' && !Array.isArray(body.input)
+        ? (body.input as Record<string, unknown>)
+        : null;
+    const safeAuditRunId =
+      bodyInputObj && typeof bodyInputObj.runId === 'string' && bodyInputObj.runId.trim()
+        ? bodyInputObj.runId.trim().slice(0, 128)
+        : null;
+    const safeAuditIdempKey =
+      bodyInputObj &&
+      typeof bodyInputObj.idempotencyKey === 'string' &&
+      bodyInputObj.idempotencyKey.trim()
+        ? bodyInputObj.idempotencyKey.trim().slice(0, 128)
+        : null;
+
+    if (typeof body.path !== 'string') {
+      const allCand = extractCredentialCandidates(input.request, body.input);
+      await auditAnyOrchestratorCandidateDenial(input.hub.hubDb, allCand.distinctTokens, {
+        targetPath: '/api/rpc',
+        httpMethod: input.request.method,
+        runId: safeAuditRunId,
+        idempotencyKey: safeAuditIdempKey,
+        reasonCode: 'BAD_REQUEST',
+        surface: requestSurfaceEarly,
+        userHome: input.hub.userHome,
+      });
+      throw new ApiError('BAD_REQUEST', 'RPC path is required');
+    }
 
     const headerProjectId =
       typeof input.request.headers['x-project-id'] === 'string'
@@ -530,6 +655,65 @@ async function handleRpc(input: {
       (typeof body.projectId === 'string' && body.projectId.trim()) ||
       headerProjectId ||
       input.hub.defaultProjectId;
+
+    // Origin (exact scheme + host) + Sec-Fetch-Site check for every procedure
+    // Audit ALL 3 credential slots (Authorization, X-Session-Token, body.input.token) on ORIGIN_REJECTED!
+    const spec = procedureSpecs[body.path as ProcedureName];
+    try {
+      assertRequestAllowed(input.request, input.expectedScheme);
+    } catch (originErr) {
+      const allCand = extractCredentialCandidates(input.request, body.input);
+      await auditAnyOrchestratorCandidateDenial(input.hub.hubDb, allCand.distinctTokens, {
+        targetPath: body.path,
+        httpMethod: input.request.method,
+        projectId: requestedProjectId,
+        runId: safeAuditRunId,
+        idempotencyKey: safeAuditIdempKey,
+        reasonCode: 'ORIGIN_REJECTED',
+        surface: requestSurfaceEarly,
+        userHome: input.hub.userHome,
+      });
+      throw originErr;
+    }
+
+    // M4-G2: 3-slot credential conflict detection (Authorization, X-Session-Token, body.input.token)
+    const credSlots = extractCredentialCandidates(input.request, body.input);
+    if (credSlots.hasConflict) {
+      let auditedAny = false;
+      for (const tok of credSlots.distinctTokens) {
+        const insp = inspectPrincipalToken(input.hub.hubDb, tok);
+        if (insp.state !== 'unknown') {
+          auditedAny = true;
+          await recordAccessDenialAudit(input.hub.hubDb, {
+            inspection: insp,
+            targetPath: body.path,
+            httpMethod: input.request.method,
+            projectId: requestedProjectId,
+            runId: safeAuditRunId,
+            idempotencyKey: safeAuditIdempKey,
+            reasonCode: 'CONFLICTING_AUTH_TOKENS',
+            surface: requestSurfaceEarly,
+            userHome: input.hub.userHome,
+          });
+        }
+      }
+      if (!auditedAny) {
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          targetPath: body.path,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          runId: safeAuditRunId,
+          idempotencyKey: safeAuditIdempKey,
+          reasonCode: 'CONFLICTING_AUTH_TOKENS',
+          surface: requestSurfaceEarly,
+          userHome: input.hub.userHome,
+        });
+      }
+      throw new ApiError(
+        'UNAUTHORIZED',
+        'CONFLICTING_AUTH_TOKENS: 请求同时携带多个不同的认证令牌槽位，已拒绝。',
+      );
+    }
 
     // MF-04 + MF-B2 (#3): Anonymous loopback whitelist MUST verify direct loopback socket AND NO reverse proxy / forwarded headers!
     const ANONYMOUS_LOOPBACK_WHITELIST = new Set<string>([
@@ -552,12 +736,7 @@ async function handleRpc(input: {
       typeof input.request.headers['x-tekon-stepup-token'] === 'string'
         ? input.request.headers['x-tekon-stepup-token'].trim()
         : '';
-    const rawSurfaceHeader =
-      typeof input.request.headers['x-tekon-surface'] === 'string'
-        ? input.request.headers['x-tekon-surface'].trim()
-        : '';
-    const requestSurface: DeviceSurface =
-      rawSurfaceHeader === 'pwa' || rawSurfaceHeader === 'cli' ? rawSurfaceHeader : 'web';
+    const requestSurface: DeviceSurface = requestSurfaceEarly;
     let hasValidStepUp = false;
 
     const tryConsumeStepUp = (
@@ -584,14 +763,91 @@ async function handleRpc(input: {
     };
 
     const rawHeaderToken = extractHeaderToken(input.request);
+    const singleToken = credSlots.distinctTokens[0] ?? '';
     let principal: ReturnType<typeof authenticateRequestPrincipal> | null = null;
     if (rawHeaderToken) {
-      principal = authenticateRequestPrincipal({
-        request: input.request,
-        hubDb: input.hub.hubDb,
-        legacySessionPath: input.sessionPath,
-        defaultProjectId: input.hub.defaultProjectId,
-      });
+      const insp = inspectPrincipalToken(input.hub.hubDb, rawHeaderToken);
+      if (insp.state === 'revoked' || insp.state === 'expired' || insp.state === 'user_disabled') {
+        const reasonCode =
+          insp.state === 'revoked'
+            ? 'TOKEN_REVOKED'
+            : insp.state === 'expired'
+              ? 'TOKEN_EXPIRED'
+              : 'USER_DISABLED';
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          inspection: insp,
+          targetPath: body.path,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          runId: safeAuditRunId,
+          idempotencyKey: safeAuditIdempKey,
+          reasonCode,
+          surface: requestSurface,
+          userHome: input.hub.userHome,
+        });
+        throw new ApiError('UNAUTHORIZED', `${reasonCode}: 认证令牌已失效或被吊销。`);
+      }
+      try {
+        principal = authenticateRequestPrincipal({
+          request: input.request,
+          hubDb: input.hub.hubDb,
+          legacySessionPath: input.sessionPath,
+          defaultProjectId: input.hub.defaultProjectId,
+        });
+      } catch (authErr) {
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          inspection: insp,
+          targetPath: body.path,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          runId: safeAuditRunId,
+          idempotencyKey: safeAuditIdempKey,
+          reasonCode: 'INVALID_TOKEN',
+          surface: requestSurface,
+          userHome: input.hub.userHome,
+        });
+        throw authErr;
+      }
+    } else if (singleToken) {
+      // Body-only token inspection before legacy token path so revoked/expired/orchestrator body tokens are ALWAYS audited!
+      const insp = inspectPrincipalToken(input.hub.hubDb, singleToken);
+      if (insp.state === 'revoked' || insp.state === 'expired' || insp.state === 'user_disabled') {
+        const reasonCode =
+          insp.state === 'revoked'
+            ? 'TOKEN_REVOKED'
+            : insp.state === 'expired'
+              ? 'TOKEN_EXPIRED'
+              : 'USER_DISABLED';
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          inspection: insp,
+          targetPath: body.path,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          runId: safeAuditRunId,
+          idempotencyKey: safeAuditIdempKey,
+          reasonCode,
+          surface: requestSurface,
+          userHome: input.hub.userHome,
+        });
+        throw new ApiError('UNAUTHORIZED', `${reasonCode}: 认证令牌已失效或被吊销。`);
+      }
+      if (insp.state === 'active' && insp.principal.kind === 'orchestrator') {
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          inspection: insp,
+          targetPath: body.path,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          runId: safeAuditRunId,
+          idempotencyKey: safeAuditIdempKey,
+          reasonCode: 'ORCHESTRATOR_BODY_TOKEN_FORBIDDEN',
+          surface: requestSurface,
+          userHome: input.hub.userHome,
+        });
+        throw new ApiError(
+          'FORBIDDEN',
+          'ORCHESTRATOR_BODY_TOKEN_FORBIDDEN: 主控主体禁止使用旧版 body.input.token 认证，请使用 Authorization Bearer 请求头。',
+        );
+      }
     }
 
     const extractResourceId = () => {
@@ -606,7 +862,43 @@ async function handleRpc(input: {
           : '';
     };
 
-    if (spec && spec.auth === 'session') {
+    const resolveDualAuditProjectTarget = () => {
+      const m = input.hub.getMountedProjectApi(requestedProjectId);
+      return m ? { db: m.db, repoPath: m.projectRoot, writeQueue: m.writeQueue } : null;
+    };
+
+    const runAuthorizeWithDenialAudit = async (p: HubPrincipal) => {
+      try {
+        authorizePrincipalForProcedure({
+          principal: p,
+          path: body.path as string,
+          projectId: requestedProjectId,
+          rawInput: body.input,
+          hasValidStepUp,
+        });
+      } catch (authzErr) {
+        const msg = authzErr instanceof Error ? authzErr.message : String(authzErr);
+        const reasonCode = msg.split(':')[0]?.trim() || 'FORBIDDEN';
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          principal: p,
+          targetPath: body.path as string,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          runId: safeAuditRunId,
+          idempotencyKey: safeAuditIdempKey,
+          reasonCode,
+          surface: requestSurface,
+          userHome: input.hub.userHome,
+          projectAuditTarget: resolveDualAuditProjectTarget(),
+        });
+        throw authzErr;
+      }
+    };
+
+    // M4-G2: Active `orchestrator` principal MUST pass strict whitelist & project-scope check BEFORE any other branch!
+    if (principal?.kind === 'orchestrator') {
+      await runAuthorizeWithDenialAudit(principal);
+    } else if (spec && spec.auth === 'session') {
       principal =
         principal ??
         authenticateRequestPrincipal({
@@ -620,24 +912,12 @@ async function handleRpc(input: {
       } else if (body.path === 'device.createPasskeyRegChallenge') {
         tryConsumeStepUp(principal, 'device.registerPasskey', 'self', requestedProjectId);
       }
-      authorizePrincipalForProcedure({
-        principal,
-        path: body.path,
-        projectId: requestedProjectId,
-        rawInput: body.input,
-        hasValidStepUp,
-      });
+      await runAuthorizeWithDenialAudit(principal);
     } else if (principal) {
       if (body.path === 'delivery.createPr') {
         tryConsumeStepUp(principal, 'delivery.createPr', extractResourceId(), requestedProjectId);
       }
-      authorizePrincipalForProcedure({
-        principal,
-        path: body.path,
-        projectId: requestedProjectId,
-        rawInput: body.input,
-        hasValidStepUp,
-      });
+      await runAuthorizeWithDenialAudit(principal);
     } else if (spec && spec.auth === 'token') {
       // MF-04: Normalize legacy token-in-body into a verified Principal and run unified Hub authorization!
       if (requestedProjectId !== input.hub.defaultProjectId) {
@@ -667,13 +947,7 @@ async function handleRpc(input: {
       if (body.path === 'delivery.createPr') {
         tryConsumeStepUp(principal, 'delivery.createPr', extractResourceId(), requestedProjectId);
       }
-      authorizePrincipalForProcedure({
-        principal,
-        path: body.path,
-        projectId: requestedProjectId,
-        rawInput: body.input,
-        hasValidStepUp,
-      });
+      await runAuthorizeWithDenialAudit(principal);
     } else if (spec && spec.auth === 'none') {
       // MF-04 + MF-B2: Deny non-whitelisted, cross-project, OR non-loopback anonymous reads!
       if (
@@ -729,7 +1003,72 @@ async function handleRpc(input: {
       return;
     }
 
-    const projectApi = await input.hub.getProjectApi(requestedProjectId);
+    // M4-G2 (MF-11): Zero-mount read-only execution for `orchestrator.queryStatus` —
+    // NEVER calls `getProjectApi()` / `mountProject()` so unmounted projects do NOT start runtimes or jobRunners!
+    if (body.path === 'orchestrator.queryStatus' && principal?.kind === 'orchestrator') {
+      const qSpec = procedureSpecs['orchestrator.queryStatus'];
+      const qParsed = qSpec.input.safeParse(body.input);
+      if (!qParsed.success) {
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          principal,
+          targetPath: body.path,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          runId: safeAuditRunId,
+          idempotencyKey: safeAuditIdempKey,
+          reasonCode: 'INVALID_INPUT',
+          surface: requestSurface,
+          userHome: input.hub.userHome,
+          projectAuditTarget: resolveDualAuditProjectTarget(),
+        });
+        throw new ApiError(
+          'BAD_REQUEST',
+          `Invalid input for ${body.path}: ${qParsed.error.message}`,
+        );
+      }
+      const mountedApi = input.hub.getMountedProjectApi(requestedProjectId);
+      const qResult = await executeOrchestratorQueryStatus({
+        hubDb: input.hub.hubDb,
+        projectId: requestedProjectId,
+        principal,
+        surface: requestSurface,
+        userHome: input.hub.userHome,
+        systemActor: createOwnerLocalPrincipal(),
+        mountedProject: mountedApi
+          ? { db: mountedApi.db, repoPath: mountedApi.projectRoot, writeQueue: mountedApi.writeQueue }
+          : null,
+        runId: qParsed.data.runId,
+        idempotencyKey: qParsed.data.idempotencyKey,
+        expectedDecisionVersion: qParsed.data.expectedDecisionVersion,
+      });
+      writeJson(input.response, 200, { result: qSpec.output.parse(qResult) });
+      return;
+    }
+
+    let projectApi: Awaited<ReturnType<typeof input.hub.getProjectApi>>;
+    try {
+      projectApi = await input.hub.getProjectApi(requestedProjectId);
+    } catch (projErr) {
+      // R3-07: Audit orchestrator denial when target project is unavailable, removed, or rebound before dispatch!
+      if (principal?.kind === 'orchestrator') {
+        const errMsg = projErr instanceof Error ? projErr.message : String(projErr);
+        const reasonCode =
+          errMsg.match(/^([A-Z0-9_]{3,64}):/u)?.[1] ?? 'PROJECT_UNAVAILABLE';
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          principal,
+          targetPath: body.path,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          runId: safeAuditRunId,
+          idempotencyKey: safeAuditIdempKey,
+          reasonCode,
+          surface: requestSurface,
+          userHome: input.hub.userHome,
+          projectAuditTarget: null,
+        });
+      }
+      throw projErr;
+    }
     // Strip internal server-only fields from untrusted client payloads before injecting trusted server context
     let rpcInput = body.input;
     if (rpcInput && typeof rpcInput === 'object' && !Array.isArray(rpcInput)) {
@@ -769,7 +1108,45 @@ async function handleRpc(input: {
         _approvedBy: activeDeviceId ? `device:${activeDeviceId}` : principal.kind,
       };
     }
-    const result = await dispatchApiCall(projectApi, body.path, rpcInput);
+    const callContext: RpcCallContext | undefined = principal
+      ? {
+          principal,
+          projectId: requestedProjectId,
+          surface: requestSurface,
+          hubDb: input.hub.hubDb,
+          userHome: input.hub.userHome,
+          systemActor: createOwnerLocalPrincipal(),
+        }
+      : undefined;
+    let result: unknown;
+    try {
+      result = await dispatchApiCall(projectApi, body.path, rpcInput, callContext);
+    } catch (dispatchErr) {
+      if (
+        principal?.kind === 'orchestrator' &&
+        dispatchErr instanceof ApiError &&
+        dispatchErr.code === 'BAD_REQUEST' &&
+        !dispatchErr.alreadyAudited
+      ) {
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          principal,
+          targetPath: body.path,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          runId: safeAuditRunId,
+          idempotencyKey: safeAuditIdempKey,
+          reasonCode: 'INVALID_INPUT',
+          surface: requestSurface,
+          userHome: input.hub.userHome,
+          projectAuditTarget: {
+            db: projectApi.db,
+            repoPath: projectApi.projectRoot,
+            writeQueue: projectApi.writeQueue,
+          },
+        });
+      }
+      throw dispatchErr;
+    }
 
     // Cascade Run cancellation from BOTH `task.cancel` and `project.cancel` to active remote Worker jobs
     // ONLY when the authoritative project DB confirms the Run is actually `cancelled`!
@@ -826,24 +1203,48 @@ async function handleRpc(input: {
 
     writeJson(input.response, 200, { result });
   } catch (error) {
-    const code = error instanceof ApiError ? error.code : 'BAD_REQUEST';
-    const status =
-      code === 'UNAUTHORIZED'
-        ? 401
-        : code === 'FORBIDDEN'
-          ? 403
-          : code === 'NOT_FOUND'
-            ? 404
-            : code === 'CONFLICT'
-              ? 409
-              : code === 'UNPROCESSABLE_ENTITY'
-                ? 422
-                : code === 'INTERNAL_ERROR'
-                  ? 500
-                  : 400;
+    let code: string;
+    let status: number;
+    if (error instanceof ApiError) {
+      code = error.code;
+      status =
+        code === 'UNAUTHORIZED'
+          ? 401
+          : code === 'FORBIDDEN'
+            ? 403
+            : code === 'NOT_FOUND'
+              ? 404
+              : code === 'CONFLICT'
+                ? 409
+                : code === 'UNPROCESSABLE_ENTITY'
+                  ? 422
+                  : code === 'INTERNAL_ERROR'
+                    ? 500
+                    : 400;
+    } else if (error instanceof TekonDomainError) {
+      status = error.httpStatus;
+      code =
+        status === 401
+          ? 'UNAUTHORIZED'
+          : status === 403
+            ? 'FORBIDDEN'
+            : status === 404
+              ? 'NOT_FOUND'
+              : status === 409
+                ? 'CONFLICT'
+                : status === 422
+                  ? 'UNPROCESSABLE_ENTITY'
+                  : status >= 500
+                    ? 'INTERNAL_ERROR'
+                    : 'BAD_REQUEST';
+    } else {
+      code = 'BAD_REQUEST';
+      status = 400;
+    }
     writeJson(input.response, status, {
       error: {
         code,
+        ...(error instanceof TekonDomainError ? { domainCode: error.code } : {}),
         message: error instanceof Error ? error.message : String(error),
       },
     });
@@ -925,6 +1326,47 @@ async function handleSseRoute(input: {
     new URL(input.request.url ?? '', 'http://localhost').searchParams.get('projectId')?.trim() ||
     input.hub.defaultProjectId;
 
+  const sseCreds = extractCredentialCandidates(input.request);
+  if (sseCreds.hasConflict) {
+    for (const tok of sseCreds.distinctTokens) {
+      const insp = inspectPrincipalToken(input.hub.hubDb, tok);
+      if (insp.state !== 'unknown') {
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          inspection: insp,
+          targetPath: `/api/sessions/${input.sessionId}/events`,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          reasonCode: 'CONFLICTING_AUTH_TOKENS',
+          userHome: input.hub.userHome,
+        });
+      }
+    }
+    writeJson(input.response, 401, {
+      error: { code: 'UNAUTHORIZED', message: 'CONFLICTING_AUTH_TOKENS: 请求头包含冲突的认证令牌。' },
+    });
+    return;
+  }
+  if (sseCreds.distinctTokens.length > 0) {
+    const check = await auditAnyOrchestratorCandidateDenial(input.hub.hubDb, sseCreds.distinctTokens, {
+      targetPath: `/api/sessions/${input.sessionId}/events`,
+      httpMethod: input.request.method,
+      projectId: requestedProjectId,
+      reasonCode: 'ORCHESTRATOR_SSE_FORBIDDEN',
+      userHome: input.hub.userHome,
+    });
+    if (check.foundOrchestrator) {
+      const hasActive = check.inspections.some(
+        (i) => i.state === 'active' && i.principal.kind === 'orchestrator',
+      );
+      writeJson(input.response, hasActive ? 403 : 401, {
+        error: {
+          code: hasActive ? 'FORBIDDEN' : 'UNAUTHORIZED',
+          message: 'ORCHESTRATOR_SSE_FORBIDDEN: 主控主体禁止订阅控制面 SSE。',
+        },
+      });
+      return;
+    }
+  }
   const rawToken = extractHeaderToken(input.request);
   let principal: ReturnType<typeof authenticateRequestPrincipal>;
   try {
@@ -1031,6 +1473,47 @@ async function handleWorkspaceSummarySseRoute(input: {
     new URL(input.request.url ?? '', 'http://localhost').searchParams.get('projectId')?.trim() ||
     input.hub.defaultProjectId;
 
+  const wsCreds = extractCredentialCandidates(input.request);
+  if (wsCreds.hasConflict) {
+    for (const tok of wsCreds.distinctTokens) {
+      const insp = inspectPrincipalToken(input.hub.hubDb, tok);
+      if (insp.state !== 'unknown') {
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          inspection: insp,
+          targetPath: `/api/workspaces/${input.workspaceId}/summary/events`,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          reasonCode: 'CONFLICTING_AUTH_TOKENS',
+          userHome: input.hub.userHome,
+        });
+      }
+    }
+    writeJson(input.response, 401, {
+      error: { code: 'UNAUTHORIZED', message: 'CONFLICTING_AUTH_TOKENS: 请求头包含冲突的认证令牌。' },
+    });
+    return;
+  }
+  if (wsCreds.distinctTokens.length > 0) {
+    const check = await auditAnyOrchestratorCandidateDenial(input.hub.hubDb, wsCreds.distinctTokens, {
+      targetPath: `/api/workspaces/${input.workspaceId}/summary/events`,
+      httpMethod: input.request.method,
+      projectId: requestedProjectId,
+      reasonCode: 'ORCHESTRATOR_SSE_FORBIDDEN',
+      userHome: input.hub.userHome,
+    });
+    if (check.foundOrchestrator) {
+      const hasActive = check.inspections.some(
+        (i) => i.state === 'active' && i.principal.kind === 'orchestrator',
+      );
+      writeJson(input.response, hasActive ? 403 : 401, {
+        error: {
+          code: hasActive ? 'FORBIDDEN' : 'UNAUTHORIZED',
+          message: 'ORCHESTRATOR_SSE_FORBIDDEN: 主控主体禁止订阅工作区 SSE。',
+        },
+      });
+      return;
+    }
+  }
   const rawToken = extractHeaderToken(input.request);
   let principal: ReturnType<typeof authenticateRequestPrincipal>;
   try {
@@ -1547,6 +2030,29 @@ async function handleWorkerHttpRoute(input: {
   let lastWorkerReqBody: Record<string, unknown> | null = null;
   let lastBoundWorkerId: string | null = null;
   try {
+    // M4-G2: Reject & audit ANY `orchestrator` credential (active/revoked/expired) BEFORE `/api/worker/enroll` or any worker route!
+    const workerHdrTokens = extractCredentialCandidates(request).distinctTokens;
+    if (workerHdrTokens.length > 0) {
+      const check = await auditAnyOrchestratorCandidateDenial(hub.hubDb, workerHdrTokens, {
+        targetPath: pathname,
+        httpMethod: request.method,
+        reasonCode: 'ORCHESTRATOR_WORKER_ENDPOINT_FORBIDDEN',
+        userHome: hub.userHome,
+      });
+      if (check.foundOrchestrator) {
+        const hasActive = check.inspections.some(
+          (i) => i.state === 'active' && i.principal.kind === 'orchestrator',
+        );
+        writeJson(response, hasActive ? 403 : 401, {
+          error: {
+            code: hasActive ? 'FORBIDDEN' : 'UNAUTHORIZED',
+            message: 'ORCHESTRATOR_WORKER_ENDPOINT_FORBIDDEN: 主控主体禁止访问 /api/worker/* 端点。',
+          },
+        });
+        return;
+      }
+    }
+
     // 1. Single-use CAS Worker enrollment (rate-limited, no bearer token yet)
     if (pathname === '/api/worker/enroll') {
       if (request.method !== 'POST') {
@@ -1773,19 +2279,24 @@ async function handleWorkerHttpRoute(input: {
         }
         try {
           // Stamp durable reservation attempt marker ATOMICALLY across both tables before cross-DB project reservation (closes A-MF-09!)
+          // Monotonic SQL: NEVER downgrade an already-confirmed reservation_state = 2 back to 1 on re-claim after question unfreeze (MF-10)!
           if (claimedJob.payload.standaloneManual !== true) {
             hub.hubDb
               .transaction(() => {
                 const stampIso = new Date().toISOString();
                 hub.hubDb
                   .prepare(
-                    `update hub_worker_jobs set budget_reservation_attempted = 1, updated_at = ?
+                    `update hub_worker_jobs
+                     set budget_reservation_attempted = case when coalesce(budget_reservation_attempted, 0) < 1 then 1 else budget_reservation_attempted end,
+                         updated_at = ?
                      where id = ? and attempt = ? and lease_id = ?`,
                   )
                   .run(stampIso, claimedJob.id, claimedJob.attempt, claimed.envelope.leaseId);
                 hub.hubDb
                   .prepare(
-                    `update hub_worker_job_attempts set reservation_state = 1, updated_at = ?
+                    `update hub_worker_job_attempts
+                     set reservation_state = case when coalesce(reservation_state, 0) < 1 then 1 else reservation_state end,
+                         updated_at = ?
                      where job_id = ? and attempt = ?`,
                   )
                   .run(stampIso, claimedJob.id, claimedJob.attempt);
@@ -1816,6 +2327,23 @@ async function handleWorkerHttpRoute(input: {
           }
         } catch (budgetErr) {
           const msg = budgetErr instanceof Error ? budgetErr.message : String(budgetErr);
+          // M4-G2 (MF-10 / R14-01): When Run is awaiting a human answer OR in a recoverable pause/freeze,
+          // assertClaimAllowedByProjectAndBudget ALREADY atomically requeued & froze the unstarted leased job
+          // inside the project lifecycle lock (preserving attempt, ownership, and reservations)!
+          if (
+            msg.startsWith('RUN_AWAITING_HUMAN_ANSWER') ||
+            msg.startsWith('RUN_PAUSED_REQUEUED') ||
+            msg.startsWith('REQUEUE_DELIVERY_DEFERRED')
+          ) {
+            writeJson(response, 200, { claimed: null });
+            return;
+          }
+          // R18-02: Transient SQLite lock/busy errors MUST NOT mark an unstarted leased job as terminal
+          // `needs_worker_attention / policy_denied`! Return 503 so durable requeue outbox / recovery handles it!
+          if (/SQLITE_BUSY|SQLITE_LOCKED|database is locked/iu.test(msg)) {
+            writeJson(response, 503, { error: 'TRANSIENT_STORAGE_BUSY', message: msg });
+            return;
+          }
           // Admission threw BEFORE creating any project reservation (budget exceeded, cancelled, stale, etc.):
           // atomically clear `budget_reservation_attempted` + `reservation_state` so `transitionInFlightJob` does NOT enqueue a phantom release outbox!
           if (
@@ -2186,31 +2714,323 @@ async function handleWorkerHttpRoute(input: {
             if (preStartJob.ownerWorkspaceDbId && preStartJob.ownerWorkspaceDbId !== liveWsId) {
               return { denyReason: 'WORKSPACE_MISMATCH' as const };
             }
+            // R20-03: Before evaluating Run state or calling `startWorkerJobLease` (which can expire
+            // an unstarted lease on CAS miss!), drain any pending `freeze_queued_jobs`/`unfreeze_queued_jobs`
+            // outbox rows for this Run inside Layer 1 lock! If a pending `requeueTarget` outbox recovers this
+            // unstarted leased job back to `queued` (or fails to flush and remains pending), NEVER let
+            // `startWorkerJobLease` convert it into `interrupted / lease_expired` + `release_reservation`!
+            const hasPendingFreezeOutboxForRun = (): boolean =>
+              Boolean(
+                pApi.db
+                  .prepare(
+                    `select 1 from orchestrator_post_commit_outbox
+                     where run_id = ?
+                       and action_kind in ('freeze_queued_jobs', 'unfreeze_queued_jobs')
+                       and completed_at is null
+                     limit 1`,
+                  )
+                  .get(preStartJob.runId),
+              );
+            if (hasPendingFreezeOutboxForRun()) {
+              try {
+                for (;;) {
+                  const flushed = flushOrchestratorPostCommitOutbox(pApi.db, hub.hubDb, {
+                    projectId: preStartJob.projectId,
+                    systemActor: createOwnerLocalPrincipal(),
+                    actionKinds: ['freeze_queued_jobs', 'unfreeze_queued_jobs'],
+                    limit: 100,
+                  });
+                  if (flushed.processed === 0 || flushed.completed === 0) break;
+                }
+              } catch {
+                // fall through to pending check below (fail-closed)
+              }
+              const liveHubJobAfterFlush = getWorkerJob(hub.hubDb, preStartJob.id);
+              if (
+                !liveHubJobAfterFlush ||
+                liveHubJobAfterFlush.attempt !== preStartJob.attempt ||
+                liveHubJobAfterFlush.status !== 'leased' ||
+                liveHubJobAfterFlush.leaseId !== startLeaseId
+              ) {
+                if (liveHubJobAfterFlush && liveHubJobAfterFlush.status === 'queued') {
+                  return { denyReason: 'RUN_PAUSED_REQUEUED' as const };
+                }
+              }
+              if (hasPendingFreezeOutboxForRun()) {
+                return { denyReason: 'REQUEUE_OUTBOX_PENDING' as const };
+              }
+            }
             const wfRow = pApi.db
               .prepare(
-                `select status, user_pause_active, budget_stop_active, quarantine_reason,
-                        budget_json,
+                `select status, pause_reason, user_pause_active, budget_stop_active, quarantine_reason,
+                        budget_json, freeze_epoch, queue_freeze_since_at,
                         coalesce(run_execution_epoch, 1) as run_execution_epoch
                  from workflow_instances where id = ?`,
               )
               .get(preStartJob.runId) as
               | {
                   status: string;
+                  pause_reason: string | null;
                   user_pause_active: number | null;
                   budget_stop_active: number | null;
                   quarantine_reason: string | null;
                   budget_json: string | null;
+                  freeze_epoch: number | null;
+                  queue_freeze_since_at: string | null;
                   run_execution_epoch: number;
                 }
               | undefined;
             if (!wfRow) return { denyReason: 'RUN_NOT_FOUND' as const };
             if (wfRow.status === 'cancelled') return { denyReason: 'RUN_CANCELLED' as const };
-            if (wfRow.budget_stop_active === 1) return { denyReason: 'RUN_BUDGET_EXCEEDED' as const };
-            if (wfRow.user_pause_active === 1 || (preStartJob.managedBy === 'engine' && wfRow.status !== 'running')) {
-              return { denyReason: 'RUN_PAUSED' as const };
-            }
-            if (wfRow.quarantine_reason !== null) return { denyReason: 'RUN_QUARANTINED' as const };
             if (wfRow.status === 'passed' || wfRow.status === 'failed') return { denyReason: 'RUN_TERMINAL' as const };
+            if (wfRow.quarantine_reason !== null) return { denyReason: 'RUN_QUARANTINED' as const };
+            if (wfRow.budget_stop_active === 1) return { denyReason: 'RUN_BUDGET_EXCEEDED' as const };
+            // R15-01 / R16-01 / R17-01 / R19-03: Re-verify blocking facts AND establish authoritative Project
+            // freeze cycle + durable requeue outbox inside ONE SINGLE committed Project IMMEDIATE transaction
+            // BEFORE calling Hub `requeueUnstartedLeasedJobForQuestionInTx`! If a concurrent `approveCheckpoint`
+            // already cleared the blocker before the TX acquired SQLite write lock, NEVER stamp a phantom freeze!
+            const nowStartQIso = new Date().toISOString();
+            const tryAnchorStartRequeueIfStillBlocked = (
+              expectedReason: 'question' | 'recoverable_pause',
+            ):
+              | {
+                  stillBlocked: true;
+                  freezeEpoch: number;
+                  frozenAtIso: string;
+                  reblockAtIso: string;
+                  outboxDedupKey: string;
+                  hasActiveProjectReservation: boolean;
+                }
+              | { stillBlocked: false } => {
+              return pApi.db
+                .transaction(() => {
+                  const fresh = pApi.db
+                    .prepare(
+                      `select status, pause_reason, user_pause_active, freeze_epoch, queue_freeze_since_at
+                       from workflow_instances where id = ?`,
+                    )
+                    .get(preStartJob.runId) as
+                    | {
+                        status: string;
+                        pause_reason: string | null;
+                        user_pause_active: number | null;
+                        freeze_epoch: number | null;
+                        queue_freeze_since_at: string | null;
+                      }
+                    | undefined;
+                  if (!fresh) return { stillBlocked: false as const };
+                  const liveOpenQ = Boolean(
+                    pApi.db
+                      .prepare(
+                        `select 1 from run_questions
+                         where run_id = ? and status = 'open' and (expires_at is null or expires_at > ?)
+                         limit 1`,
+                      )
+                      .get(preStartJob.runId, nowStartQIso),
+                  );
+                  const liveSiblingCp = Boolean(
+                    pApi.db
+                      .prepare(
+                        `select 1 from nodes
+                         where run_id = ? and id != ? and status = 'paused' and pause_reason = 'confirm_checkpoint'
+                         limit 1`,
+                      )
+                      .get(preStartJob.runId, preStartJob.nodeId),
+                  );
+                  const liveAllowHandoff =
+                    !liveSiblingCp &&
+                    preStartJob.jobKind === 'handoff_claim' &&
+                    fresh.status === 'paused' &&
+                    fresh.pause_reason === 'awaiting_external' &&
+                    Number(fresh.user_pause_active ?? 0) !== 1;
+                  const liveBlockedByQuestion =
+                    liveOpenQ || fresh.pause_reason === 'awaiting_human_answer';
+                  const liveBlockedByPause =
+                    liveSiblingCp ||
+                    (!liveAllowHandoff &&
+                      (Number(fresh.user_pause_active ?? 0) === 1 ||
+                        (preStartJob.managedBy === 'engine' && fresh.status !== 'running') ||
+                        (fresh.status === 'paused' && Boolean(fresh.queue_freeze_since_at))));
+                  const stillBlocked =
+                    expectedReason === 'question'
+                      ? liveBlockedByQuestion
+                      : liveBlockedByPause || liveBlockedByQuestion;
+                  if (!stillBlocked) {
+                    return { stillBlocked: false as const };
+                  }
+                  const expectedResIdInTx = `wres:${preStartJob.id}:a${preStartJob.attempt}:inv1`;
+                  const hasActiveProjectReservation = Boolean(
+                    pApi.db
+                      .prepare('select 1 from run_budget_reservations where id = ? and run_id = ? limit 1')
+                      .get(expectedResIdInTx, preStartJob.runId),
+                  );
+                  let freezeEpoch: number;
+                  let frozenAtIso: string;
+                  if (fresh.queue_freeze_since_at && Number(fresh.freeze_epoch ?? 0) > 0) {
+                    freezeEpoch = Number(fresh.freeze_epoch);
+                    frozenAtIso = fresh.queue_freeze_since_at;
+                  } else {
+                    freezeEpoch = Math.max(1, Number(fresh.freeze_epoch ?? wfRow.freeze_epoch ?? 0) + 1);
+                    frozenAtIso = fresh.queue_freeze_since_at ?? nowStartQIso;
+                    pApi.db
+                      .prepare(
+                        `update workflow_instances
+                         set freeze_epoch = ?,
+                             queue_freeze_since_at = coalesce(queue_freeze_since_at, ?),
+                             updated_at = ?
+                         where id = ?`,
+                      )
+                      .run(freezeEpoch, frozenAtIso, nowStartQIso, preStartJob.runId);
+                  }
+                  const outboxDedupKey = `freeze:${preStartJob.runId}:start_requeue:${preStartJob.id}:a${preStartJob.attempt}:l${startLeaseId}:ep${freezeEpoch}`;
+                  enqueueOrchestratorOutboxInTx(pApi.db, {
+                    dedupKey: outboxDedupKey,
+                    commandId: `start_requeue_${preStartJob.id}_a${preStartJob.attempt}`,
+                    runId: preStartJob.runId,
+                    actionKind: 'freeze_queued_jobs',
+                    payload: {
+                      freezeEpoch,
+                      frozenAtIso,
+                      reblockAtIso: nowStartQIso,
+                      requeueTarget: {
+                        jobId: preStartJob.id,
+                        attempt: preStartJob.attempt,
+                        leaseId: startLeaseId,
+                        workerId: boundWorker.id,
+                        hasActiveProjectReservation,
+                      },
+                    },
+                    nowIso: nowStartQIso,
+                  });
+                  return {
+                    stillBlocked: true as const,
+                    freezeEpoch,
+                    frozenAtIso,
+                    reblockAtIso: nowStartQIso,
+                    outboxDedupKey,
+                    hasActiveProjectReservation,
+                  };
+                })
+                .immediate();
+            };
+            const executeStartRequeueAndConfirm = (
+              cycle: { freezeEpoch: number; frozenAtIso: string; reblockAtIso: string; outboxDedupKey: string },
+              hasActiveProjectReservation: boolean,
+            ): boolean => {
+              let confirmed = false;
+              try {
+                const reblockCandidatesIso = collectFreezeEpochReblockCandidates(
+                  pApi.db,
+                  preStartJob.runId,
+                  cycle.freezeEpoch,
+                  cycle.reblockAtIso,
+                );
+                const reqRes = requeueUnstartedLeasedJobForQuestionInTx(hub.hubDb, {
+                  jobId: preStartJob.id,
+                  attempt: preStartJob.attempt,
+                  leaseId: startLeaseId,
+                  workerId: boundWorker.id,
+                  freezeEpoch: cycle.freezeEpoch,
+                  hasActiveProjectReservation,
+                  frozenAtIso: cycle.frozenAtIso,
+                  reblockAtIso: cycle.reblockAtIso,
+                  reblockCandidatesIso,
+                });
+                if (reqRes.requeued) {
+                  confirmed = true;
+                } else {
+                  const postJob = hub.hubDb
+                    .prepare('select status, queue_ttl_remaining_ms from hub_worker_jobs where id = ? and attempt = ?')
+                    .get(preStartJob.id, preStartJob.attempt) as
+                    | { status: string; queue_ttl_remaining_ms: number | null }
+                    | undefined;
+                  confirmed = Boolean(
+                    postJob && postJob.status === 'queued' && postJob.queue_ttl_remaining_ms !== null,
+                  );
+                }
+              } catch (reqErr) {
+                const errIso = new Date().toISOString();
+                const errText = (reqErr instanceof Error ? reqErr.message : String(reqErr)).slice(0, 500);
+                try {
+                  pApi.db
+                    .prepare(
+                      `update orchestrator_post_commit_outbox
+                       set attempts = attempts + 1, last_error = ?, updated_at = ?
+                       where dedup_key = ? and completed_at is null`,
+                    )
+                    .run(errText, errIso, cycle.outboxDedupKey);
+                } catch {
+                  // ignore secondary update error
+                }
+                confirmed = false;
+              }
+              if (confirmed) {
+                const doneIso = new Date().toISOString();
+                pApi.db
+                  .prepare(
+                    `update orchestrator_post_commit_outbox
+                     set completed_at = coalesce(completed_at, ?), attempts = attempts + 1, last_error = null, updated_at = ?
+                     where dedup_key = ? and completed_at is null`,
+                  )
+                  .run(doneIso, doneIso, cycle.outboxDedupKey);
+              }
+              return confirmed;
+            };
+            // M4-G2 (MF-10 / R17-01 / R18-02 / R21-S3): Detect open unexpired human question inside the SAME project lifecycle lock
+            // and atomically requeue & freeze the unstarted leased job BEFORE releasing the lock!
+            const openQStart = pApi.db
+              .prepare(
+                `select id from run_questions
+                 where run_id = ? and status = 'open' and (expires_at is null or expires_at > ?)
+                 limit 1`,
+              )
+              .get(preStartJob.runId, nowStartQIso);
+            if (openQStart || wfRow.pause_reason === 'awaiting_human_answer') {
+              const cycleQ = tryAnchorStartRequeueIfStillBlocked('question');
+              if (cycleQ.stillBlocked) {
+                const reqConfirmed = executeStartRequeueAndConfirm(cycleQ, cycleQ.hasActiveProjectReservation);
+                return {
+                  denyReason: reqConfirmed
+                    ? ('RUN_AWAITING_HUMAN_ANSWER' as const)
+                    : ('REQUEUE_OUTBOX_PENDING' as const),
+                };
+              }
+            }
+            // R15-03 / R17-01 / R18-02 / R18-03 / R19-03 / R21-S3: Unify `/start` with `/poll` on recoverable pauses (including
+            // sibling `confirm_checkpoint`, sibling `awaiting_external`, `user_pause_active`, or any active freeze
+            // cycle for non-`handoff_claim` jobs): re-verify inside IMMEDIATE TX BEFORE anchoring freeze & requeuing!
+            const hasSiblingConfirmCheckpointStart = Boolean(
+              pApi.db
+                .prepare(
+                  `select 1 from nodes
+                   where run_id = ? and id != ? and status = 'paused' and pause_reason = 'confirm_checkpoint'
+                   limit 1`,
+                )
+                .get(preStartJob.runId, preStartJob.nodeId),
+            );
+            const allowHandoffClaimOnExternalStart =
+              !hasSiblingConfirmCheckpointStart &&
+              preStartJob.jobKind === 'handoff_claim' &&
+              wfRow.status === 'paused' &&
+              wfRow.pause_reason === 'awaiting_external' &&
+              Number(wfRow.user_pause_active ?? 0) !== 1;
+            const blockedByRecoverablePauseStart =
+              hasSiblingConfirmCheckpointStart ||
+              (!allowHandoffClaimOnExternalStart &&
+                (wfRow.user_pause_active === 1 ||
+                  (preStartJob.managedBy === 'engine' && wfRow.status !== 'running') ||
+                  (wfRow.status === 'paused' && Boolean(wfRow.queue_freeze_since_at))));
+            if (blockedByRecoverablePauseStart) {
+              const cycleP = tryAnchorStartRequeueIfStillBlocked('recoverable_pause');
+              if (cycleP.stillBlocked) {
+                const reqConfirmed = executeStartRequeueAndConfirm(cycleP, cycleP.hasActiveProjectReservation);
+                return {
+                  denyReason: reqConfirmed
+                    ? ('RUN_PAUSED_REQUEUED' as const)
+                    : ('REQUEUE_OUTBOX_PENDING' as const),
+                };
+              }
+            }
             if (
               preStartJob.managedBy === 'engine' &&
               preStartJob.expectedRunExecutionEpoch !== null &&
@@ -2357,6 +3177,7 @@ async function handleWorkerHttpRoute(input: {
                 principalId: principal.id,
                 leaseId: startLeaseId,
                 requireBudgetReservation: runHasBudget,
+                shouldSkipUnstartedLeaseExpiry: () => hasPendingFreezeOutboxForRun(),
               });
               if (preStartJob.managedBy === 'engine') {
                 // Transition Project node status pending -> running atomically inside lifecycle lock! (C5-MF-10)
@@ -2392,18 +3213,38 @@ async function handleWorkerHttpRoute(input: {
           });
           if (outcome.denyReason) {
             const denyReason = outcome.denyReason;
+            if (denyReason === 'REQUEUE_OUTBOX_PENDING') {
+              writeJson(response, 503, {
+                error: {
+                  code: denyReason,
+                  message:
+                    'REQUEUE_OUTBOX_PENDING: 任务存在尚未完成投递的冻结/退租出箱，已保留未启动租约等待补偿重试。',
+                },
+              });
+              return;
+            }
+            if (denyReason === 'RUN_AWAITING_HUMAN_ANSWER' || denyReason === 'RUN_PAUSED_REQUEUED') {
+              writeJson(response, 409, {
+                error: {
+                  code: denyReason,
+                  message:
+                    denyReason === 'RUN_AWAITING_HUMAN_ANSWER'
+                      ? 'RUN_AWAITING_HUMAN_ANSWER: 任务存在未回答的人类提问，已安全回退排队并冻结等待恢复。'
+                      : 'RUN_PAUSED_REQUEUED: 任务当前处于可恢复暂停冻结态，已安全回退排队并冻结等待恢复。',
+                },
+              });
+              return;
+            }
             const attentionReason =
               denyReason === 'RUN_CANCELLED'
                 ? null
                 : denyReason === 'RUN_BUDGET_EXCEEDED'
                   ? 'budget_exceeded'
-                  : denyReason === 'RUN_PAUSED'
-                    ? 'user_paused_before_start'
-                    : denyReason === 'RUN_QUARANTINED'
-                      ? 'run_quarantined'
-                      : denyReason === 'MISSING_BUDGET_RESERVATION'
-                        ? 'missing_budget_reservation'
-                        : 'policy_denied';
+                  : denyReason === 'RUN_QUARANTINED'
+                    ? 'run_quarantined'
+                    : denyReason === 'MISSING_BUDGET_RESERVATION'
+                      ? 'missing_budget_reservation'
+                      : 'policy_denied';
             transitionInFlightJob(hub.hubDb, {
               jobId: preStartJob.id,
               expectedAttempt: preStartJob.attempt,
@@ -3219,6 +4060,7 @@ async function handleWorkerHttpRoute(input: {
               status: terminalStatus,
               result: resultObj,
               errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage : undefined,
+              failureCode: typeof body.failureCode === 'string' ? body.failureCode : undefined,
               allowHandoffCommitted: handoffCommitted,
             });
           });
@@ -3258,6 +4100,7 @@ async function handleWorkerHttpRoute(input: {
           status: terminalStatus,
           result: resultObj,
           errorMessage: typeof body.errorMessage === 'string' ? body.errorMessage : undefined,
+          failureCode: typeof body.failureCode === 'string' ? body.failureCode : undefined,
           allowHandoffCommitted: handoffCommitted,
         });
       }

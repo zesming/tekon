@@ -87,6 +87,14 @@ export interface AgentRunInput {
     tokenUsage?: AgentRunResult['tokenUsage'];
     exitCode?: number | null;
   }) => void | Promise<void>;
+  /**
+   * Optional atomic launch barrier invoked by adapters right at the irrevocable command launch
+   * boundary (after any async preflight such as capability probes). Returning `{ admitted: false }`
+   * aborts launch before spawning the underlying command so concurrent pause/cancel cannot race.
+   */
+  runWithLaunchBarrier?: <T>(
+    launch: () => T,
+  ) => Promise<{ admitted: true; result: T } | { admitted: false }>;
 }
 
 /**
@@ -213,6 +221,14 @@ export interface AgentRunDiagnostic {
   path?: string;
   /** Display-safe schema field path, when a schema issue identifies one. */
   field?: string;
+  /** Structured timeout subtype (`timeout` vs `no-progress`) when `code === 'timeout'`. */
+  timeoutReason?: 'timeout' | 'no-progress';
+  /** Redacted, untruncated diagnostic reason for authoritative failure classification before display clipping (ONLY from failure-attributable protocolError or stderr, NEVER ordinary stdout). */
+  rawReason?: string;
+  /** Pre-computed authoritative control-plane diagnostic code classified on full untruncated failure signals BEFORE any length clipping. */
+  authoritativeCode?: string;
+  /** True when `message` fell back to display-only ordinary stdout (no structured protocolError and no stderr); MUST NOT be used for retry/failover classification. */
+  messageIsStdoutFallback?: boolean;
 }
 
 const MAX_AGENT_DIAGNOSTIC_MESSAGE_CHARS = 500;
@@ -264,6 +280,9 @@ export function sanitizeAgentRunDiagnostic(
       : {}),
     ...(diagnostic.field
       ? { field: boundRedactedText(diagnostic.field) }
+      : {}),
+    ...(diagnostic.timeoutReason === 'timeout' || diagnostic.timeoutReason === 'no-progress'
+      ? { timeoutReason: diagnostic.timeoutReason }
       : {}),
   };
 }

@@ -84,6 +84,11 @@ export interface PlacementHubBridge {
     jobId: string;
     attempt: number;
   }): boolean | Promise<boolean>;
+  cancelUnanchoredEngineJob?(input: {
+    jobId: string;
+    attempt: number;
+    reason?: string;
+  }): boolean | Promise<boolean>;
   getWorkerJob(jobId: string): WorkerJobRecord | null | Promise<WorkerJobRecord | null>;
   getWorkerAttempt?(
     jobId: string,
@@ -94,6 +99,7 @@ export interface PlacementHubBridge {
         stopRequestedGeneration: number | null;
         stopExitVerified: boolean;
         operatorExitAckedAt: string | null;
+        diagnosticCode?: string | null;
       }
     | null
     | Promise<{
@@ -101,6 +107,7 @@ export interface PlacementHubBridge {
         stopRequestedGeneration: number | null;
         stopExitVerified: boolean;
         operatorExitAckedAt: string | null;
+        diagnosticCode?: string | null;
       } | null>;
   listWorkerJobsForRun(
     projectId: string,
@@ -110,11 +117,18 @@ export interface PlacementHubBridge {
     projectId: string;
     runId: string;
     freezeEpoch: number;
+    frozenAtIso?: string | null;
+    reblockAtIso?: string | null;
+    reblockCandidatesIso?: readonly string[] | null;
+    excludeHandoffClaims?: boolean;
   }): string[] | Promise<string[]>;
   unfreezeQueuedJobsForRun(input: {
     projectId: string;
     runId: string;
     freezeEpoch: number;
+    frozenAtIso?: string | null;
+    reblockCandidatesIso?: readonly string[] | null;
+    onlyHandoffClaims?: boolean;
   }): string[] | Promise<string[]>;
   cancelJobsForRun(input: {
     projectId: string;
@@ -122,6 +136,7 @@ export interface PlacementHubBridge {
     cancelSource: 'operator' | 'budget';
     stopGeneration?: number | null;
     reason?: string;
+    initiatedBy?: { principalId: string; principalKind: string };
   }):
     | { cancelledJobIds: string[]; skippedPendingJobIds: string[] }
     | Promise<{ cancelledJobIds: string[]; skippedPendingJobIds: string[] }>;

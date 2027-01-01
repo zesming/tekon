@@ -89,6 +89,15 @@ export function InspectorDrawer({
   const [expandedArchiveIds, setExpandedArchiveIds] = useState<Record<string, string>>({});
   const [attempts, setAttempts] = useState<ExecutionAttempt[]>([]);
   const [auditSummary, setAuditSummary] = useState<AuditSummary | null>(null);
+  const [auditEvents, setAuditEvents] = useState<
+    Array<{
+      id: string;
+      type: string;
+      principalId?: string | null;
+      principalKind?: string | null;
+      createdAt: string;
+    }>
+  >([]);
   const [expandedAttemptPrompts, setExpandedAttemptPrompts] = useState<Record<string, string>>({});
   const [busyAction, setBusyAction] = useState(false);
 
@@ -162,16 +171,18 @@ export function InspectorDrawer({
     if (!activeNode) return;
     setCtxLoading(true);
     try {
-      const [inspected, arcRes, attRes, auditRes] = await Promise.all([
+      const [inspected, arcRes, attRes, auditRes, auditListRes] = await Promise.all([
         rpc.call('context.inspectNode', { runId, nodeId: activeNode.id }),
         rpc.call('context.listArchives', { runId }),
         rpc.call('task.attempts', { runId }),
         rpc.call('task.auditSummary', { runId }),
+        rpc.call('audit.list', { runId }).catch(() => ({ events: [] })),
       ]);
       setCtxPkg(inspected.context);
       setArchives(arcRes.archives);
       setAttempts(attRes.attempts);
       setAuditSummary(auditRes);
+      setAuditEvents(auditListRes.events.slice(-12).reverse());
     } catch (err) {
       onNotify(`加载上下文失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -695,6 +706,34 @@ export function InspectorDrawer({
                       </span>
                     ) : null}
                   </div>
+                  {auditEvents.some((ev) => ev.principalId && ev.principalKind) ? (
+                    <div
+                      style={{ display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 6 }}
+                      data-testid="inspector-audit-attributions"
+                    >
+                      {auditEvents
+                        .filter((ev) => ev.principalId && ev.principalKind)
+                        .slice(0, 6)
+                        .map((ev) => (
+                          <div
+                            key={ev.id}
+                            style={{
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'space-between',
+                              gap: 6,
+                              fontSize: 11,
+                              color: 'var(--text-s)',
+                            }}
+                          >
+                            <span className="wb-mono">{ev.type}</span>
+                            <span className="wb-tb-tag" data-testid="inspector-audit-principal-badge">
+                              {ev.principalKind}:{ev.principalId}
+                            </span>
+                          </div>
+                        ))}
+                    </div>
+                  ) : null}
                   {attempts.length === 0 ? (
                     <div style={{ fontSize: 12, color: 'var(--text-t)' }}>暂无执行记录</div>
                   ) : (

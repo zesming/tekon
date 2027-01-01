@@ -18,6 +18,7 @@ import {
   ingestAgentManifestArtifacts,
 } from './manifest-artifacts.js';
 import { runDshPreflight } from './dsh-bridge-probe.js';
+import { classifyProviderFailure } from './provider-diagnostics.js';
 
 // ---------------------------------------------------------------------------
 // dsh-headless adapter (phase 5b). Bridges the external `dsh` CLI through its
@@ -268,32 +269,50 @@ export function createDshHeadlessAdapter(
       await ensureCapabilityGate();
       const command = buildDshHeadlessCommand(config, { prompt: input.prompt });
       const manifestPath = join(input.outputDir, 'artifact-manifest.json');
-      const result = await gateway.run({
-        command,
-        cwd: input.worktreeLease.worktreePath,
-        policy: input.commandPolicy,
-        outputDir: input.outputDir,
-        timeoutMs: config.timeoutMs,
-        progressIntervalMs: config.progressHeartbeatMs,
-        noProgressTimeoutMs: config.noProgressTimeoutMs,
-        envMode: 'exact',
-        env: buildDshEnv({
-          // lease.repoPath is the MAIN repo (worktreeLease.worktreePath is the
-          // isolated worktree). DSH_HOME must key off the main repo so it lands
-          // outside the agent's sandbox root (= worktree). runContext.repoPath
-          // is NOT usable here: workflow runs set it to the worktree path.
-          mainRepoPath: input.worktreeLease.repoPath,
-          dataDir: input.runContext.dataDir,
+      const launchGateway = () =>
+        gateway.run({
+          command,
+          cwd: input.worktreeLease.worktreePath,
+          policy: input.commandPolicy,
           outputDir: input.outputDir,
-          manifestPath,
+          timeoutMs: config.timeoutMs,
+          progressIntervalMs: config.progressHeartbeatMs,
+          noProgressTimeoutMs: config.noProgressTimeoutMs,
+          envMode: 'exact',
+          env: buildDshEnv({
+            // lease.repoPath is the MAIN repo (worktreeLease.worktreePath is the
+            // isolated worktree). DSH_HOME must key off the main repo so it lands
+            // outside the agent's sandbox root (= worktree). runContext.repoPath
+            // is NOT usable here: workflow runs set it to the worktree path.
+            mainRepoPath: input.worktreeLease.repoPath,
+            dataDir: input.runContext.dataDir,
+            outputDir: input.outputDir,
+            manifestPath,
+            runId: input.runContext.runId,
+            nodeId: input.runContext.nodeId,
+          }),
+          stdin: command.stdin,
+          signal: input.signal,
           runId: input.runContext.runId,
           nodeId: input.runContext.nodeId,
-        }),
-        stdin: command.stdin,
-        signal: input.signal,
-        runId: input.runContext.runId,
-        nodeId: input.runContext.nodeId,
-      });
+        });
+      let resultPromise: ReturnType<typeof gateway.run>;
+      if (input.runWithLaunchBarrier) {
+        const launched = await input.runWithLaunchBarrier(launchGateway);
+        if (!launched.admitted) {
+          return {
+            provider: 'dsh-headless',
+            exitCode: null,
+            durationMs: Date.now() - startedAt,
+            outputFiles: [],
+            cancelled: true,
+          };
+        }
+        resultPromise = launched.result;
+      } else {
+        resultPromise = launchGateway();
+      }
+      const result = await resultPromise;
 
       if (result.status !== 'executed') {
         // Pre-spawn cancellation surfaces as rejected+cancelled (gateway
@@ -308,12 +327,20 @@ export function createDshHeadlessAdapter(
             cancelled: true,
           };
         }
+        const diagnostic = classifyProviderFailure({
+          provider: 'dsh-headless',
+          command: command.tool,
+          result,
+          signal: input.signal,
+          cwd: input.worktreeLease.worktreePath,
+        });
         return {
           provider: 'dsh-headless',
           exitCode: 1,
           durationMs: Date.now() - startedAt,
           outputFiles: [],
           timedOut: false,
+          diagnostic,
         };
       }
 
@@ -366,6 +393,17 @@ export function createDshHeadlessAdapter(
         };
       }
 
+      const failureDiagnostic =
+        result.exitCode !== 0 || result.timedOut
+          ? classifyProviderFailure({
+              provider: 'dsh-headless',
+              command: command.tool,
+              result,
+              signal: input.signal,
+              cwd: input.worktreeLease.worktreePath,
+            })
+          : undefined;
+
       return {
         provider: 'dsh-headless',
         exitCode: result.exitCode,
@@ -381,6 +419,7 @@ export function createDshHeadlessAdapter(
             ? readFinalAssistantText(result.stdoutPath)
             : undefined,
         timedOut: result.timedOut,
+        ...(failureDiagnostic ? { diagnostic: failureDiagnostic } : {}),
       };
     },
   };

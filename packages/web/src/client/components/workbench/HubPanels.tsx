@@ -796,6 +796,27 @@ export function TokensSettingsPanel({
   const [projectScope, setProjectScope] = useState<string>('*');
   const [ttlDays, setTtlDays] = useState(30);
   const [newToken, setNewToken] = useState<string | null>(null);
+  // M4-G2: Orchestrator principal management (Hub Owner only, explicit project binding, no '*')
+  const [orchPrincipals, setOrchPrincipals] = useState<
+    Array<{
+      id: string;
+      kind: string;
+      label: string;
+      projectIds: string[];
+      expiresAt: string;
+      revokedAt: string | null;
+    }>
+  >([]);
+  const [orchLabel, setOrchLabel] = useState('');
+  const [orchProjectId, setOrchProjectId] = useState<string>(projects[0]?.id ?? '');
+  const [orchTtlDays, setOrchTtlDays] = useState(7);
+  const [newOrchToken, setNewOrchToken] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!orchProjectId && projects[0]?.id) {
+      setOrchProjectId(projects[0].id);
+    }
+  }, [orchProjectId, projects]);
 
   const reload = useCallback(async () => {
     const seq = ++tokSeqRef.current;
@@ -809,13 +830,24 @@ export function TokensSettingsPanel({
         onNotify(err instanceof Error ? err.message : '加载令牌列表失败');
       }
     }
+    try {
+      const orchRes = await rpc.call('orchestratorAdmin.listTokens', { includeRevoked: false });
+      if (seq !== tokSeqRef.current) return;
+      setOrchPrincipals(orchRes.principals as typeof orchPrincipals);
+    } catch {
+      if (seq === tokSeqRef.current) {
+        setOrchPrincipals([]);
+      }
+    }
   }, [onNotify]);
 
   useEffect(() => {
     // R3-08: Clear previous principal's issued plaintext token & list immediately on auth switch!
     tokSeqRef.current += 1;
     setNewToken(null);
+    setNewOrchToken(null);
     setPrincipals([]);
+    setOrchPrincipals([]);
     void reload();
   }, [reload, token]);
 
@@ -979,6 +1011,149 @@ export function TokensSettingsPanel({
             ))}
           </div>
         )}
+      </div>
+
+      {/* M4-G2: Restricted Orchestrator Principal Management (Hub Owner only) */}
+      <div className="wb-section" data-testid="orchestrator-tokens-section" style={{ marginTop: 18, paddingTop: 14, borderTop: '1px solid var(--border-s)' }}>
+        <div className="wb-section-head">
+          <span className="wb-section-title">主控主体令牌（orchestrator）</span>
+        </div>
+        <div style={{ fontSize: 12, color: 'var(--text-s)', marginBottom: 10 }}>
+          权限边界：仅允许调用 8 条受限 <code>orchestrator.*</code> 命令，禁止审批、确认蓝图、创建 PR 或访问未绑定项目，且不支持 <code>*</code> 全部项目授权。
+        </div>
+        <div className="wb-f-grid2">
+          <div className="wb-f-grp">
+            <label htmlFor="orch-tok-label">主控名称</label>
+            <input
+              id="orch-tok-label"
+              className="wb-input"
+              placeholder="如：主控 Agent (Neon)"
+              value={orchLabel}
+              onChange={(e) => setOrchLabel(e.target.value)}
+            />
+          </div>
+          <div className="wb-f-grp">
+            <label htmlFor="orch-tok-project">绑定项目（单选，禁止 *）</label>
+            <select
+              id="orch-tok-project"
+              className="wb-select"
+              value={orchProjectId}
+              onChange={(e) => setOrchProjectId(e.target.value)}
+            >
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', gap: 8, marginTop: 8 }}>
+          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 5, fontSize: 12, color: 'var(--text-s)' }}>
+            <span>有效期</span>
+            <input
+              className="wb-input"
+              style={{ width: 64 }}
+              type="number"
+              min={1}
+              max={90}
+              value={orchTtlDays}
+              onChange={(e) => setOrchTtlDays(Number(e.target.value) || 7)}
+              aria-label="主控令牌有效期天数"
+            />
+            <span>天</span>
+          </label>
+          <button
+            type="button"
+            className="wb-btn wb-btn-xs wb-btn-primary"
+            data-testid="issue-orchestrator-token-btn"
+            disabled={!orchLabel.trim() || !orchProjectId}
+            onClick={async () => {
+              const reqGen = tokSeqRef.current;
+              try {
+                const res = await rpc.call('orchestratorAdmin.issueToken', {
+                  label: orchLabel.trim(),
+                  projectIds: [orchProjectId],
+                  ttlDays: orchTtlDays,
+                });
+                if (reqGen !== tokSeqRef.current) return;
+                setNewOrchToken(res.token);
+                setOrchLabel('');
+                await reload();
+                await onChanged?.();
+                onNotify('已签发主控主体令牌（仅显示一次）');
+              } catch (err) {
+                if (reqGen === tokSeqRef.current) {
+                  onNotify(err instanceof Error ? err.message : '签发主控令牌失败');
+                }
+              }
+            }}
+          >
+            签发主控令牌
+          </button>
+        </div>
+
+        {newOrchToken ? (
+          <div className="wb-action-strip indigo" style={{ marginLeft: 0, marginTop: 10 }} data-testid="issued-orchestrator-token-banner">
+            <div className="wb-as-row">
+              <span className="wb-mono" style={{ fontSize: 11.5, wordBreak: 'break-all' }}>
+                {newOrchToken}
+              </span>
+              <button
+                type="button"
+                className="wb-btn wb-btn-xs"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(newOrchToken);
+                  onNotify('已复制主控令牌');
+                }}
+              >
+                复制
+              </button>
+            </div>
+          </div>
+        ) : null}
+
+        <div style={{ marginTop: 10 }}>
+          <div className="wb-section-head">
+            <span className="wb-section-title">有效主控令牌 ({orchPrincipals.length})</span>
+          </div>
+          {orchPrincipals.length === 0 ? (
+            <div className="wb-empty-note">暂无主控主体令牌</div>
+          ) : (
+            <div className="wb-flat-list">
+              {orchPrincipals.map((op) => (
+                <div key={op.id} className="wb-flat-row" data-testid={`orch-token-row-${op.id}`}>
+                  <div>
+                    <strong style={{ fontSize: 13 }}>{op.label}</strong>
+                    <div style={{ fontSize: 11.5, color: 'var(--text-t)', marginTop: 2 }}>
+                      <span className="wb-mono">{op.id}</span>
+                      {' · '}
+                      绑定 {op.projectIds.length} 个项目
+                      {' · '}
+                      <span className="wb-mono">至 {op.expiresAt.slice(0, 10)}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="wb-btn wb-btn-xs wb-btn-danger"
+                    onClick={async () => {
+                      try {
+                        await rpc.call('orchestratorAdmin.revokeToken', { principalId: op.id });
+                        await reload();
+                        await onChanged?.();
+                        onNotify(`已吊销主控令牌「${op.label}」`);
+                      } catch (err) {
+                        onNotify(err instanceof Error ? err.message : '吊销主控令牌失败');
+                      }
+                    }}
+                  >
+                    吊销
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

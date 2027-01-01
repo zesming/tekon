@@ -3,6 +3,7 @@ import {
   deleteCustomWorkflow,
   duplicateLinearWorkflow,
   duplicateRoleConfig,
+  executeOrchestratorQueryStatus,
   getLinearWorkflow,
   listLinearWorkflows,
   listRolesDetailed,
@@ -11,10 +12,14 @@ import {
   saveLinearWorkflow,
   saveRoleConfig,
   TekonDomainError,
+  type NodePlacement,
+  type TekonDatabase,
   type WorkbenchPreferences,
   type WorkbenchRuntime,
+  type WriteQueue,
 } from '@tekon/core';
 
+import type { RpcCallContext } from '../context.js';
 import { ApiError, type ApiErrorCode } from '../errors.js';
 
 function domainHttpStatusToApiCode(status: number): ApiErrorCode {
@@ -36,10 +41,12 @@ function domainHttpStatusToApiCode(status: number): ApiErrorCode {
   }
 }
 
-function mapWorkbenchError(error: unknown): never {
+export function mapWorkbenchError(error: unknown): never {
   if (error instanceof ApiError) throw error;
   if (error instanceof TekonDomainError) {
-    throw new ApiError(domainHttpStatusToApiCode(error.httpStatus), error.message);
+    throw new ApiError(domainHttpStatusToApiCode(error.httpStatus), error.message, {
+      alreadyAudited: error.alreadyAudited,
+    });
   }
   const msg = error instanceof Error ? error.message : String(error);
   if (
@@ -114,6 +121,8 @@ function mapWorkbenchError(error: unknown): never {
 
 export interface CreateWorkbenchRoutersDeps {
   runtime: WorkbenchRuntime;
+  db?: TekonDatabase;
+  writeQueue?: WriteQueue;
   repoPath: string;
   builtInRolesDir: string;
   builtInWorkflowsDir: string;
@@ -121,7 +130,7 @@ export interface CreateWorkbenchRoutersDeps {
 }
 
 export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
-  const { runtime, repoPath, builtInRolesDir, builtInWorkflowsDir, userHome } =
+  const { runtime, db, writeQueue, repoPath, builtInRolesDir, builtInWorkflowsDir, userHome } =
     deps;
   const roleCtx = {
     repoPath,
@@ -543,6 +552,44 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
           mapWorkbenchError(err);
         }
       },
+      async answerQuestion(
+        input: {
+          runId: string;
+          questionId: string;
+          answerText: string;
+          selectedOption?: string;
+          expectedDecisionVersion?: number;
+        },
+        callContext?: RpcCallContext,
+      ) {
+        try {
+          if (
+            !callContext?.principal ||
+            callContext.principal.kind === 'orchestrator' ||
+            callContext.principal.kind === 'worker'
+          ) {
+            throw new ApiError(
+              'FORBIDDEN',
+              'HUMAN_PRINCIPAL_REQUIRED: 仅人类操作主体可回答主控提问。',
+            );
+          }
+          return await runtime.answerQuestion(
+            input.runId,
+            {
+              questionId: input.questionId,
+              answerText: input.answerText,
+              selectedOption: input.selectedOption,
+              expectedDecisionVersion: input.expectedDecisionVersion,
+            },
+            {
+              principalId: callContext.principal.id,
+              principalKind: callContext.principal.kind,
+            },
+          );
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
       async saveAsTemplate(input: {
         runId: string;
         id?: string;
@@ -906,6 +953,198 @@ export function createWorkbenchRouters(deps: CreateWorkbenchRoutersDeps) {
       }) {
         try {
           return await runtime.openEscapeHatch(input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+    },
+
+    orchestrator: {
+      async queryStatus(
+        input: {
+          runId: string;
+          idempotencyKey: string;
+          expectedDecisionVersion: number | null;
+        },
+        callContext?: RpcCallContext,
+      ) {
+        try {
+          if (!callContext || callContext.principal.kind !== 'orchestrator') {
+            throw new ApiError(
+              'FORBIDDEN',
+              'ORCHESTRATOR_PRINCIPAL_REQUIRED: 仅 orchestrator 主体可调用 orchestrator.queryStatus。',
+            );
+          }
+          return await executeOrchestratorQueryStatus({
+            hubDb: callContext.hubDb,
+            projectId: callContext.projectId,
+            principal: callContext.principal,
+            surface: callContext.surface,
+            userHome: callContext.userHome,
+            systemActor: callContext.systemActor,
+            mountedProject: db ? { db, repoPath, writeQueue } : null,
+            runId: input.runId,
+            idempotencyKey: input.idempotencyKey,
+            expectedDecisionVersion: input.expectedDecisionVersion,
+          });
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async proposeBlueprint(
+        input: {
+          runId: string;
+          idempotencyKey: string;
+          expectedDecisionVersion: number;
+          blueprint: unknown;
+          note?: string;
+        },
+        callContext?: RpcCallContext,
+      ) {
+        try {
+          if (!callContext || callContext.principal.kind !== 'orchestrator') {
+            throw new ApiError(
+              'FORBIDDEN',
+              'ORCHESTRATOR_PRINCIPAL_REQUIRED: 仅 orchestrator 主体可调用 orchestrator.proposeBlueprint。',
+            );
+          }
+          return await runtime.orchestratorProposeBlueprint(callContext, input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async reviseBlueprint(
+        input: {
+          runId: string;
+          idempotencyKey: string;
+          expectedDecisionVersion: number;
+          blueprint: unknown;
+          note?: string;
+        },
+        callContext?: RpcCallContext,
+      ) {
+        try {
+          if (!callContext || callContext.principal.kind !== 'orchestrator') {
+            throw new ApiError(
+              'FORBIDDEN',
+              'ORCHESTRATOR_PRINCIPAL_REQUIRED: 仅 orchestrator 主体可调用 orchestrator.reviseBlueprint。',
+            );
+          }
+          return await runtime.orchestratorReviseBlueprint(callContext, input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async retryNode(
+        input: {
+          runId: string;
+          nodeId: string;
+          idempotencyKey: string;
+          expectedDecisionVersion: number;
+          expectedAttemptGeneration: number;
+          preferPlacement?: NodePlacement;
+          reason?: string;
+        },
+        callContext?: RpcCallContext,
+      ) {
+        try {
+          if (!callContext || callContext.principal.kind !== 'orchestrator') {
+            throw new ApiError(
+              'FORBIDDEN',
+              'ORCHESTRATOR_PRINCIPAL_REQUIRED: 仅 orchestrator 主体可调用 orchestrator.retryNode。',
+            );
+          }
+          return await runtime.orchestratorRetryNode(callContext, input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async reassignNode(
+        input: {
+          runId: string;
+          nodeId: string;
+          idempotencyKey: string;
+          expectedDecisionVersion: number;
+          expectedAttemptGeneration: number;
+          placement: NodePlacement;
+          reason?: string;
+        },
+        callContext?: RpcCallContext,
+      ) {
+        try {
+          if (!callContext || callContext.principal.kind !== 'orchestrator') {
+            throw new ApiError(
+              'FORBIDDEN',
+              'ORCHESTRATOR_PRINCIPAL_REQUIRED: 仅 orchestrator 主体可调用 orchestrator.reassignNode。',
+            );
+          }
+          return await runtime.orchestratorReassignNode(callContext, input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async pauseRun(
+        input: {
+          runId: string;
+          idempotencyKey: string;
+          expectedDecisionVersion: number;
+          reason?: string;
+        },
+        callContext?: RpcCallContext,
+      ) {
+        try {
+          if (!callContext || callContext.principal.kind !== 'orchestrator') {
+            throw new ApiError(
+              'FORBIDDEN',
+              'ORCHESTRATOR_PRINCIPAL_REQUIRED: 仅 orchestrator 主体可调用 orchestrator.pauseRun。',
+            );
+          }
+          return await runtime.orchestratorPauseRun(callContext, input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async cancelRun(
+        input: {
+          runId: string;
+          idempotencyKey: string;
+          expectedDecisionVersion: number;
+          reason?: string;
+        },
+        callContext?: RpcCallContext,
+      ) {
+        try {
+          if (!callContext || callContext.principal.kind !== 'orchestrator') {
+            throw new ApiError(
+              'FORBIDDEN',
+              'ORCHESTRATOR_PRINCIPAL_REQUIRED: 仅 orchestrator 主体可调用 orchestrator.cancelRun。',
+            );
+          }
+          return await runtime.orchestratorCancelRun(callContext, input);
+        } catch (err) {
+          mapWorkbenchError(err);
+        }
+      },
+      async askHuman(
+        input: {
+          runId: string;
+          idempotencyKey: string;
+          expectedDecisionVersion: number;
+          questionText: string;
+          options?: string[];
+          nodeId?: string;
+          expiresInMs?: number;
+        },
+        callContext?: RpcCallContext,
+      ) {
+        try {
+          if (!callContext || callContext.principal.kind !== 'orchestrator') {
+            throw new ApiError(
+              'FORBIDDEN',
+              'ORCHESTRATOR_PRINCIPAL_REQUIRED: 仅 orchestrator 主体可调用 orchestrator.askHuman。',
+            );
+          }
+          return await runtime.orchestratorAskHuman(callContext, input);
         } catch (err) {
           mapWorkbenchError(err);
         }

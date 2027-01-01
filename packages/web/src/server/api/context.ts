@@ -1,5 +1,7 @@
 import type {
   AuditLogger,
+  DeviceSurface,
+  HubPrincipal,
   ProviderPreflightResult,
   RunRecovery,
   ResumeConfirmation,
@@ -14,6 +16,7 @@ import type {
   SubprocessRegistry,
   TekonDatabase,
   TekonRepositories,
+  WriteQueue,
   WorkReviewSurface,
   RunPlan,
   RunPlanPreview,
@@ -248,6 +251,8 @@ export interface AuditEventOutput {
   nodeId: string | null;
   gateId: string | null;
   role: string | null;
+  principalId?: string | null;
+  principalKind?: string | null;
   prevHash: string | null;
   hash: string;
   createdAt: string;
@@ -281,6 +286,15 @@ export interface HumanDecisionOutput {
       failureClassification: string | null;
     } | null;
   };
+}
+
+export interface RpcCallContext {
+  principal: HubPrincipal;
+  projectId: string;
+  surface: DeviceSurface;
+  hubDb: TekonDatabase;
+  userHome?: string;
+  systemActor: HubPrincipal;
 }
 
 export interface ApiCaller {
@@ -610,11 +624,28 @@ export interface ApiCaller {
    * Event-spine handles exposed for the SSE transport (S8, SHOULD15). http.ts
    * uses these to serve GET /api/sessions/:id/events after its security checks.
    */
+  orchestrator?: ReturnType<typeof import('./routers/workbench.js').createWorkbenchRouters>['orchestrator'];
   sessions: SessionEventStore;
   bus: SessionEventBus;
   db: TekonDatabase;
+  writeQueue?: WriteQueue;
   projectRoot: string;
   notifyWorkerJobEvent?(runId: string): Promise<void>;
   reconcileRemoteWorkerJobs?(runId: string): Promise<void>;
+  sweepExpiredRunQuestions?(runId?: string): Promise<string[]>;
+  flushOrchestratorOutbox?(
+    ctx: { hubDb: TekonDatabase; projectId: string; systemActor: HubPrincipal },
+    options?: {
+      runId?: string;
+      commandId?: string;
+      actionKinds?: Array<
+        'hub_audit_mirror' | 'cancel_remote_jobs' | 'freeze_queued_jobs' | 'unfreeze_queued_jobs'
+      >;
+      excludeActionKinds?: Array<
+        'hub_audit_mirror' | 'cancel_remote_jobs' | 'freeze_queued_jobs' | 'unfreeze_queued_jobs'
+      >;
+      limit?: number;
+    },
+  ): Promise<{ processed: number; completed: number; failed: number }>;
   close(): Promise<void>;
 }

@@ -1454,4 +1454,25 @@ WantedBy=default.target
      tekon run budget <runId> [--json]
      tekon run budget <runId> --max-tokens 800000 --max-cost 10   # 人工显式提额后恢复运行
      ```
-   - 剩余边界：引擎节点自动派发到 Worker（M4-G4）、主控命令接口与重规划（M4-G2/G3）及容器模式真实 Agent 凭据注入尚未开放，详见[现行产品范围](../product/tekon-current-product-scope.md#尚未开放与独立工作项)。
+3. **主控命令接口与受限 `orchestrator` 主体（M4-G2，`v0.51.0`）**：
+   - 在 Web「设置 → 远程与 IM → 访问令牌」或通过 CLI 签发绑定指定项目的 `orchestrator` 令牌（`tko_...`，一次性明文展示、禁止 `*` 授权、支持立即吊销）：
+     ```bash
+     tekon orchestrator token create --label my-orch --projects <projectId> [--ttl 7] [--json]
+     tekon orchestrator token list [--all] [--json]
+     tekon orchestrator token revoke <principalId> [--json]
+     tekon orchestrator audit list [--limit 50] [--json]
+     tekon orchestrator audit verify [--json]
+     ```
+   - 主控主体严格使用 `Bearer tko_...` 调用 8 条受限命令（强制幂等键与版本 CAS；严禁审批、确认蓝图、push/PR 或跨项目访问）：
+     ```bash
+     tekon orchestrator cmd status <runId> --hub-url <url> --project <id> --token <tko_...> --json
+     tekon orchestrator cmd propose-blueprint <runId> --expected-version <n> --file blueprint.json --key <k> --hub-url <url> --project <id> --token <tko_...> --json
+     tekon orchestrator cmd revise-blueprint <runId> --expected-version <n> --file blueprint.json --key <k> --hub-url <url> --project <id> --token <tko_...> --json
+     tekon orchestrator cmd retry-node <runId> --node <nodeId> --expected-version <n> --expected-generation <g> --key <k> --hub-url <url> --project <id> --token <tko_...> --json
+     tekon orchestrator cmd reassign-node <runId> --node <nodeId> --expected-version <n> --expected-generation <g> --placement '{"mode":"prefer"}' --key <k> --hub-url <url> --project <id> --token <tko_...> --json
+     tekon orchestrator cmd pause <runId> --expected-version <n> --key <k> --hub-url <url> --project <id> --token <tko_...> --json
+     tekon orchestrator cmd cancel <runId> --expected-version <n> --key <k> --hub-url <url> --project <id> --token <tko_...> --json
+     tekon orchestrator cmd ask <runId> --expected-version <n> --text "<问题>" --options "选项A,选项B" --key <k> --hub-url <url> --project <id> --token <tko_...> --json
+     tekon orchestrator answer <runId> <questionId> --answer "<答复>" [--option "<选项>"] --hub-url <url> --token <ownerToken> --project <id> --json
+     ```
+   - 剩余边界：事件驱动主控重规划（M4-G3）、常驻主控会话与三视图工作台（M4-G1）及容器模式真实 Agent 凭据注入尚未开放，详见[现行产品范围](../product/tekon-current-product-scope.md#尚未开放与独立工作项)。

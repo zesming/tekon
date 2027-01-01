@@ -1,6 +1,5 @@
-import { createHash } from 'node:crypto';
 import type { GateConfig, Node, Phase, GateResult, Role, AuditEvent } from '../types/domain.js';
-import type { AuditLogger } from '../audit/logger.js';
+import { verifyAuditEventsChain, type AuditLogger } from '../audit/logger.js';
 import type { AdmissionStore } from '../db/admission-store.js';
 import type { TekonRepositories } from '../db/repositories.js';
 import {
@@ -352,14 +351,8 @@ function checkNode(row: ExecutionRow, expected: ExecutableNode, runId: string, o
 }
 
 function verifyCapturedAudit(events: AuditEvent[], runId: string): void {
-  let prevHash: string | null = null;
-  for (const event of events) {
-    const { hash, ...content } = event;
-    if (event.runId !== runId || event.prevHash !== prevHash ||
-      createHash('sha256').update(canonicalJson(content)).digest('hex') !== hash) {
-      verificationFailed('audit.chain');
-    }
-    prevHash = hash;
+  if (events.some((event) => event.runId !== runId) || !verifyAuditEventsChain(events).valid) {
+    verificationFailed('audit.chain');
   }
 }
 

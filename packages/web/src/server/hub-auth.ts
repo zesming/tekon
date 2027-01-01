@@ -1,19 +1,313 @@
 import type { IncomingMessage } from 'node:http';
 
 import {
+  appendAuditEventTxn,
+  appendHubAuditEvent,
+  assertOrchestratorAuthorizedForOpenHandleSync,
+  assertRegisteredProjectRepoIdentity,
   canAccessProject,
   hasScope,
+  inspectPrincipalToken,
   isHubGlobalAdmin,
   isOwnerPrincipal,
   isPrincipalActive,
+  openTekonDatabase,
+  PROJECT_SCHEMA_VERSION,
+  PROJECT_WRITER_PROTOCOL_VERSION,
+  TekonDomainError,
   verifyPrincipalToken,
+  withOrchestratorAuthLock,
+  withOrchestratorAuthLockSync,
   type HubPrincipal,
   type PrincipalScope,
   type TekonDatabase,
+  type WriteQueue,
 } from '@tekon/core';
+
+export type PrincipalTokenInspection = ReturnType<typeof inspectPrincipalToken>;
 
 import { assertSessionTokenFromFile } from './api/common.js';
 import { ApiError } from './api/errors.js';
+
+export const ORCHESTRATOR_RPC_WHITELIST = new Set<string>([
+  'orchestrator.queryStatus',
+  'orchestrator.proposeBlueprint',
+  'orchestrator.reviseBlueprint',
+  'orchestrator.retryNode',
+  'orchestrator.reassignNode',
+  'orchestrator.pauseRun',
+  'orchestrator.cancelRun',
+  'orchestrator.askHuman',
+]);
+
+export interface CredentialCandidate {
+  slot: 'authorization' | 'x-session-token' | 'body.input.token' | 'query';
+  token: string;
+}
+
+export function extractCredentialCandidates(
+  request: IncomingMessage,
+  bodyInput?: unknown,
+): { candidates: CredentialCandidate[]; distinctTokens: string[]; hasConflict: boolean } {
+  const candidates: CredentialCandidate[] = [];
+  const authHeader = request.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+    const tok = authHeader.slice(7).trim();
+    if (tok) candidates.push({ slot: 'authorization', token: tok });
+  }
+  const sessionHeader = request.headers['x-session-token'];
+  if (typeof sessionHeader === 'string' && sessionHeader.trim()) {
+    candidates.push({ slot: 'x-session-token', token: sessionHeader.trim() });
+  }
+  if (
+    bodyInput &&
+    typeof bodyInput === 'object' &&
+    !Array.isArray(bodyInput) &&
+    typeof (bodyInput as Record<string, unknown>).token === 'string'
+  ) {
+    const bodyTok = ((bodyInput as Record<string, unknown>).token as string).trim();
+    if (bodyTok) candidates.push({ slot: 'body.input.token', token: bodyTok });
+  }
+  const distinctTokens = [...new Set(candidates.map((c) => c.token))];
+  return {
+    candidates,
+    distinctTokens,
+    hasConflict: distinctTokens.length > 1,
+  };
+}
+
+export function extractQueryTokenValues(rawUrl: string | undefined): string[] {
+  if (!rawUrl || !rawUrl.includes('?')) return [];
+  try {
+    const sp = new URL(rawUrl, 'http://localhost').searchParams;
+    const vals: string[] = [];
+    for (const [k, v] of sp.entries()) {
+      if (FORBIDDEN_QUERY_TOKEN_KEYS.has(k.toLowerCase()) && v.trim()) {
+        const trimmed = v.trim();
+        vals.push(trimmed.toLowerCase().startsWith('bearer ') ? trimmed.slice(7).trim() : trimmed);
+      }
+    }
+    return vals;
+  } catch {
+    return [];
+  }
+}
+
+export async function recordAccessDenialAudit(
+  hubDb: TekonDatabase,
+  input: {
+    inspection?: PrincipalTokenInspection | null;
+    principal?: HubPrincipal | null;
+    targetPath: string;
+    httpMethod?: string;
+    projectId?: string | null;
+    runId?: string | null;
+    idempotencyKey?: string | null;
+    reasonCode: string;
+    surface?: string | null;
+    userHome?: string;
+    projectAuditTarget?: { db: TekonDatabase; repoPath?: string; writeQueue?: WriteQueue } | null;
+  },
+): Promise<void> {
+  const principal =
+    input.principal ??
+    (input.inspection && input.inspection.state !== 'unknown'
+      ? input.inspection.principal
+      : null);
+  const principalId = principal?.id ?? 'unknown';
+  const principalKind = principal?.kind ?? 'unknown';
+  const tokenState = input.inspection?.state ?? (principal ? 'active' : 'unknown');
+  const eventType =
+    principalKind === 'orchestrator' ? 'hub.orchestrator.denied' : 'hub.access.denied';
+  try {
+    appendHubAuditEvent(hubDb, {
+      type: eventType,
+      principalId,
+      principalKind,
+      projectId: input.projectId ?? null,
+      surface: input.surface ?? null,
+      payload: {
+        principalId,
+        principalKind,
+        tokenState,
+        targetPath: input.targetPath,
+        httpMethod: input.httpMethod ?? null,
+        projectId: input.projectId ?? null,
+        runId: input.runId ?? null,
+        idempotencyKey: input.idempotencyKey ?? null,
+        reasonCode: input.reasonCode,
+        surface: input.surface ?? null,
+      },
+    });
+  } catch (err) {
+    console.error(
+      `[tekon-hub] CRITICAL: failed to persist ${eventType} Hub audit event (${input.targetPath}, ${input.reasonCode}):`,
+      err,
+    );
+  }
+
+  // Dual-layer audit: when a known orchestrator principal is denied on an accessible project with an
+  // existing runId, mirror the rejection into Project `audit_events` synchronously/awaited BEFORE returning HTTP!
+  // Supports BOTH mounted projects (via writeQueue) AND unmounted initialized projects (zero-mount verified open)!
+  if (
+    principal &&
+    principal.kind === 'orchestrator' &&
+    input.projectId &&
+    input.runId &&
+    canAccessProject(principal, input.projectId)
+  ) {
+    const writeProjectDenialOnDb = (targetDb: TekonDatabase) => {
+      try {
+        if (targetDb.isClosed()) return;
+        const exists = targetDb
+          .prepare('select 1 from workflow_instances where id = ?')
+          .get(input.runId);
+        if (!exists) return;
+        targetDb
+          .transaction(() => {
+            appendAuditEventTxn(targetDb, {
+              runId: input.runId!,
+              type: 'orchestrator.command.rejected',
+              principalId: principal.id,
+              principalKind: principal.kind,
+              payload: {
+                targetPath: input.targetPath,
+                idempotencyKey: input.idempotencyKey ?? null,
+                reasonCode: input.reasonCode,
+              },
+            });
+          })
+          .immediate();
+      } catch (err) {
+        console.error(
+          `[tekon-hub] CRITICAL: failed to persist project denial audit (${input.runId}, ${input.targetPath}):`,
+          err,
+        );
+      }
+    };
+
+    if (input.projectAuditTarget) {
+      const targetDb = input.projectAuditTarget.db;
+      const targetRepoPath = input.projectAuditTarget.repoPath;
+      const enqueueMountedWrite = async (fn: () => void) => {
+        if (input.projectAuditTarget!.writeQueue) {
+          await input.projectAuditTarget!.writeQueue.enqueue(fn);
+        } else {
+          fn();
+        }
+      };
+      // R4-06: Strictly preserve global lock ordering Layer 2 (async withOrchestratorAuthLock) -> Layer 3 (writeQueue)!
+      if (targetRepoPath && tokenState === 'active') {
+        try {
+          await withOrchestratorAuthLock(
+            input.userHome,
+            async () => {
+              await enqueueMountedWrite(() => {
+                assertOrchestratorAuthorizedForOpenHandleSync({
+                  hubDb,
+                  projDb: targetDb,
+                  principal,
+                  projectId: input.projectId!,
+                  openRepoPath: targetRepoPath,
+                });
+                writeProjectDenialOnDb(targetDb);
+              });
+            },
+            { hubDbPath: hubDb.filenamePath },
+          );
+        } catch (err) {
+          const code = err instanceof TekonDomainError ? err.code : '';
+          const expectedAuthLoss =
+            code === 'TOKEN_REVOKED_OR_EXPIRED' ||
+            code === 'PROJECT_REBOUND_OR_REMOVED' ||
+            code === 'PROJECT_SCOPE_DENIED';
+          if (!expectedAuthLoss) {
+            console.error(
+              `[tekon-hub] CRITICAL: mounted project denial audit failed (${input.projectId}, ${input.runId}, ${code || 'UNKNOWN'}):`,
+              err,
+            );
+          }
+        }
+      } else {
+        await enqueueMountedWrite(() => writeProjectDenialOnDb(targetDb));
+      }
+    } else if (tokenState === 'active') {
+      // Zero-mount verified open for accessible unmounted projects (never mounts runtimes or creates missing DBs!)
+      let tempDb: TekonDatabase | null = null;
+      try {
+        const reg = assertRegisteredProjectRepoIdentity(hubDb, input.projectId, {
+          requireInitializedDb: true,
+        });
+        tempDb = openTekonDatabase({ filename: reg.dbPath, fileMustExist: true });
+        const verRow = tempDb
+          .prepare('select max(version) as max_ver from schema_migrations')
+          .get() as { max_ver: number | null } | undefined;
+        const ver = Number(verRow?.max_ver ?? 0);
+        if (ver >= PROJECT_SCHEMA_VERSION && ver <= PROJECT_WRITER_PROTOCOL_VERSION) {
+          const openedDb = tempDb;
+          withOrchestratorAuthLockSync(
+            input.userHome,
+            () => {
+              assertOrchestratorAuthorizedForOpenHandleSync({
+                hubDb,
+                projDb: openedDb,
+                principal,
+                projectId: input.projectId!,
+                openRepoPath: reg.repoPath,
+              });
+              writeProjectDenialOnDb(openedDb);
+            },
+            { hubDbPath: hubDb.filenamePath },
+          );
+        }
+      } catch {
+        // Project uninitialized, rebound, removed, or schema pre-v14 — Hub denial audit is already durably persisted.
+      } finally {
+        if (tempDb) {
+          try {
+            tempDb.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }
+}
+
+export async function auditAnyOrchestratorCandidateDenial(
+  hubDb: TekonDatabase,
+  tokens: string[],
+  meta: {
+    targetPath: string;
+    httpMethod?: string;
+    projectId?: string | null;
+    runId?: string | null;
+    idempotencyKey?: string | null;
+    reasonCode: string;
+    surface?: string | null;
+    userHome?: string;
+    projectAuditTarget?: { db: TekonDatabase; repoPath?: string; writeQueue?: WriteQueue } | null;
+  },
+): Promise<{ foundOrchestrator: boolean; inspections: PrincipalTokenInspection[] }> {
+  const inspections: PrincipalTokenInspection[] = [];
+  let foundOrchestrator = false;
+  const seen = new Set<string>();
+  for (const tok of tokens) {
+    if (!tok || seen.has(tok)) continue;
+    seen.add(tok);
+    const insp = inspectPrincipalToken(hubDb, tok);
+    inspections.push(insp);
+    if (insp.state !== 'unknown' && insp.principal.kind === 'orchestrator') {
+      foundOrchestrator = true;
+      await recordAccessDenialAudit(hubDb, {
+        inspection: insp,
+        ...meta,
+      });
+    }
+  }
+  return { foundOrchestrator, inspections };
+}
 
 export interface ProcedureAuthPolicy {
   requiredScope: PrincipalScope;
@@ -166,14 +460,22 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   'diff.resolveComment': { requiredScope: 'operate', requiresProject: true },
   'diff.submitReview': { requiredScope: 'operate', requiresProject: true },
 
-  // Approval checkpoints
+  // Approval checkpoints & human answers
   'task.approveCheckpoint': { requiredScope: 'approve', requiresProject: true },
   'task.confirmBlueprint': { requiredScope: 'approve', requiresProject: true },
   'task.updateBudget': { requiredScope: 'approve', requiresProject: true },
   'task.resolveMergeConflict': { requiredScope: 'operate', requiresProject: true },
   'task.steer': { requiredScope: 'operate', requiresProject: true },
+  'task.answerQuestion': { requiredScope: 'operate', requiresProject: true },
   'gate.approve': { requiredScope: 'approve', requiresProject: true },
   'gate.reject': { requiredScope: 'approve', requiresProject: true },
+
+  // M4-G2: Hub-level Owner management for orchestrator principals & Hub audit
+  'orchestratorAdmin.issueToken': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'orchestratorAdmin.listTokens': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'orchestratorAdmin.revokeToken': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'orchestratorAdmin.listAudit': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
+  'orchestratorAdmin.verifyAudit': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
 
   // M1b: Anywhere Control, Device Pairing, Passkey Step-Up, Web Push, Inbox & IM Gateway
   'device.createPairing': { requiredScope: 'admin', requiresProject: false },
@@ -285,6 +587,31 @@ export function authorizePrincipalForProcedure(input: {
     throw new ApiError(
       'FORBIDDEN',
       'WORKER_PRINCIPAL_RPC_FORBIDDEN: Worker 凭据仅限访问 /api/worker/* 专用传输端点，禁止调用 Hub 控制面 RPC。',
+    );
+  }
+
+  // M4-G2: Strict positive whitelist for `orchestrator` principal (default-deny everything else!)
+  if (input.principal.kind === 'orchestrator') {
+    if (!ORCHESTRATOR_RPC_WHITELIST.has(input.path)) {
+      throw new ApiError(
+        'FORBIDDEN',
+        `ORCHESTRATOR_RPC_FORBIDDEN: 主控主体禁止调用非白名单接口 '${input.path}'。`,
+      );
+    }
+    if (!input.projectId || !canAccessProject(input.principal, input.projectId)) {
+      throw new ApiError(
+        'FORBIDDEN',
+        `PROJECT_ACCESS_DENIED: 主控主体无权访问项目 '${input.projectId ?? ''}'。`,
+      );
+    }
+    return;
+  }
+
+  // M4-G2: Project-level `orchestrator.*` commands are EXCLUSIVELY callable by `orchestrator` principals!
+  if (input.path.startsWith('orchestrator.')) {
+    throw new ApiError(
+      'FORBIDDEN',
+      `ORCHESTRATOR_PRINCIPAL_REQUIRED: 接口 '${input.path}' 仅允许 orchestrator 主体调用，人类主体不可冒充主控命令。`,
     );
   }
   const policy = resolveProcedurePolicy(input.path);

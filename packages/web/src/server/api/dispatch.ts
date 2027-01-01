@@ -1,13 +1,14 @@
 import { ZodError } from 'zod';
 
 import { procedureSpecs, type ProcedureName } from '../../shared/rpc-contract.js';
-import type { ApiCaller } from './context.js';
+import type { ApiCaller, RpcCallContext } from './context.js';
 import { ApiError } from './errors.js';
 
 export async function dispatchApiCall(
   caller: ApiCaller,
   path: string,
   rawInput: unknown,
+  callContext?: RpcCallContext,
 ): Promise<unknown> {
   // 1. Exact path check against procedureSpecs (own-property only)
   if (!Object.prototype.hasOwnProperty.call(procedureSpecs, path)) {
@@ -25,17 +26,17 @@ export async function dispatchApiCall(
     );
   }
 
-  // 3. Route to handler
+  // 3. Route to handler (forwarding server-trusted callContext!)
   const [namespace, procedure] = path.split('.');
   const router = caller[namespace as keyof ApiCaller] as
-    | Record<string, (input?: unknown) => Promise<unknown>>
+    | Record<string, (input?: unknown, ctx?: RpcCallContext) => Promise<unknown>>
     | undefined;
   const handler = router?.[procedure ?? ''];
   if (!handler) {
     throw new ApiError('NOT_FOUND', `Handler not found: ${path}`);
   }
 
-  const result = await handler(parseResult.data);
+  const result = await handler(parseResult.data, callContext);
 
   // 4. Output validation — parse strips extra fields, enforcing the schema
   //    boundary. In production this is equally strict: a mismatch throws,

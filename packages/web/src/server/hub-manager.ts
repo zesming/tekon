@@ -63,6 +63,7 @@ import {
   findDeviceByPrincipalId,
   findEngineWorkerJobByDispatchKey,
   flushPendingWorkerBudgetOutbox,
+  flushOrchestratorPostCommitOutbox,
   freezeQueuedWorkerJobsForRun,
   getHubProject,
   getHubProjectByPath,
@@ -79,18 +80,24 @@ import {
   isPrincipalActive,
   isWorkerJobCommitInProgress,
   isWorkerJobWipPullLockAlive,
+  issueOrchestratorPrincipal,
   issueScopedToken,
   issueUserPrincipalToken,
   landVerifiedIncrementalBundle,
   LarkCliImAdapter,
   listAllWorkerJobsForRun,
   listGlobalSkills,
+  listHubAuditEvents,
   listHubDevices,
   recoverAllLegacyV12LocalReservations,
   listHubPrincipals,
   listHubProjects,
   listHubUsers,
   listHubWorkers,
+  cancelUnanchoredEngineWorkerJob,
+  enqueueOrchestratorOutboxInTx,
+  requeueUnstartedLeasedJobForQuestionInTx,
+  verifyHubAuditChain,
   listImBindings,
   listImTaskRoutes,
   listLarkCliProfiles,
@@ -161,6 +168,7 @@ import {
   unregisterPushSubscription,
   verifyAllJobAttemptsBudgetSettledReadOnly,
   checkCompletionUsagePricingMismatch,
+  collectFreezeEpochReblockCandidates,
   getWorkerReassignIntentStatus,
   hasInvalidPricingIdentity,
   markWorkerJobWipPullPendingReconcile,
@@ -228,6 +236,9 @@ export interface HubManager {
   setServerOrigin(origin: string): void;
   getProjectApi(projectId?: string): Promise<ApiCaller>;
   getInitializedProjectApi(projectId?: string): Promise<ApiCaller>;
+  /** Returns an already-mounted ApiCaller without mounting or starting any project runtime. */
+  getMountedProjectApi(projectId?: string): ApiCaller | null;
+  sweepOrchestratorQuestionsAndOutboxStep(): Promise<void>;
   getProjectFingerprint(projectId: string): string | null;
   isProjectStillValid(projectId: string, expectedFingerprint: string | null): boolean;
   registerSseStream(principalId: string, response: ServerResponse): () => void;
@@ -244,6 +255,7 @@ export interface HubManager {
   reconcilePendingHandoffsStep(batchSize?: number): Promise<{ scanned: number; reconciled: number }>;
   reconcileWritebackCrashStep(batchSize?: number): Promise<{ scanned: number; reconciled: number }>;
   flushPendingBudgetOutboxStep(limit?: number): Promise<{ processed: number; settled: number; failed: number }>;
+  reconcileOrphanBudgetReservationsStep(staleMs?: number): Promise<{ released: number; enqueued: number }>;
   flushPendingBudgetNotificationsStep(): Promise<void>;
   sweepOrphanedWritebackLocksStep(): Promise<{ releasedNodeLocks: number; releasedHandoffLocks: number }>;
   sweepCancelledRunWorkerJobsStep(): Promise<void>;
@@ -279,6 +291,7 @@ export interface HubManager {
 const HUB_NAMESPACES = new Set([
   'hub',
   'token',
+  'orchestratorAdmin',
   'tool',
   'failover',
   'device',
@@ -908,6 +921,13 @@ export async function createHubManager(
       commitEngineJobAnchor(input) {
         return commitEngineWorkerJobAnchor(hubDb, input);
       },
+      cancelUnanchoredEngineJob(input) {
+        return cancelUnanchoredEngineWorkerJob(hubDb, {
+          jobId: input.jobId,
+          attempt: input.attempt,
+          reason: input.reason,
+        });
+      },
       getWorkerJob(jobId) {
         return getWorkerJob(hubDb, jobId);
       },
@@ -919,6 +939,7 @@ export async function createHubManager(
           stopRequestedGeneration: att.stop_requested_generation,
           stopExitVerified: Number(att.stop_exit_verified ?? 0) === 1,
           operatorExitAckedAt: att.operator_exit_acked_at,
+          diagnosticCode: (att as { diagnostic_code?: string | null }).diagnostic_code ?? null,
         };
       },
       listWorkerJobsForRun(pId, rId) {
@@ -942,6 +963,7 @@ export async function createHubManager(
           projectId: input.projectId,
           runId: input.runId,
           actor: ownerActor,
+          initiatedBy: input.initiatedBy,
           cancelSource: input.cancelSource,
           stopGeneration: input.stopGeneration,
           workspaceDbId,
@@ -1670,15 +1692,31 @@ export async function createHubManager(
       try {
         const api = await resolveInitializedProjectApi(pair.project_id);
         const row = api.db
-          .prepare('select status from workflow_instances where id = ?')
-          .get(pair.run_id) as { status: string } | undefined;
+          .prepare(
+            'select status, cancelled_by_principal_id, cancelled_by_principal_kind from workflow_instances where id = ?',
+          )
+          .get(pair.run_id) as
+          | {
+              status: string;
+              cancelled_by_principal_id: string | null;
+              cancelled_by_principal_kind: string | null;
+            }
+          | undefined;
         if (row?.status === 'cancelled') {
           const wsIdCancel = getProjectWorkspaceDbId(api.db);
+          const initiatedBy =
+            row.cancelled_by_principal_id && row.cancelled_by_principal_kind
+              ? {
+                  principalId: row.cancelled_by_principal_id,
+                  principalKind: row.cancelled_by_principal_kind,
+                }
+              : undefined;
           const res = cancelWorkerJobsForRun(hubDb, {
             projectId: pair.project_id,
             runId: pair.run_id,
             workspaceDbId: wsIdCancel,
             actor: createOwnerLocalPrincipal(),
+            initiatedBy,
             reason: 'RUN_CANCELLED: 关联 Run 已取消（巡检补投）。',
           });
           if (res.cancelledJobIds.length > 0) {
@@ -1687,6 +1725,56 @@ export async function createHubManager(
         }
       } catch {
         // ignore unavailable project DB
+      }
+    }
+  }
+
+  async function sweepOrchestratorQuestionsAndOutboxStepInternal(): Promise<void> {
+    const ownerActor = createOwnerLocalPrincipal();
+    for (const [projId, api] of projectApis.entries()) {
+      try {
+        // R5-01 / R7-01 / R8-01: Drain ALL pending freeze_queued_jobs outbox rows strictly under
+        // Layer 1 project lifecycle lock BEFORE sweeping expired questions so cross-process answer/unfreeze
+        // can NEVER race with a stale freeze, even when backlog > 50 rows!
+        await withProjectLifecycleLock(api.projectRoot, async () => {
+          if (api.db.isClosed()) return;
+          for (;;) {
+            const res = flushOrchestratorPostCommitOutbox(api.db, hubDb, {
+              projectId: projId,
+              systemActor: ownerActor,
+              actionKinds: ['freeze_queued_jobs'],
+              limit: 500,
+            });
+            if (res.processed === 0 || res.completed === 0) break;
+          }
+        });
+        await api.sweepExpiredRunQuestions?.();
+        // R8-01 / R9-02: Drain any remaining freeze/unfreeze outbox rows strictly under project lifecycle lock,
+        // then flush non-freeze/unfreeze outbox rows (hub_audit_mirror, cancel_remote_jobs) outside lock!
+        await withProjectLifecycleLock(api.projectRoot, async () => {
+          if (api.db.isClosed()) return;
+          for (;;) {
+            const res = flushOrchestratorPostCommitOutbox(api.db, hubDb, {
+              projectId: projId,
+              systemActor: ownerActor,
+              actionKinds: ['freeze_queued_jobs', 'unfreeze_queued_jobs'],
+              limit: 500,
+            });
+            if (res.processed === 0 || res.completed === 0) break;
+          }
+        });
+        await api.flushOrchestratorOutbox?.(
+          {
+            hubDb,
+            projectId: projId,
+            systemActor: ownerActor,
+          },
+          {
+            excludeActionKinds: ['freeze_queued_jobs', 'unfreeze_queued_jobs'],
+          },
+        );
+      } catch {
+        // best-effort sweep for mounted projects
       }
     }
   }
@@ -2090,11 +2178,23 @@ export async function createHubManager(
               }
             }
           } else if (r.kind === 'worker_job') {
-            // Late reservation created for an attempt that was NEVER dispatch-admitted and is now terminal/interrupted
+            // Preserve valid frozen/requeued reservations (`queued + executed=0 + reservation_state=2`)
+            // while an orthogonal human question or pause holds the job!
+            const attForOrphan = job
+              ? readWorkerJobAttempt(hubDb, job.id, Number(r.worker_attempt))
+              : null;
+            const isValidFrozenQueuedReservation =
+              Boolean(job) &&
+              job!.attempt === Number(r.worker_attempt) &&
+              job!.status === 'queued' &&
+              Boolean(attForOrphan) &&
+              Number(attForOrphan!.executed ?? 0) === 0 &&
+              Number(attForOrphan!.reservation_state ?? 0) === 2;
             const isUndispatchedTerminal =
               !job ||
               job.attempt > Number(r.worker_attempt) ||
               (!job.dispatchAdmitted &&
+                !isValidFrozenQueuedReservation &&
                 job.status !== 'leased' &&
                 job.status !== 'running' &&
                 ageMs >= 5_000);
@@ -2210,11 +2310,107 @@ export async function createHubManager(
     }
   }
 
+  const flushMountedFreezeOutboxBeforeSweep = async (): Promise<{
+    eligibleProjectCutoffs: Map<string, string>;
+    incompleteProjectIds: Set<string>;
+  }> => {
+    const sysActor = createOwnerLocalPrincipal();
+    const eligibleProjectCutoffs = new Map<string, string>();
+    const incompleteProjectIds = new Set<string>();
+    for (const [projId, pApi] of projectApis.entries()) {
+      try {
+        if (pApi.db.isClosed()) {
+          incompleteProjectIds.add(projId);
+          continue;
+        }
+        await withProjectLifecycleLock(pApi.projectRoot, async () => {
+          if (pApi.db.isClosed()) {
+            incompleteProjectIds.add(projId);
+            return;
+          }
+          // R9-02 / R10-03 / R11-02: Drain BOTH freeze_queued_jobs AND unfreeze_queued_jobs compensation
+          // completely INSIDE this project's lifecycle lock, then capture THIS project's exact cutoff timestamp
+          // BEFORE releasing the lock! Any pause/freeze committed on this project while another project is
+          // subsequently pre-flushed can NEVER cause a false queue_ttl_expired on this project!
+          for (;;) {
+            const res = flushOrchestratorPostCommitOutbox(pApi.db, hubDb, {
+              projectId: projId,
+              systemActor: sysActor,
+              actionKinds: ['freeze_queued_jobs', 'unfreeze_queued_jobs'],
+              limit: 500,
+            });
+            if (res.processed === 0 || res.completed === 0) break;
+          }
+          const stillPending = pApi.db
+            .prepare(
+              `select 1 from orchestrator_post_commit_outbox
+               where action_kind in ('freeze_queued_jobs', 'unfreeze_queued_jobs')
+                 and completed_at is null
+               limit 1`,
+            )
+            .get();
+          if (stillPending) {
+            incompleteProjectIds.add(projId);
+          } else {
+            eligibleProjectCutoffs.set(projId, new Date().toISOString());
+          }
+        });
+      } catch {
+        // Lock acquisition or DB error: exclude from eligibleProjectCutoffs so no false queue_ttl_expired occurs!
+        incompleteProjectIds.add(projId);
+      }
+    }
+    return { eligibleProjectCutoffs, incompleteProjectIds };
+  };
+
+  // R21-06: Single unified locked sweep helper shared by BOTH the periodic sweeper AND manual `worker.sweepLeases`
+  // so both paths always enforce locked pre-flush cutoffs AND live `isUnstartedLeaseProtected` outbox checks!
+  const runLockedWorkerLeaseSweep = async () => {
+    const preFlush = await flushMountedFreezeOutboxBeforeSweep();
+    if (hubClosed) {
+      return {
+        offlineWorkers: [] as string[],
+        interruptedJobIds: [] as string[],
+        expiredQueuedJobIds: [] as string[],
+        noProgressJobIds: [] as string[],
+      };
+    }
+    return sweepExpiredWorkerLeases(hubDb, Date.now(), {
+      eligibleQueuedExpiryCutoffsByProjectId: preFlush.eligibleProjectCutoffs,
+      skipQueuedExpiryProjectIds: preFlush.incompleteProjectIds,
+      isUnstartedLeaseProtected: ({ projectId: jProjId, runId: jRunId }) => {
+        // R20-03 / R21-06: Even after `eligibleProjectCutoffs` was captured for Project A while Project B
+        // was still pre-flushing, live-check Project A's outbox before expiring an unstarted lease!
+        const pApiLive = projectApis.get(jProjId);
+        if (!pApiLive || pApiLive.db.isClosed()) return true;
+        try {
+          return Boolean(
+            pApiLive.db
+              .prepare(
+                `select 1 from orchestrator_post_commit_outbox
+                 where run_id = ?
+                   and action_kind in ('freeze_queued_jobs', 'unfreeze_queued_jobs')
+                   and completed_at is null
+                 limit 1`,
+              )
+              .get(jRunId),
+          );
+        } catch {
+          return true;
+        }
+      },
+    });
+  };
+
   let hubClosed = false;
+  let workerLeaseSweepInFlight = false;
   const workerLeaseSweeper = setInterval(() => {
-    if (hubClosed) return;
-    try {
-      const swept = sweepExpiredWorkerLeases(hubDb);
+    if (hubClosed || workerLeaseSweepInFlight) return;
+    workerLeaseSweepInFlight = true;
+    void (async () => {
+      try {
+        const swept = await runLockedWorkerLeaseSweep();
+        if (hubClosed) return;
       const affectedIds = [
         ...swept.interruptedJobIds,
         ...swept.noProgressJobIds,
@@ -2248,9 +2444,13 @@ export async function createHubManager(
       void sweepOrphanedWritebackLocksStepInternal().catch(() => {});
       void sweepCancelledRunWorkerJobsStepInternal().catch(() => {});
       void sweepUnreconciledEngineRunsStepInternal().catch(() => {});
-    } catch {
-      // ignore sweeper errors while closing
-    }
+        void sweepOrchestratorQuestionsAndOutboxStepInternal().catch(() => {});
+      } catch {
+        // ignore sweeper errors while closing
+      } finally {
+        workerLeaseSweepInFlight = false;
+      }
+    })();
   }, 5_000);
   if (typeof workerLeaseSweeper.unref === 'function') workerLeaseSweeper.unref();
   // Flush any durable pending budget settlements, project notifications, unreconciled engine runs & orphan reservations on startup!
@@ -2259,6 +2459,7 @@ export async function createHubManager(
     void flushPendingProjectBudgetNotificationsStepInternal().catch(() => {});
     void reconcileOrphanBudgetReservationsStepInternal(60_000).catch(() => {});
     void sweepUnreconciledEngineRunsStepInternal().catch(() => {});
+    void sweepOrchestratorQuestionsAndOutboxStepInternal().catch(() => {});
   }, 100).unref();
   let defaultProjectId = 'proj_default';
   const publicBaseUrl = options.publicBaseUrl?.trim().replace(/\/+$/u, '') || '';
@@ -2941,6 +3142,13 @@ export async function createHubManager(
 
     getProjectApi: resolveProjectApi,
     getInitializedProjectApi: resolveInitializedProjectApi,
+    getMountedProjectApi(projectId?: string): ApiCaller | null {
+      const targetId = projectId?.trim() || defaultProjectId;
+      return projectApis.get(targetId) ?? null;
+    },
+    async sweepOrchestratorQuestionsAndOutboxStep(): Promise<void> {
+      await sweepOrchestratorQuestionsAndOutboxStepInternal();
+    },
 
     getProjectFingerprint(projectId: string): string | null {
       const rec = getHubProject(hubDb, projectId);
@@ -4046,9 +4254,44 @@ export async function createHubManager(
                 routeDecision.placement === 'worker' &&
                 !routeDecision.crossBoundaryApprovalRequired;
               const doEnqueueManual = () => {
+                // R12-03 / R13-04: Under Project lifecycle lock, read live Run freeze cycle
+                // (decoupled from display `status === 'paused'` so `pauseTask`'s convergence window is covered!)
+                // while excluding terminal runs and `budget_exceeded` stops.
+                let activeFreezeForManual: { freezeEpoch: number } | null = null;
+                if (isProjectBound) {
+                  const wfFreezeRow = api.db
+                    .prepare(
+                      `select status, pause_reason, user_pause_active, budget_stop_active, freeze_epoch, queue_freeze_since_at
+                       from workflow_instances where id = ?`,
+                    )
+                    .get(runId) as
+                    | {
+                        status: string;
+                        pause_reason: string | null;
+                        user_pause_active: number | null;
+                        budget_stop_active: number | null;
+                        freeze_epoch: number | null;
+                        queue_freeze_since_at: string | null;
+                      }
+                    | undefined;
+                  if (
+                    wfFreezeRow &&
+                    (wfFreezeRow.status === 'paused' || Number(wfFreezeRow.user_pause_active ?? 0) === 1) &&
+                    wfFreezeRow.status !== 'cancelled' &&
+                    wfFreezeRow.status !== 'passed' &&
+                    wfFreezeRow.status !== 'failed' &&
+                    Number(wfFreezeRow.budget_stop_active ?? 0) !== 1 &&
+                    wfFreezeRow.pause_reason !== 'budget_exceeded' &&
+                    wfFreezeRow.queue_freeze_since_at &&
+                    Number(wfFreezeRow.freeze_epoch ?? 0) > 0
+                  ) {
+                    activeFreezeForManual = { freezeEpoch: Number(wfFreezeRow.freeze_epoch) };
+                  }
+                }
                 const createdJob = enqueueWorkerJob(hubDb, {
                   projectId: targetProj,
                   ...(isProjectBound ? { workspaceDbId: getProjectWorkspaceDbId(api.db) } : {}),
+                  ...(activeFreezeForManual ? { initialFreeze: activeFreezeForManual } : {}),
                   runId,
                   nodeId,
                   requestId: typeof inp.requestId === 'string' ? inp.requestId : undefined,
@@ -4974,19 +5217,77 @@ export async function createHubManager(
               }
               let resumeCommitted = false;
               try {
-                const res = resumeOrReconcileWorkerJob(hubDb, {
-                  jobId: targetJobId,
-                  actor: principal,
-                  expectedAttempt: existingJob?.attempt,
-                  reservationId: reassignReservation?.reservationId,
-                  targetWorkerId:
-                    inp.targetWorkerId === null
-                      ? null
-                      : typeof inp.targetWorkerId === 'string'
-                        ? inp.targetWorkerId
-                        : undefined,
-                  readExternalTask,
-                });
+                // R12-03: For project-bound jobs, read live Run freeze state & commit reassignment under
+                // Project lifecycle lock so jobs reassigned during an active freeze inherit the active
+                // freeze epoch and initial remaining TTL atomically!
+                const doResumeCall = () => {
+                  let activeFreezeForResume: { freezeEpoch: number } | null = null;
+                  if (reassignReservation && existingJob) {
+                    const wfFreezeRow = reassignReservation.api.db
+                      .prepare(
+                        `select status, pause_reason, user_pause_active, budget_stop_active, freeze_epoch, queue_freeze_since_at
+                         from workflow_instances where id = ?`,
+                      )
+                      .get(existingJob.runId) as
+                      | {
+                          status: string;
+                          pause_reason: string | null;
+                          user_pause_active: number | null;
+                          budget_stop_active: number | null;
+                          freeze_epoch: number | null;
+                          queue_freeze_since_at: string | null;
+                        }
+                      | undefined;
+                    const hasOpenQForResume = Boolean(
+                      reassignReservation.api.db
+                        .prepare(
+                          `select 1 from run_questions
+                           where run_id = ? and status = 'open' and (expires_at is null or expires_at > ?)
+                           limit 1`,
+                        )
+                        .get(existingJob.runId, new Date().toISOString()),
+                    );
+                    const allowHandoffClaimDuringExternal =
+                      existingJob.jobKind === 'handoff_claim' &&
+                      wfFreezeRow?.status === 'paused' &&
+                      wfFreezeRow.pause_reason === 'awaiting_external' &&
+                      Number(wfFreezeRow.user_pause_active ?? 0) !== 1 &&
+                      !hasOpenQForResume;
+                    if (
+                      wfFreezeRow &&
+                      !allowHandoffClaimDuringExternal &&
+                      (wfFreezeRow.status === 'paused' || Number(wfFreezeRow.user_pause_active ?? 0) === 1) &&
+                      wfFreezeRow.status !== 'cancelled' &&
+                      wfFreezeRow.status !== 'passed' &&
+                      wfFreezeRow.status !== 'failed' &&
+                      Number(wfFreezeRow.budget_stop_active ?? 0) !== 1 &&
+                      wfFreezeRow.pause_reason !== 'budget_exceeded' &&
+                      wfFreezeRow.queue_freeze_since_at &&
+                      Number(wfFreezeRow.freeze_epoch ?? 0) > 0
+                    ) {
+                      activeFreezeForResume = { freezeEpoch: Number(wfFreezeRow.freeze_epoch) };
+                    }
+                  }
+                  return resumeOrReconcileWorkerJob(hubDb, {
+                    jobId: targetJobId,
+                    actor: principal,
+                    expectedAttempt: existingJob?.attempt,
+                    reservationId: reassignReservation?.reservationId,
+                    targetWorkerId:
+                      inp.targetWorkerId === null
+                        ? null
+                        : typeof inp.targetWorkerId === 'string'
+                          ? inp.targetWorkerId
+                          : undefined,
+                    readExternalTask,
+                    initialFreeze: activeFreezeForResume,
+                  });
+                };
+                const res = reassignReservation
+                  ? await withProjectLifecycleLock(reassignReservation.api.projectRoot, async () =>
+                      doResumeCall(),
+                    )
+                  : doResumeCall();
                 if (reassignReservation) {
                   if (res.reconciled) {
                     if (reassignReservation.reservationId) {
@@ -5100,7 +5401,9 @@ export async function createHubManager(
               return { decision };
             }
             case 'worker.sweepLeases': {
-              const swept = sweepExpiredWorkerLeases(hubDb);
+              // R8-02 / R9-02 / R10-03 / R11-02 / R21-06: Reuse the unified locked sweep helper
+              // (locked pre-flush cutoffs + live `isUnstartedLeaseProtected` outbox check)!
+              const swept = await runLockedWorkerLeaseSweep();
               if (swept.interruptedJobIds.length > 0 || swept.noProgressJobIds.length > 0) {
                 await settleInterruptedRemoteBudgetsInternal([
                   ...swept.interruptedJobIds,
@@ -5321,6 +5624,102 @@ export async function createHubManager(
             case 'export.verifyBundle': {
               return { verification: verifyExportedRunBundle(String(inp.bundleDir ?? '')) };
             }
+            case 'orchestratorAdmin.issueToken': {
+              if (!isHubGlobalAdmin(principal) || principal.id.startsWith('prn_legacy_')) {
+                throw new ApiError(
+                  'FORBIDDEN',
+                  'HUB_OWNER_REQUIRED: 仅真实 Hub Owner 可签发 orchestrator 令牌。',
+                );
+              }
+              const issued = issueOrchestratorPrincipal(hubDb, {
+                label: String(inp.label ?? ''),
+                projectIds: Array.isArray(inp.projectIds) ? (inp.projectIds as string[]) : [],
+                ttlDays: typeof inp.ttlDays === 'number' ? inp.ttlDays : undefined,
+                issuer: principal,
+              });
+              return {
+                principal: issued.principal as unknown as Record<string, unknown>,
+                token: issued.plaintextToken,
+              };
+            }
+            case 'orchestratorAdmin.listTokens': {
+              if (!isHubGlobalAdmin(principal) || principal.id.startsWith('prn_legacy_')) {
+                throw new ApiError(
+                  'FORBIDDEN',
+                  'HUB_OWNER_REQUIRED: 仅真实 Hub Owner 可列举 orchestrator 令牌。',
+                );
+              }
+              const principals = listHubPrincipals(hubDb, {
+                kind: 'orchestrator',
+                includeRevoked: inp.includeRevoked === true,
+                viewer: principal,
+              });
+              return {
+                principals: principals as unknown as Array<Record<string, unknown>>,
+              };
+            }
+            case 'orchestratorAdmin.revokeToken': {
+              if (!isHubGlobalAdmin(principal) || principal.id.startsWith('prn_legacy_')) {
+                throw new ApiError(
+                  'FORBIDDEN',
+                  'HUB_OWNER_REQUIRED: 仅真实 Hub Owner 可吊销 orchestrator 令牌。',
+                );
+              }
+              const targetId = String(inp.principalId ?? '').trim();
+              const targetRow = hubDb
+                .prepare('select kind from hub_principals where id = ?')
+                .get(targetId) as { kind: string } | undefined;
+              if (!targetRow) {
+                throw new ApiError('NOT_FOUND', `PRINCIPAL_NOT_FOUND: 找不到主体 '${targetId}'。`);
+              }
+              if (targetRow.kind !== 'orchestrator') {
+                throw new ApiError(
+                  'BAD_REQUEST',
+                  `INVALID_PRINCIPAL_KIND: orchestratorAdmin.revokeToken 仅可吊销 orchestrator 主体（目标类型为 '${targetRow.kind}'）。`,
+                );
+              }
+              const revokedPrincipal = revokeHubPrincipal(hubDb, targetId, principal, { userHome });
+              closePrincipalStreams(targetId);
+              return { revoked: Boolean(revokedPrincipal.revokedAt), principalId: targetId };
+            }
+            case 'orchestratorAdmin.listAudit': {
+              if (!isHubGlobalAdmin(principal) || principal.id.startsWith('prn_legacy_')) {
+                throw new ApiError(
+                  'FORBIDDEN',
+                  'HUB_OWNER_REQUIRED: 仅真实 Hub Owner 可查询 Hub 审计日志。',
+                );
+              }
+              const cur =
+                inp.cursor && typeof inp.cursor === 'object'
+                  ? (inp.cursor as { createdAt: string; id: string })
+                  : undefined;
+              const reqLimit = typeof inp.limit === 'number' ? Math.max(1, Math.min(inp.limit, 200)) : 50;
+              const rows = listHubAuditEvents(hubDb, {
+                projectId: typeof inp.projectId === 'string' ? inp.projectId : undefined,
+                principalId: typeof inp.principalId === 'string' ? inp.principalId : undefined,
+                principalKind: typeof inp.principalKind === 'string' ? inp.principalKind : undefined,
+                type: typeof inp.type === 'string' ? inp.type : undefined,
+                targetPath: typeof inp.targetPath === 'string' ? inp.targetPath : undefined,
+                cursor: cur,
+                limit: reqLimit + 1,
+              });
+              const hasMore = rows.length > reqLimit;
+              const pageEvents = hasMore ? rows.slice(0, reqLimit) : rows;
+              const last = pageEvents.at(-1);
+              return {
+                events: pageEvents as unknown as Array<Record<string, unknown>>,
+                nextCursor: hasMore && last ? { createdAt: last.createdAt, id: last.id } : null,
+              };
+            }
+            case 'orchestratorAdmin.verifyAudit': {
+              if (!isHubGlobalAdmin(principal) || principal.id.startsWith('prn_legacy_')) {
+                throw new ApiError(
+                  'FORBIDDEN',
+                  'HUB_OWNER_REQUIRED: 仅真实 Hub Owner 可核验 Hub 审计链。',
+                );
+              }
+              return verifyHubAuditChain(hubDb);
+            }
             default:
               throw new ApiError('NOT_FOUND', `Unknown Hub procedure: ${path}`);
           }
@@ -5353,6 +5752,12 @@ export async function createHubManager(
       limit?: number,
     ): Promise<{ processed: number; settled: number; failed: number }> {
       return flushPendingBudgetOutboxInternal(limit);
+    },
+
+    async reconcileOrphanBudgetReservationsStep(
+      staleMs?: number,
+    ): Promise<{ released: number; enqueued: number }> {
+      return reconcileOrphanBudgetReservationsStepInternal(staleMs);
     },
 
     async flushPendingBudgetNotificationsStep(): Promise<void> {
@@ -5431,16 +5836,20 @@ export async function createHubManager(
           const nowCheckIso = new Date().toISOString();
           const wfRow = api.db
             .prepare(
-              `select status, user_pause_active, budget_stop_active, quarantine_reason,
+              `select status, pause_reason, user_pause_active, budget_stop_active, quarantine_reason,
+                      freeze_epoch, queue_freeze_since_at,
                       coalesce(run_execution_epoch, 1) as run_execution_epoch
                from workflow_instances where id = ?`,
             )
             .get(job.runId) as
             | {
                 status: string;
+                pause_reason: string | null;
                 user_pause_active: number | null;
                 budget_stop_active: number | null;
                 quarantine_reason: string | null;
+                freeze_epoch: number | null;
+                queue_freeze_since_at: string | null;
                 run_execution_epoch: number;
               }
             | undefined;
@@ -5459,8 +5868,139 @@ export async function createHubManager(
           if (wfRow.budget_stop_active === 1) {
             throw new Error(`RUN_BUDGET_EXCEEDED: 运行 '${job.runId}' 处于预算停机态，拒绝下发远端任务。`);
           }
-          if (wfRow.user_pause_active === 1 || (job.managedBy === 'engine' && wfRow.status !== 'running')) {
-            throw new Error(`RUN_PAUSED: 运行 '${job.runId}' 当前处于暂停态 (${wfRow.status})，拒绝下发引擎远端任务。`);
+          // R15-01 / R16-01 / R17-01: Never synthesize an orphan Hub `frozen_in_epoch` when Project has not opened a
+          // freeze cycle. Inside Layer 1 project lifecycle lock, anchor the Project freeze cycle AND persist a durable
+          // `freeze_queued_jobs` outbox row WITH exact `requeueTarget` intent in `checkAndReserve.immediate()` FIRST!
+          // ONLY AFTER the Project TX commits do we execute Hub `requeueUnstartedLeasedJobForQuestionInTx` and mark the
+          // outbox row completed — so a crash in the gap recovers idempotently via `flushOrchestratorPostCommitOutbox`!
+          const anchorFreezeAndEnqueueRequeueInTx = (
+            hasActiveProjectReservation: boolean,
+          ): { freezeEpoch: number; frozenAtIso: string; reblockAtIso: string; outboxDedupKey: string } => {
+            let freezeEpoch: number;
+            let frozenAtIso: string;
+            if (wfRow.queue_freeze_since_at && Number(wfRow.freeze_epoch ?? 0) > 0) {
+              freezeEpoch = Number(wfRow.freeze_epoch);
+              frozenAtIso = wfRow.queue_freeze_since_at;
+            } else {
+              freezeEpoch = Math.max(1, Number(wfRow.freeze_epoch ?? 0) + 1);
+              frozenAtIso = wfRow.queue_freeze_since_at ?? nowCheckIso;
+              api.db
+                .prepare(
+                  `update workflow_instances
+                   set freeze_epoch = ?,
+                       queue_freeze_since_at = coalesce(queue_freeze_since_at, ?),
+                       updated_at = ?
+                   where id = ?`,
+                )
+                .run(freezeEpoch, frozenAtIso, nowCheckIso, job.runId);
+            }
+            const outboxDedupKey = `freeze:${job.runId}:poll_requeue:${job.id}:a${job.attempt}:l${job.leaseId ?? 'none'}:ep${freezeEpoch}`;
+            enqueueOrchestratorOutboxInTx(api.db, {
+              dedupKey: outboxDedupKey,
+              commandId: `poll_requeue_${job.id}_a${job.attempt}`,
+              runId: job.runId,
+              actionKind: 'freeze_queued_jobs',
+              payload: {
+                freezeEpoch,
+                frozenAtIso,
+                reblockAtIso: nowCheckIso,
+                ...(job.leaseId && job.assignedWorkerId
+                  ? {
+                      requeueTarget: {
+                        jobId: job.id,
+                        attempt: job.attempt,
+                        leaseId: job.leaseId,
+                        workerId: job.assignedWorkerId,
+                        hasActiveProjectReservation,
+                      },
+                    }
+                  : {}),
+              },
+              nowIso: nowCheckIso,
+            });
+            return { freezeEpoch, frozenAtIso, reblockAtIso: nowCheckIso, outboxDedupKey };
+          };
+          // M4-G2 (MF-10 / R16-01 / R17-01): Detect open unexpired human question INSIDE the SAME project lifecycle lock;
+          // commit Project freeze cycle + durable requeue outbox FIRST, then perform Hub requeue after commit!
+          const openQForClaim = api.db
+            .prepare(
+              `select id from run_questions
+               where run_id = ? and status = 'open' and (expires_at is null or expires_at > ?)
+               limit 1`,
+            )
+            .get(job.runId, nowCheckIso);
+          if (openQForClaim || wfRow.pause_reason === 'awaiting_human_answer') {
+            const canonicalResIdQ = `wres:${job.id}:a${job.attempt}:inv1`;
+            const hasProjResQ = Boolean(
+              api.db
+                .prepare('select 1 from run_budget_reservations where id = ? and run_id = ? limit 1')
+                .get(canonicalResIdQ, job.runId),
+            );
+            const cycleQ = anchorFreezeAndEnqueueRequeueInTx(hasProjResQ);
+            return {
+              allowed: false as const,
+              pendingRequeue: {
+                freezeEpoch: cycleQ.freezeEpoch,
+                frozenAtIso: cycleQ.frozenAtIso,
+                reblockAtIso: cycleQ.reblockAtIso,
+                outboxDedupKey: cycleQ.outboxDedupKey,
+                hasActiveProjectReservation: hasProjResQ,
+                requeuedError: new TekonDomainError(
+                  'RUN_AWAITING_HUMAN_ANSWER',
+                  `RUN_AWAITING_HUMAN_ANSWER: 运行 '${job.runId}' 存在未回答的人类提问，任务已安全回退排队并冻结等待恢复。`,
+                  409,
+                ),
+              },
+            };
+          }
+          // R14-01 / R14-03 / R15-01 / R16-01 / R17-01 / R18-03: Whenever Run is in a recoverable pause
+          // (`user_pause_active = 1`, engine job on non-running Run, active freeze cycle for non-handoff jobs,
+          // OR any sibling node has persisted `paused / confirm_checkpoint`) and `/poll` raced ahead of
+          // freeze outbox delivery, commit Project freeze cycle + durable requeue outbox FIRST, then requeue in Hub!
+          const hasSiblingConfirmCheckpoint = Boolean(
+            api.db
+              .prepare(
+                `select 1 from nodes
+                 where run_id = ? and id != ? and status = 'paused' and pause_reason = 'confirm_checkpoint'
+                 limit 1`,
+              )
+              .get(job.runId, job.nodeId),
+          );
+          const allowHandoffClaimOnExternal =
+            !hasSiblingConfirmCheckpoint &&
+            job.jobKind === 'handoff_claim' &&
+            wfRow.status === 'paused' &&
+            wfRow.pause_reason === 'awaiting_external' &&
+            Number(wfRow.user_pause_active ?? 0) !== 1;
+          const blockedByRecoverablePause =
+            hasSiblingConfirmCheckpoint ||
+            (!allowHandoffClaimOnExternal &&
+              (wfRow.user_pause_active === 1 ||
+                (job.managedBy === 'engine' && wfRow.status !== 'running') ||
+                (wfRow.status === 'paused' && Boolean(wfRow.queue_freeze_since_at))));
+          if (blockedByRecoverablePause) {
+            const canonicalResIdP = `wres:${job.id}:a${job.attempt}:inv1`;
+            const hasProjResP = Boolean(
+              api.db
+                .prepare('select 1 from run_budget_reservations where id = ? and run_id = ? limit 1')
+                .get(canonicalResIdP, job.runId),
+            );
+            const cycleP = anchorFreezeAndEnqueueRequeueInTx(hasProjResP);
+            return {
+              allowed: false as const,
+              pendingRequeue: {
+                freezeEpoch: cycleP.freezeEpoch,
+                frozenAtIso: cycleP.frozenAtIso,
+                reblockAtIso: cycleP.reblockAtIso,
+                outboxDedupKey: cycleP.outboxDedupKey,
+                hasActiveProjectReservation: hasProjResP,
+                requeuedError: new TekonDomainError(
+                  'RUN_PAUSED_REQUEUED',
+                  `RUN_PAUSED_REQUEUED: 运行 '${job.runId}' 当前处于暂停冻结态 (${hasSiblingConfirmCheckpoint ? 'confirm_checkpoint' : `${wfRow.status}/${wfRow.pause_reason ?? 'user_pause'}`})，任务已安全回退排队并冻结等待恢复。`,
+                  409,
+                ),
+              },
+            };
           }
           if (
             job.managedBy === 'engine' &&
@@ -5586,7 +6126,32 @@ export async function createHubManager(
               nowIso: nowCheckIso,
             });
           }
-          getRunBudgetSnapshot(api.db, job.runId);
+          const snapForClaim = getRunBudgetSnapshot(api.db, job.runId);
+          // M4-G2 (MF-10): Reuse existing active project reservation on re-claim after question unfreeze
+          // when executed === 0 && reservation_state === 2 (never double-reserve!).
+          const canonicalResId = `wres:${job.id}:a${job.attempt}:inv1`;
+          const existingActiveRes = api.db
+            .prepare(
+              `select id from run_budget_reservations
+               where id = ? and run_id = ? and kind = 'worker_job'
+                 and worker_job_id = ? and worker_attempt = ? and invocation_id = 'inv1'
+               limit 1`,
+            )
+            .get(canonicalResId, job.runId, job.id, job.attempt) as { id: string } | undefined;
+          const attForRes = readWorkerJobAttempt(hubDb, job.id, job.attempt);
+          if (
+            existingActiveRes &&
+            attForRes &&
+            Number(attForRes.executed ?? 0) === 0 &&
+            Number(attForRes.reservation_state ?? 0) === 2
+          ) {
+            return {
+              allowed: true as const,
+              reservationId: existingActiveRes.id,
+              usage: snapForClaim!.usage,
+              newlyTripped: false,
+            };
+          }
           return reserveRunBudgetSlot(api.db, {
             reservationId: `wres:${job.id}:a${job.attempt}:inv1`,
             runId: job.runId,
@@ -5602,9 +6167,84 @@ export async function createHubManager(
             model: effectiveModel,
           });
         });
-        return checkAndReserve.immediate();
+        const txResult = checkAndReserve.immediate();
+        // R16-01 / R17-01 / R18-02: Project DB TX has now DURABLY COMMITTED `freeze_epoch` + `queue_freeze_since_at`
+        // + durable `requeueTarget` outbox row. ONLY NOW execute Hub requeue!
+        // If Hub requeue fails transiently (e.g. SQLITE_BUSY) or CAS misses while still leased, NEVER mark the
+        // outbox completed and NEVER surface a raw error that `/poll` would misclassify as `policy_denied`!
+        if (!txResult.allowed && 'pendingRequeue' in txResult) {
+          let requeueConfirmed = !job.leaseId || !job.assignedWorkerId;
+          if (job.leaseId && job.assignedWorkerId) {
+            try {
+              const pollReblockCandidates = collectFreezeEpochReblockCandidates(
+                api.db,
+                job.runId,
+                txResult.pendingRequeue.freezeEpoch,
+                txResult.pendingRequeue.reblockAtIso,
+              );
+              const reqRes = requeueUnstartedLeasedJobForQuestionInTx(hubDb, {
+                jobId: job.id,
+                attempt: job.attempt,
+                leaseId: job.leaseId,
+                workerId: job.assignedWorkerId,
+                freezeEpoch: txResult.pendingRequeue.freezeEpoch,
+                hasActiveProjectReservation: txResult.pendingRequeue.hasActiveProjectReservation,
+                frozenAtIso: txResult.pendingRequeue.frozenAtIso,
+                reblockAtIso: txResult.pendingRequeue.reblockAtIso,
+                reblockCandidatesIso: pollReblockCandidates,
+              });
+              if (reqRes.requeued) {
+                requeueConfirmed = true;
+              } else {
+                const postJob = hubDb
+                  .prepare('select status, queue_ttl_remaining_ms from hub_worker_jobs where id = ? and attempt = ?')
+                  .get(job.id, job.attempt) as
+                  | { status: string; queue_ttl_remaining_ms: number | null }
+                  | undefined;
+                requeueConfirmed = Boolean(
+                  postJob && postJob.status === 'queued' && postJob.queue_ttl_remaining_ms !== null,
+                );
+              }
+            } catch (requeueErr) {
+              // Transient Hub error AFTER Project durable requeue outbox committed: leave outbox pending
+              // for automatic flush recovery and return the recoverable requeue error cleanly!
+              const errIso = new Date().toISOString();
+              const errText = (requeueErr instanceof Error ? requeueErr.message : String(requeueErr)).slice(0, 500);
+              try {
+                api.db
+                  .prepare(
+                    `update orchestrator_post_commit_outbox
+                     set attempts = attempts + 1, last_error = ?, updated_at = ?
+                     where dedup_key = ? and completed_at is null`,
+                  )
+                  .run(errText, errIso, txResult.pendingRequeue.outboxDedupKey);
+              } catch {
+                // ignore secondary update error
+              }
+              requeueConfirmed = false;
+            }
+          }
+          if (requeueConfirmed) {
+            const doneRequeueIso = new Date().toISOString();
+            api.db
+              .prepare(
+                `update orchestrator_post_commit_outbox
+                 set completed_at = coalesce(completed_at, ?), attempts = attempts + 1, last_error = null, updated_at = ?
+                 where dedup_key = ? and completed_at is null`,
+              )
+              .run(doneRequeueIso, doneRequeueIso, txResult.pendingRequeue.outboxDedupKey);
+          }
+          return {
+            allowed: false as const,
+            requeuedError: txResult.pendingRequeue.requeuedError,
+          };
+        }
+        return txResult;
       });
       if (!res.allowed) {
+        if ('requeuedError' in res) {
+          throw res.requeuedError;
+        }
         if (res.newlyTripped) {
           await emitRemoteBudgetTrippedNotification(job.projectId, api, job.runId);
         }

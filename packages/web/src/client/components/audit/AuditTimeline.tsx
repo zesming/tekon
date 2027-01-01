@@ -34,7 +34,19 @@ export function AuditTimeline({ events, selectedEventId }: AuditTimelineProps) {
       {events.map((event) => (
         <div key={event.id} id={`audit-${event.id}`} className="audit-item" tabIndex={event.id === selectedEventId ? -1 : undefined}>
           <div className="audit-chain" />
-          <div className="audit-type">{event.type}</div>
+          <div className="audit-type">
+            {event.type}
+            {event.principalKind ? (
+              <span
+                className="badge badge-sm"
+                style={{ marginLeft: 6, fontSize: 11, opacity: 0.85 }}
+                title={event.principalId ?? undefined}
+              >
+                {event.principalKind}
+                {event.principalId ? `:${event.principalId.slice(0, 14)}` : ''}
+              </span>
+            ) : null}
+          </div>
           <div className="audit-payload">{formatPayload(event.payload)}</div>
           <div className="audit-time">{formatTime(event.createdAt)}</div>
           {event.id === selectedEventId ? (

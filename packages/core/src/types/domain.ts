@@ -142,6 +142,7 @@ export const workflowPauseReasonSchema = z.enum([
   'worker_attention',
   'awaiting_serial_promotion',
   'queue_ttl_expired',
+  'awaiting_human_answer',
 ]);
 export type WorkflowPauseReason = z.infer<typeof workflowPauseReasonSchema>;
 
@@ -561,15 +562,30 @@ export const runProviderConfigSchema = z.object({
 });
 export type RunProviderConfig = z.infer<typeof runProviderConfigSchema>;
 
-export const auditEventSchema = z.object({
-  id: z.string().min(1),
-  runId: z.string().min(1),
-  type: z.string().min(1),
-  payload: z.record(z.string(), z.unknown()),
-  prevHash: z.string().nullable(),
-  hash: z.string().min(1),
-  createdAt: isoDateStringSchema,
-});
+export const auditEventSchema = z
+  .object({
+    id: z.string().min(1),
+    runId: z.string().min(1),
+    type: z.string().min(1),
+    payload: z.record(z.string(), z.unknown()),
+    principalId: z.string().trim().min(1).nullable().optional(),
+    principalKind: z.string().trim().min(1).nullable().optional(),
+    prevHash: z.string().nullable(),
+    hash: z.string().min(1),
+    createdAt: isoDateStringSchema,
+  })
+  .superRefine((val, ctx) => {
+    const hasPid = val.principalId !== undefined && val.principalId !== null;
+    const hasPkind = val.principalKind !== undefined && val.principalKind !== null;
+    if (hasPid !== hasPkind) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: hasPid ? ['principalKind'] : ['principalId'],
+        message:
+          'INVALID_PRINCIPAL_ATTRIBUTION: 审计事件主体字段 principalId 与 principalKind 必须成对提供或同时为空。',
+      });
+    }
+  });
 export type AuditEvent = z.infer<typeof auditEventSchema>;
 
 export const runSummarySchema = z.object({

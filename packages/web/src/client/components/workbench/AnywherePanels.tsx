@@ -72,6 +72,7 @@ function pauseReasonLabel(reason: string): string {
   if (reason === 'awaiting_external') return '等待外部交接';
   if (reason === 'merge_conflict') return '合并冲突待解决';
   if (reason === 'blueprint_review') return '待确认执行计划';
+  if (reason === 'awaiting_human_answer') return '待回答主控提问';
   return reason;
 }
 

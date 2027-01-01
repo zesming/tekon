@@ -31,12 +31,14 @@ export class TekonDomainError extends Error {
   readonly code: string;
   readonly httpStatus: number;
   readonly details?: Record<string, unknown>;
+  readonly alreadyAudited?: boolean;
 
   constructor(
     code: string,
     message: string,
     httpStatus = 409,
     details?: Record<string, unknown>,
+    options?: { alreadyAudited?: boolean },
   ) {
     super(message);
     this.name = 'TekonDomainError';
@@ -44,6 +46,9 @@ export class TekonDomainError extends Error {
     this.httpStatus = httpStatus;
     if (details !== undefined) {
       this.details = details;
+    }
+    if (options?.alreadyAudited) {
+      this.alreadyAudited = true;
     }
   }
 }

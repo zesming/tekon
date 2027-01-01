@@ -83,7 +83,11 @@ export async function commandWorker(argv: string[], io: CliIO): Promise<number> 
     });
     const db = openHubDatabase({ userHome });
     try {
-      const swept = sweepExpiredWorkerLeases(db);
+      // R10-03 / R11-03: CLI status/list has no Project DB freeze/unfreeze pre-flush; keep offline/running-lease
+      // and standaloneManual sweeps active while skipping ALL Run-freeze-eligible queued-TTL expirations fail-closed!
+      const swept = sweepExpiredWorkerLeases(db, Date.now(), {
+        eligibleQueuedExpiryCutoffsByProjectId: new Map(),
+      });
       if (swept.interruptedJobIds.length > 0 || swept.noProgressJobIds.length > 0) {
         settleInterruptedWorkerJobsBudget(db, [
           ...swept.interruptedJobIds,

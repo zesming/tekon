@@ -979,9 +979,28 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
         protocolFeatures: [...WORKER_PROTOCOL_FEATURES],
       },
     });
+    // Wait for background `wait_sse` human-handoff step to settle into `paused / awaiting_external`
+    // before resetting the run to `running` for the remote budget-trip test (avoids racing createOffer).
+    const settleDeadline = Date.now() + 10_000;
+    let settledExternal = false;
+    while (Date.now() < settleDeadline) {
+      const wfSettle = projApi.db
+        .prepare('select status, pause_reason from workflow_instances where id = ?')
+        .get(runId) as { status: string; pause_reason: string | null } | undefined;
+      if (wfSettle?.status === 'paused' && wfSettle.pause_reason === 'awaiting_external') {
+        settledExternal = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(settledExternal, 'wait_sse human-handoff step did not settle into paused/awaiting_external within 10s').toBe(true);
     // Reset run to running & seed a running node with budget already at 1/1 attempts
     projApi.db
-      .prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_stop_active = 0 where id = ?`)
+      .prepare(
+        `update workflow_instances
+         set status = 'running', pause_reason = null, budget_stop_active = 0, queue_freeze_since_at = null
+         where id = ?`,
+      )
       .run(runId);
     const phRow = projApi.db
       .prepare('select id from phases where run_id = ? limit 1')
@@ -1178,7 +1197,11 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     });
     expect(clearBud.status, JSON.stringify(clearBud.body)).toBe(200);
     projApi.db
-      .prepare(`update workflow_instances set status = 'running', pause_reason = null, budget_stop_active = 0 where id = ?`)
+      .prepare(
+        `update workflow_instances
+         set status = 'running', pause_reason = null, budget_stop_active = 0, queue_freeze_since_at = null
+         where id = ?`,
+      )
       .run(runId);
 
     // Verify explicit empty `documentContent: ''` inlineDescriptor matches HTTP & DB zero-byte hash!

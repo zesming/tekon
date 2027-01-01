@@ -1,6 +1,7 @@
 import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   accessSync,
+  appendFileSync,
   constants as fsConstants,
   existsSync,
   mkdirSync,
@@ -15,6 +16,10 @@ import { parse as parseYaml } from 'yaml';
 import { resolveTekonHome } from '../hub/hub-db.js';
 import { redactSecrets } from '../security/secrets.js';
 import { createSharedStreamingLineRedactor } from '../security/stream-line-redactor.js';
+import {
+  mergeAuthoritativeCode,
+  scanFailureSignalsForAuthoritativeCode,
+} from './provider-diagnostics.js';
 import type { AgentAdapterConfig } from '../types/config.js';
 import type { AgentAdapter, AgentRunInput, AgentRunResult } from './agent-adapter.js';
 import type { CommandGateway } from './command-gateway.js';
@@ -945,6 +950,8 @@ export function createAcpAdapter(
 
       mkdirSync(input.outputDir, { recursive: true });
       const transcriptPath = join(input.outputDir, 'acp-transcript.md');
+      const stderrLogPath = join(input.outputDir, 'acp-stderr.log');
+      let hasStderrLog = false;
 
       let assistantText = '';
       let activeSessionId: string | null = null;
@@ -977,94 +984,144 @@ export function createAcpAdapter(
       input.signal?.addEventListener('abort', onAbort, { once: true });
 
       try {
-        client = new AcpStdioClient({
-          command,
-          args: effectiveArgs,
-          cwd: input.worktreeLease.worktreePath,
-          onNotification: (method, params) => {
-            if (method === 'session/update') {
-              const delta = extractTextFromSessionUpdate(params);
-              if (delta) {
-                input.onOutputActivity?.();
-                if (assistantText.length < MAX_ACP_OUTPUT_CHARS) {
-                  assistantText += delta.slice(0, MAX_ACP_OUTPUT_CHARS - assistantText.length);
-                }
-                acpRedactor.push(delta);
-              }
-              const usage =
-                params.usage && typeof params.usage === 'object'
-                  ? (params.usage as Record<string, unknown>)
-                  : params.update &&
-                      typeof params.update === 'object' &&
-                      (params.update as Record<string, unknown>).usage &&
-                      typeof (params.update as Record<string, unknown>).usage === 'object'
-                    ? ((params.update as Record<string, unknown>).usage as Record<string, unknown>)
-                    : null;
-              if (usage) {
-                if (typeof usage.inputTokens === 'number') inputTokens = usage.inputTokens;
-                if (typeof usage.cachedInputTokens === 'number') {
-                  cachedInputTokens = usage.cachedInputTokens;
-                }
-                if (typeof usage.outputTokens === 'number') outputTokens = usage.outputTokens;
-              }
-            }
-          },
-          onServerRequest: (id, method, params) => {
-            // Fail-closed: NEVER grant write/terminal/permission requests in read-only workspace!
-            if (input.readOnlyWorkspace && READ_ONLY_FORBIDDEN_SERVER_METHODS.has(method)) {
-              client?.respondError(
-                id,
-                -32001,
-                `READ_ONLY_SANDBOX_DENIED: 只读工作区拒绝 ACP 服务端请求 '${method}'。`,
-              );
-              return;
-            }
-            if (method === 'session/request_permission') {
-              // Fail-closed permission prompt: ONLY select an explicit reject option with a valid non-empty string
-              // `optionId` returned verbatim (no `.trim()`), and cancel if any non-reject option shares that ID!
-              const opts = Array.isArray(params.options)
-                ? params.options.filter(
-                    (o): o is Record<string, unknown> =>
-                      Boolean(o) && typeof o === 'object' && !Array.isArray(o),
-                  )
-                : [];
-              const seenIds = new Set<string>();
-              let hasDuplicateOptionId = false;
-              for (const o of opts) {
-                if (typeof o.optionId === 'string') {
-                  if (seenIds.has(o.optionId)) {
-                    hasDuplicateOptionId = true;
-                    break;
+        const createAcpClient = () =>
+          new AcpStdioClient({
+            command,
+            args: effectiveArgs,
+            cwd: input.worktreeLease.worktreePath,
+            onNotification: (method, params) => {
+              if (method === 'session/update') {
+                const delta = extractTextFromSessionUpdate(params);
+                if (delta) {
+                  input.onOutputActivity?.();
+                  if (assistantText.length < MAX_ACP_OUTPUT_CHARS) {
+                    assistantText += delta.slice(0, MAX_ACP_OUTPUT_CHARS - assistantText.length);
                   }
-                  seenIds.add(o.optionId);
+                  acpRedactor.push(delta);
+                }
+                const usage =
+                  params.usage && typeof params.usage === 'object'
+                    ? (params.usage as Record<string, unknown>)
+                    : params.update &&
+                        typeof params.update === 'object' &&
+                        (params.update as Record<string, unknown>).usage &&
+                        typeof (params.update as Record<string, unknown>).usage === 'object'
+                      ? ((params.update as Record<string, unknown>).usage as Record<string, unknown>)
+                      : null;
+                if (usage) {
+                  if (typeof usage.inputTokens === 'number') inputTokens = usage.inputTokens;
+                  if (typeof usage.cachedInputTokens === 'number') {
+                    cachedInputTokens = usage.cachedInputTokens;
+                  }
+                  if (typeof usage.outputTokens === 'number') outputTokens = usage.outputTokens;
                 }
               }
-              const rejectOpt = hasDuplicateOptionId
-                ? undefined
-                : opts.find(
-                    (o) =>
-                      typeof o.kind === 'string' &&
-                      o.kind.includes('reject') &&
-                      typeof o.optionId === 'string' &&
-                      o.optionId.length > 0,
-                  );
-              client?.respondResult(id, {
-                outcome: rejectOpt
-                  ? { outcome: 'selected', optionId: rejectOpt.optionId as string }
-                  : { outcome: 'cancelled' },
-              });
-              return;
+            },
+            onServerRequest: (id, method, params) => {
+              // Fail-closed: NEVER grant write/terminal/permission requests in read-only workspace!
+              if (input.readOnlyWorkspace && READ_ONLY_FORBIDDEN_SERVER_METHODS.has(method)) {
+                client?.respondError(
+                  id,
+                  -32001,
+                  `READ_ONLY_SANDBOX_DENIED: 只读工作区拒绝 ACP 服务端请求 '${method}'。`,
+                );
+                return;
+              }
+              if (method === 'session/request_permission') {
+                // Fail-closed permission prompt: ONLY select an explicit reject option with a valid non-empty string
+                // `optionId` returned verbatim (no `.trim()`), and cancel if any non-reject option shares that ID!
+                const opts = Array.isArray(params.options)
+                  ? params.options.filter(
+                      (o): o is Record<string, unknown> =>
+                        Boolean(o) && typeof o === 'object' && !Array.isArray(o),
+                    )
+                  : [];
+                const seenIds = new Set<string>();
+                let hasDuplicateOptionId = false;
+                for (const o of opts) {
+                  if (typeof o.optionId === 'string') {
+                    if (seenIds.has(o.optionId)) {
+                      hasDuplicateOptionId = true;
+                      break;
+                    }
+                    seenIds.add(o.optionId);
+                  }
+                }
+                const rejectOpt = hasDuplicateOptionId
+                  ? undefined
+                  : opts.find(
+                      (o) =>
+                        typeof o.kind === 'string' &&
+                        o.kind.includes('reject') &&
+                        typeof o.optionId === 'string' &&
+                        o.optionId.length > 0,
+                    );
+                client?.respondResult(id, {
+                  outcome: rejectOpt
+                    ? { outcome: 'selected', optionId: rejectOpt.optionId as string }
+                    : { outcome: 'cancelled' },
+                });
+                return;
+              }
+              client?.respondError(id, -32601, `Method '${method}' not supported by Tekon ACP client`);
+            },
+            onStdoutChunk: () => {
+              input.onOutputActivity?.();
+            },
+            onStderrChunk: (chunk) => {
+              input.onOutputActivity?.();
+              acpStderrRedactor.push(chunk);
+              try {
+                appendFileSync(stderrLogPath, chunk, 'utf8');
+                hasStderrLog = true;
+              } catch {
+                // best-effort stderr persistence for authoritative failure classification
+              }
+            },
+          });
+
+        // R20-04 / R21-07: Acquire launch barrier BEFORE spawning the ACP child process AND re-check
+        // `input.signal?.aborted` both before and immediately after spawn so shutdown during lock wait
+        // NEVER launches or leaks an ACP child process!
+        if (input.signal?.aborted) {
+          return {
+            provider: 'acp',
+            exitCode: null,
+            durationMs: Date.now() - startedAt,
+            outputFiles: [],
+            cancelled: true,
+          };
+        }
+        if (input.runWithLaunchBarrier) {
+          const spawnBarrier = await input.runWithLaunchBarrier(() => {
+            if (input.signal?.aborted) {
+              return null;
             }
-            client?.respondError(id, -32601, `Method '${method}' not supported by Tekon ACP client`);
-          },
-          onStdoutChunk: () => {
-            input.onOutputActivity?.();
-          },
-          onStderrChunk: (chunk) => {
-            input.onOutputActivity?.();
-            acpStderrRedactor.push(chunk);
-          },
-        });
+            return createAcpClient();
+          });
+          if (!spawnBarrier.admitted || !spawnBarrier.result) {
+            return {
+              provider: 'acp',
+              exitCode: null,
+              durationMs: Date.now() - startedAt,
+              outputFiles: [],
+              cancelled: true,
+            };
+          }
+          client = spawnBarrier.result;
+          if (input.signal?.aborted) {
+            client.destroy(new Error('ACP_CANCELLED: 收到取消信号。'));
+            return {
+              provider: 'acp',
+              exitCode: null,
+              durationMs: Date.now() - startedAt,
+              outputFiles: [],
+              cancelled: true,
+            };
+          }
+        } else {
+          client = createAcpClient();
+        }
 
         const initRes = await client.request(
           'initialize',
@@ -1184,16 +1241,51 @@ export function createAcpAdapter(
 
         const effectivePrompt =
           resumeFallback && input.fallbackPrompt ? input.fallbackPrompt : input.prompt;
-        const promptRes = await client.request(
-          'session/prompt',
-          {
-            sessionId,
-            prompt: [{ type: 'text', text: effectivePrompt }],
-            ...(input.providerOverrides?.model ? { model: input.providerOverrides.model } : {}),
-            ...(input.providerOverrides?.effort ? { effort: input.providerOverrides.effort } : {}),
-          },
-          timeoutMs,
-        );
+        const dispatchPrompt = () =>
+          client!.request(
+            'session/prompt',
+            {
+              sessionId,
+              prompt: [{ type: 'text', text: effectivePrompt }],
+              ...(input.providerOverrides?.model ? { model: input.providerOverrides.model } : {}),
+              ...(input.providerOverrides?.effort ? { effort: input.providerOverrides.effort } : {}),
+            },
+            timeoutMs,
+          );
+        // R20-04 / R21-07: Re-acquire launch barrier right at the irrevocable `session/prompt` submission
+        // boundary (after async `initialize` and `session/new` / `session/resume` / fallback) AND re-check
+        // `input.signal?.aborted` so shutdown/abort during lock wait NEVER dispatches `session/prompt`!
+        if (input.signal?.aborted) {
+          return {
+            provider: 'acp',
+            exitCode: null,
+            durationMs: Date.now() - startedAt,
+            outputFiles: [],
+            cancelled: true,
+          };
+        }
+        let promptPromise: Promise<Record<string, unknown>>;
+        if (input.runWithLaunchBarrier) {
+          const promptBarrier = await input.runWithLaunchBarrier(() => {
+            if (input.signal?.aborted) {
+              return null;
+            }
+            return dispatchPrompt();
+          });
+          if (!promptBarrier.admitted || !promptBarrier.result) {
+            return {
+              provider: 'acp',
+              exitCode: null,
+              durationMs: Date.now() - startedAt,
+              outputFiles: [],
+              cancelled: true,
+            };
+          }
+          promptPromise = promptBarrier.result;
+        } else {
+          promptPromise = dispatchPrompt();
+        }
+        const promptRes = await promptPromise;
 
         if (!assistantText && typeof promptRes?.outputText === 'string') {
           assistantText = promptRes.outputText;
@@ -1260,6 +1352,7 @@ export function createAcpAdapter(
             timedOut: false,
             diagnostic: {
               code: reasonLabel === 'refusal' ? 'approval-blocked' : 'exit-nonzero',
+              authoritativeCode: reasonLabel === 'refusal' ? 'approval-blocked' : 'exit-nonzero',
               message: `ACP 回合未正常结束 (stopReason=${reasonLabel})，拒绝按成功节点放行。`,
               hint: '请检查模型上下文长度、安全拒绝原因或重试该节点。',
             },
@@ -1296,16 +1389,31 @@ export function createAcpAdapter(
                 outputTokens,
               }
             : undefined;
+        // R21-03: Compute authoritative failure classification BEFORE 600-char display truncation
+        // using BOTH full untruncated `msg` AND persisted ACP `stderrLogPath`!
+        const acpScan = isCancelled
+          ? null
+          : scanFailureSignalsForAuthoritativeCode({
+              stderrPath: hasStderrLog ? stderrLogPath : undefined,
+              protocolError: msg,
+            });
+        const authoritativeCode = isCancelled
+          ? 'cancelled'
+          : isTimeout
+            ? mergeAuthoritativeCode('execution-timeout', acpScan!.authoritativeCode)
+            : acpScan!.authoritativeCode;
         return {
           provider: 'acp',
           exitCode: isCancelled ? null : 1,
           durationMs: Date.now() - startedAt,
-          outputFiles: [],
+          outputFiles: hasStderrLog ? [transcriptPath, stderrLogPath] : [],
           tokenUsage: caughtUsage,
           cancelled: isCancelled,
           timedOut: isTimeout,
           diagnostic: {
             code: isCancelled ? 'cancelled' : isTimeout ? 'timeout' : 'exit-nonzero',
+            authoritativeCode,
+            rawReason: redactSecrets(msg).content.replace(/\s+/gu, ' ').trim().slice(0, 16_384),
             message: redactSecrets(msg).content.slice(0, 600),
             hint:
               '请检查本机 ACP Agent 是否已安装并登录（可运行 `tekon doctor` 或检查 `~/.tekon/agents.yaml`）。',

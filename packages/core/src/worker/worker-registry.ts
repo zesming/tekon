@@ -787,6 +787,42 @@ export function revokeHubWorker(
 export function sweepExpiredWorkerLeases(
   db: TekonDatabase,
   nowMs = Date.now(),
+  options?: {
+    /** Projects whose freeze/unfreeze pre-flush did not fully drain; skip queue-TTL expiry for them to prevent false attention audits. */
+    skipQueuedExpiryProjectIds?: ReadonlySet<string>;
+    /**
+     * R18-02: Projects whose freeze/requeue pre-flush did not fully drain; protect unstarted `leased` jobs
+     * (`executed !== 1`) from premature `interrupted / lease_expired` + `release_reservation`.
+     * Defaults to `skipQueuedExpiryProjectIds` when omitted.
+     */
+    skipUnstartedLeaseExpiryProjectIds?: ReadonlySet<string>;
+    /**
+     * Explicit allowlist of projects that completed locked freeze+unfreeze outbox pre-flush immediately before this sweep.
+     * When provided, Run-freeze-eligible queued jobs (`standaloneManual != 1`, covering BOTH engine jobs AND project-bound manual jobs)
+     * ONLY expire for projects in this set (while `standaloneManual = 1` jobs expire normally).
+     */
+    eligibleQueuedExpiryProjectIds?: ReadonlySet<string>;
+    /**
+     * R11-02: Per-project ISO cutoff timestamps captured INSIDE each project's lifecycle lock immediately after
+     * draining its freeze+unfreeze outbox. For Run-freeze-eligible queued jobs (`standaloneManual != 1`),
+     * ONLY projects present in this map may expire, and ONLY when `queue_deadline_at <= projectCutoffIso`
+     * (eliminating cross-project lock-wait races between Project A's pre-flush and Project B's lock delay!).
+     */
+    eligibleQueuedExpiryCutoffsByProjectId?: ReadonlyMap<string, string>;
+    /**
+     * R20-03: Synchronous live check invoked right before expiring an unstarted `leased` job (`executed !== 1`).
+     * When returning true (e.g. project DB currently holds an uncompleted `freeze_queued_jobs`/`unfreeze_queued_jobs`
+     * outbox row committed after `eligibleQueuedExpiryCutoffsByProjectId`), skip premature `lease_expired` so
+     * pending requeue outbox replay can recover the job cleanly without releasing its budget reservation!
+     */
+    isUnstartedLeaseProtected?: (job: {
+      projectId: string;
+      runId: string;
+      jobId: string;
+      attempt: number;
+      leaseId: string | null;
+    }) => boolean;
+  },
 ): {
   offlineWorkers: string[];
   interruptedJobIds: string[];
@@ -820,7 +856,7 @@ export function sweepExpiredWorkerLeases(
 
     const expiredJobs = db
       .prepare(
-        `select id, attempt, status, lease_id, assigned_worker_id, project_id, run_id, node_id, dispatch_admitted, budget_reservation_attempted, payload_json
+        `select id, attempt, status, lease_id, lease_expires_at, assigned_worker_id, project_id, run_id, node_id, dispatch_admitted, budget_reservation_attempted, payload_json
          from hub_worker_jobs
          where status in ('leased', 'running')
            and lease_expires_at is not null
@@ -833,6 +869,7 @@ export function sweepExpiredWorkerLeases(
       attempt: number;
       status: string;
       lease_id: string | null;
+      lease_expires_at: string | null;
       assigned_worker_id: string | null;
       project_id: string;
       run_id: string;
@@ -843,11 +880,58 @@ export function sweepExpiredWorkerLeases(
     }>;
 
     const interruptedJobIds: string[] = [];
+    const skipUnstartedLeaseProjects =
+      options?.skipUnstartedLeaseExpiryProjectIds ?? options?.skipQueuedExpiryProjectIds;
+    const hasScopedCutoffMap = options?.eligibleQueuedExpiryCutoffsByProjectId !== undefined;
+    const hasScopedProjectSet = options?.eligibleQueuedExpiryProjectIds !== undefined;
     for (const j of expiredJobs) {
+      let isStandalonePre = false;
+      try {
+        isStandalonePre = (JSON.parse(j.payload_json) as Record<string, unknown>)?.standaloneManual === true;
+      } catch {
+        isStandalonePre = false;
+      }
+      // R18-02 / R19-02: Unified unstarted-lease protection across Web sweeper, unmounted projects,
+      // and CLI `worker list/status`: NEVER prematurely convert a Run-managed unstarted `leased` job
+      // (`executed !== 1`) into irreversible `interrupted / lease_expired` + `release_reservation`
+      // unless its project completed locked freeze/requeue outbox pre-flush with cutoff >= `lease_expires_at`!
+      if (j.status === 'leased' && !isStandalonePre) {
+        const preAtt = db
+          .prepare('select executed from hub_worker_job_attempts where job_id = ? and attempt = ?')
+          .get(j.id, j.attempt) as { executed: number | null } | undefined;
+        const isUnstartedLease = !preAtt || preAtt.executed !== 1;
+        if (isUnstartedLease) {
+          if (
+            options?.isUnstartedLeaseProtected?.({
+              projectId: j.project_id,
+              runId: j.run_id,
+              jobId: j.id,
+              attempt: j.attempt,
+              leaseId: j.lease_id,
+            })
+          ) {
+            continue;
+          }
+          if (skipUnstartedLeaseProjects?.has(j.project_id)) {
+            continue;
+          }
+          if (hasScopedCutoffMap) {
+            const cutoffIso = options!.eligibleQueuedExpiryCutoffsByProjectId!.get(j.project_id);
+            if (!cutoffIso || !j.lease_expires_at || j.lease_expires_at > cutoffIso) {
+              continue;
+            }
+          } else if (hasScopedProjectSet) {
+            if (!options!.eligibleQueuedExpiryProjectIds!.has(j.project_id)) {
+              continue;
+            }
+          }
+        }
+      }
       const upd = db
         .prepare(
           `update hub_worker_jobs
            set status = 'interrupted',
+               attention_reason = 'lease_expired',
                error_message = ?,
                wip_upload_deadline_at = coalesce(wip_upload_deadline_at, ?),
                updated_at = ?
@@ -868,6 +952,11 @@ export function sweepExpiredWorkerLeases(
           nowIso,
         );
       if (upd.changes !== 1) continue;
+      db.prepare(
+        `update hub_worker_job_attempts
+         set diagnostic_code = 'lease_expired', updated_at = ?
+         where job_id = ? and attempt = ?`,
+      ).run(nowIso, j.id, j.attempt);
       if (j.assigned_worker_id) {
         db.prepare(
           `update hub_workers
@@ -943,9 +1032,12 @@ export function sweepExpiredWorkerLeases(
 
     // Queued pin TTL expiration — NEVER touches hub_workers.active_jobs, frozen jobs,
     // or engine jobs awaiting cross-boundary approval / Project anchor commit (closes B-MF-14 / C-MF-12!)
+    // R12-S1: Read raw `payload_json` and classify in JS inside try/catch so a single malformed persisted
+    // payload in any project NEVER throws `malformed JSON` or rolls back unrelated lease sweeps!
     const expiredQueued = db
       .prepare(
-        `select j.id, j.attempt, j.project_id, j.run_id, j.node_id, j.target_worker_id
+        `select j.id, j.attempt, j.project_id, j.run_id, j.node_id, j.target_worker_id, j.managed_by,
+                j.queue_deadline_at, j.payload_json
          from hub_worker_jobs j
          left join hub_worker_job_attempts a on a.job_id = j.id and a.attempt = j.attempt
          where j.status = 'queued'
@@ -967,10 +1059,47 @@ export function sweepExpiredWorkerLeases(
       run_id: string;
       node_id: string;
       target_worker_id: string | null;
+      managed_by: string;
+      queue_deadline_at: string;
+      payload_json: string | null;
     }>;
 
     const expiredQueuedJobIds: string[] = [];
     for (const q of expiredQueued) {
+      if (options?.skipQueuedExpiryProjectIds?.has(q.project_id)) {
+        continue;
+      }
+      // R11-03 / R12-S1: Guarded JSON classification — malformed payload is safely excluded from queued expiry
+      // while preserving unrelated lease/queue processing; valid non-standaloneManual jobs (both engine AND
+      // project-bound manual) participate in Run freeze semantics!
+      let isStandaloneManual = false;
+      if (q.payload_json !== null && q.payload_json !== undefined) {
+        try {
+          const parsed = JSON.parse(q.payload_json) as unknown;
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            continue;
+          }
+          isStandaloneManual = (parsed as Record<string, unknown>).standaloneManual === true;
+        } catch {
+          continue;
+        }
+      }
+      const isRunFreezeEligible = !isStandaloneManual;
+      let effectiveDeadlineCutoffIso = nowIso;
+      if (isRunFreezeEligible) {
+        if (options?.eligibleQueuedExpiryCutoffsByProjectId !== undefined) {
+          const projCutoff = options.eligibleQueuedExpiryCutoffsByProjectId.get(q.project_id);
+          if (!projCutoff || q.queue_deadline_at > projCutoff) {
+            continue;
+          }
+          effectiveDeadlineCutoffIso = projCutoff;
+        } else if (
+          options?.eligibleQueuedExpiryProjectIds !== undefined &&
+          !options.eligibleQueuedExpiryProjectIds.has(q.project_id)
+        ) {
+          continue;
+        }
+      }
       const upd = db
         .prepare(
           `update hub_worker_jobs
@@ -985,8 +1114,13 @@ export function sweepExpiredWorkerLeases(
              and queue_deadline_at is not null
              and queue_deadline_at <= ?`,
         )
-        .run(nowIso, q.id, q.attempt, nowIso);
+        .run(nowIso, q.id, q.attempt, effectiveDeadlineCutoffIso);
       if (upd.changes !== 1) continue;
+      db.prepare(
+        `update hub_worker_job_attempts
+         set diagnostic_code = 'queue_ttl_expired', updated_at = ?
+         where job_id = ? and attempt = ?`,
+      ).run(nowIso, q.id, q.attempt);
       expiredQueuedJobIds.push(q.id);
       appendHubAuditEvent(db, {
         type: 'hub.worker.job_attention',
@@ -1062,6 +1196,11 @@ export function sweepExpiredWorkerLeases(
           thresholdIso,
         );
       if (upd.changes !== 1) continue;
+      db.prepare(
+        `update hub_worker_job_attempts
+         set diagnostic_code = 'no_progress_timeout', updated_at = ?
+         where job_id = ? and attempt = ?`,
+      ).run(nowIso, r.id, r.attempt);
       if (r.assigned_worker_id) {
         db.prepare(
           `update hub_workers
