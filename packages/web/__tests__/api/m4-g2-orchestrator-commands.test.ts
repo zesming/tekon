@@ -2736,6 +2736,7 @@ describe('M4-G2 Wave 4: HTTP API Principal Isolation, Audit Matrix, Zero-Mount Q
     // Point subsequent R6-08 #7 replay assertions at live `server3` (persisted Hub & Project DBs)
     const pApiA3 = await server3.hub.getProjectApi(projAId);
     await pApiA3.reconcileRemoteWorkerJobs?.(run707Rw);
+    await pApiA3.workbenchRuntime.waitForIdle(run707Rw);
     // R9-04 #1: Strictly EXACT 1 settlement for rwJob (`worker_job:${rwJob.id}:1:inv1`) + 0 active reservations!
     expect(
       (pApiA3.db.prepare('select count(*) as c from run_budget_events where idempotency_key = ?').get(`worker_job:${rwJob.id}:1:inv1`) as { c: number }).c,
