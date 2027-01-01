@@ -642,7 +642,6 @@ describe('M1b Core Hardened (Round 3): Pairing, COSE WebAuthn, RFC 8291 Push, E2
       );
       expect(cardEvtNoType?.chatType).toBe('unknown');
 
-      let confirmedBpVersion: number | null = null;
       const sampleCard = (runId: string, projectId = 'proj_a'): ImStatusCardPayload => ({
         projectId,
         projectName: 'RepoA',
@@ -674,15 +673,11 @@ describe('M1b Core Hardened (Round 3): Pairing, COSE WebAuthn, RFC 8291 Push, E2
         async approveCheckpoint(_p, runId, _v, _b, projectId) {
           return sampleCard(runId, projectId);
         },
-        async confirmBlueprint(_p, runId, version, _b, projectId) {
-          confirmedBpVersion = version;
-          return { ...sampleCard(runId, projectId), status: 'running' };
-        },
         async steerTask(_p, runId, _n, _b, projectId) {
           return sampleCard(runId, projectId);
         },
-        buildWebDeepLink(runId) {
-          return `https://tekon.local/?task=${runId ?? ''}`;
+        buildWebDeepLink(runId, projectId, view) {
+          return `https://tekon.local/?project=${projectId ?? ''}&task=${runId ?? ''}&view=${view ?? 'console'}`;
         },
       };
       const router = createImCommandRouter({ hubDb: db, executor });
@@ -710,8 +705,8 @@ describe('M1b Core Hardened (Round 3): Pairing, COSE WebAuthn, RFC 8291 Push, E2
         eventId: 'card_ev_ok_2',
         chatId: 'oc_p2p_ok',
       });
-      expect(allowedCard.ok).toBe(true);
-      expect(confirmedBpVersion).toBe(2);
+      expect(allowedCard).toMatchObject({ ok: false, deniedCode: 'IM_HIGH_RISK_FORBIDDEN' });
+      expect(allowedCard.text).toContain('view=console');
 
       // Nit: /approve strictly requires `v<N>` prefix
       expect(parseImCommandText('/approve run_1 2')).toEqual({
@@ -1166,7 +1161,7 @@ setInterval(() => {}, 10000);
       expect(hexCardJson).not.toContain(hex64);
 
       unbindImAccount(db, binding.id, owner);
-      expect(listHubAuditEvents(db, { limit: 50 }).some((e) => e.type === 'hub.im.blueprint_confirmed')).toBe(true);
+      expect(listHubAuditEvents(db, { limit: 50 }).some((e) => e.type === 'hub.im.high_risk_denied')).toBe(true);
       expect(verifyHubAuditChain(db).valid).toBe(true);
     } finally {
       db.close();

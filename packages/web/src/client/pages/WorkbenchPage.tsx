@@ -18,7 +18,18 @@ import {
   setRpcProjectId,
 } from '../lib/rpc-client.js';
 import { openSessionStream } from '../lib/session-stream.js';
+import { callWithStepUp } from '../lib/step-up-rpc.js';
+import {
+  parseWorkbenchView,
+  resolveWorkbenchDeepLink,
+  orchestratorComposerMode,
+  workbenchViewHref,
+  type WorkbenchView,
+} from '../lib/workbench-view.js';
 import { CodeDiffView } from '../components/workbench/CodeDiffView.js';
+import { OrchestratorSessionPanel } from '../components/workbench/OrchestratorSessionPanel.js';
+import { NodesStatusView } from '../components/workbench/NodesStatusView.js';
+import { DeliveryReviewView } from '../components/workbench/DeliveryReviewView.js';
 import { ProjectSwitcher, type HubProjectItem } from '../components/workbench/HubPanels.js';
 import {
   NeedsYouInboxModal,
@@ -64,6 +75,31 @@ type TaskDetail = z.infer<typeof taskDetailViewSchema>;
 type TaskNodeView = z.infer<typeof taskNodeViewSchema>;
 type WorkbenchPrefs = z.infer<typeof workbenchPreferencesSchema>;
 type BlueprintNode = z.infer<typeof dynamicBlueprintNodeRpcSchema> & { id: string };
+
+export function ConsoleBudgetStrip({ budget }: { budget: TaskDetail['budget'] }) {
+  if (!budget) return null;
+  const { usage, limits, budgetStopActive } = budget;
+  const amount = (used: number | string, max?: number, prefix = '') =>
+    max == null ? `${prefix}${used}` : `${prefix}${used} / ${prefix}${max}`;
+  const tokenLimit = limits?.maxTokens;
+  return (
+    <div className="wb-budget-strip" data-testid="console-budget-strip">
+      <strong>{budgetStopActive ? '预算已熔断' : '预算'}</strong>
+      <span>{amount(usage.tokens, tokenLimit)} tokens</span>
+      <span>{amount(usage.costUsd.toFixed(4), limits?.maxCostUsd, '$')}</span>
+      <span>尝试 {amount(usage.attempts, limits?.maxAttempts)}</span>
+      <span>改派 {amount(usage.reassignments, limits?.maxReassignments)}</span>
+      <span>并发 {amount(usage.activeFanout, limits?.maxParallelFanout)}</span>
+      {!limits ? <span>未设上限</span> : null}
+      {usage.unknownTokensCount || usage.unknownCostCount ? <span>部分用量未知</span> : null}
+      {tokenLimit ? (
+        <div className="wb-budget-track" aria-hidden="true">
+          <div style={{ width: `${Math.min(100, 100 * usage.tokens / tokenLimit)}%` }} />
+        </div>
+      ) : null}
+    </div>
+  );
+}
 
 const DEFAULT_PREFS: WorkbenchPrefs = {
   defaultOrchestrator: 'orchestrator',
@@ -238,6 +274,38 @@ export async function readHandoffEvidenceGuarded(
   return isStillCurrent() ? loaded : null;
 }
 
+function WorkbenchViewSwitch({
+  active,
+  onSelect,
+}: {
+  active: WorkbenchView;
+  onSelect: (view: WorkbenchView) => void;
+}) {
+  const tabs: Array<[WorkbenchView, string]> = [
+    ['console', '主控台'],
+    ['nodes', '节点状态'],
+    ['delivery', '交付审阅'],
+  ];
+  return (
+    <div className="wb-view-switch" role="tablist" aria-label="工作台视图" data-testid="workbench-view-switch">
+      {tabs.map(([view, label]) => (
+        <button
+          key={view}
+          type="button"
+          role="tab"
+          aria-selected={active === view}
+          aria-controls={`workbench-view-${view}`}
+          data-testid={`workbench-tab-${view}`}
+          className={active === view ? 'active' : ''}
+          onClick={() => onSelect(view)}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 export function WorkbenchPage() {
   const { runId: routeRunId, tab: routeSettingsTab } = useParams<{
     runId?: string;
@@ -246,6 +314,11 @@ export function WorkbenchPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const { token } = useAuth();
+  const workbenchView = useMemo(() => parseWorkbenchView(location.search), [location.search]);
+  const selectWorkbenchView = useCallback((view: WorkbenchView) => {
+    const base = routeRunId ? `/tasks/${encodeURIComponent(routeRunId)}` : '/';
+    navigate(workbenchViewHref(base, view));
+  }, [navigate, routeRunId]);
 
   const isSettingsRoute = location.pathname.startsWith('/settings');
   const settingsTab: SettingsTab =
@@ -301,6 +374,7 @@ export function WorkbenchPage() {
   const [inboxPartialErrors, setInboxPartialErrors] = useState(0);
   const [inboxLoading, setInboxLoading] = useState(false);
   const inboxReqSeqRef = useRef(0);
+  const [sessionRefreshKey, setSessionRefreshKey] = useState(0);
 
   // ── Catalog & Tasks ──
   const [agentsSnapshot, setAgentsSnapshot] = useState<AgentSnapshot | null>(null);
@@ -550,6 +624,11 @@ export function WorkbenchPage() {
   const refreshActiveTaskRef = useRef(refreshActiveTask);
   refreshActiveTaskRef.current = refreshActiveTask;
 
+  function refreshAfterWorkerChange() {
+    void refreshTaskListRef.current();
+    if (routeRunIdRef.current) void refreshActiveTaskRef.current(routeRunIdRef.current);
+  }
+
   useEffect(() => {
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -637,12 +716,11 @@ export function WorkbenchPage() {
     };
   }, [loadHubProjects, refreshInbox, token, notify]);
 
-  // Support M1b IM & Web Push deep-link: `/?project=<id>&task=<runId>`
+  // Support IM and Web Push links while keeping the selected workbench view.
   useEffect(() => {
-    const sp = new URLSearchParams(location.search);
-    const deepProject = sp.get('project')?.trim();
-    const deepTask = sp.get('task')?.trim();
-    if (!deepProject && !deepTask) return;
+    const deepLink = resolveWorkbenchDeepLink(location.search);
+    const deepProject = deepLink.projectId;
+    if (!deepProject && !deepLink.taskPath) return;
     if (deepProject && deepProject !== activeProjectId) {
       setActiveProjectId(deepProject);
       setRpcProjectId(deepProject);
@@ -652,10 +730,10 @@ export function WorkbenchPage() {
         // ignore
       }
     }
-    if (deepTask) {
-      navigate(`/tasks/${encodeURIComponent(deepTask)}`, { replace: true });
+    if (deepLink.taskPath && location.pathname !== deepLink.taskPath.split('?')[0]) {
+      navigate(deepLink.taskPath, { replace: true });
     }
-  }, [location.search, activeProjectId, navigate]);
+  }, [location.search, location.pathname, activeProjectId, navigate]);
 
   // R4-05 + R6-04 + R7-01 + R7-02: Dedicated identity/project effect — FIRST invalidate old context
   // & clear ALL previous catalog / sensitive draft / handoff evidence state, THEN trigger fresh loadCatalog()!
@@ -1251,15 +1329,16 @@ export function WorkbenchPage() {
     const targetRunId = currentTask.runId;
     const isFollowUp = currentTask.status === 'passed';
     const textToSend = composerText.trim();
+    const explicitFollowUp = /^(?:追问:|继续问:|follow-up:)\s*/iu.test(textToSend);
     const gen = authContextGenRef.current;
     setSendingComposer(true);
     setComposerError(null);
     try {
-      if (isFollowUp) {
+      if (isFollowUp && explicitFollowUp && followUpRoleId) {
         const res = await rpc.call('task.followUp', {
           runId: targetRunId,
-          roleId: followUpRoleId || undefined,
-          prompt: textToSend,
+          roleId: followUpRoleId,
+          prompt: textToSend.replace(/^(?:追问:|继续问:|follow-up:)\s*/iu, ''),
         });
         if (gen !== authContextGenRef.current) return;
         if (routeRunIdRef.current === targetRunId) {
@@ -1267,16 +1346,31 @@ export function WorkbenchPage() {
           setComposerText('');
         }
       } else {
-        const res = await rpc.call('task.appendConstraint', {
+        const res = await rpc.call('orchestratorSession.sendMessage', {
+          projectId: activeProjectId ?? undefined,
           runId: targetRunId,
           text: textToSend,
+          mode: orchestratorComposerMode(textToSend),
+          expectedDecisionVersion: currentTask.decisionVersion,
         });
         if (gen !== authContextGenRef.current) return;
+        setSessionRefreshKey((value) => value + 1);
+        const linkedRunId = res.linkedTask?.runId ?? res.session.activeRunId;
+        if (linkedRunId && linkedRunId !== targetRunId) {
+          setComposerText('');
+          navigate(`/tasks/${encodeURIComponent(linkedRunId)}`);
+          await refreshTaskList();
+          return;
+        }
         if (routeRunIdRef.current === targetRunId) {
-          setActiveTask(res.task);
+          if (res.linkedTask) {
+            await refreshActiveTask(res.linkedTask.runId);
+          } else {
+            await refreshActiveTask(targetRunId);
+          }
           setComposerText('');
         }
-        notify('约束已加入队列，将在下一节点自动注入');
+        await refreshTaskList();
       }
     } catch (err) {
       if (gen === authContextGenRef.current) {
@@ -1654,7 +1748,7 @@ export function WorkbenchPage() {
       </aside>
 
       {/* ── Main Column ── */}
-      <main className="wb-main">
+      <main className="wb-main" key={contextEpoch}>
         {isSettingsRoute ? (
           /* ── Settings Mode ── */
           <>
@@ -1688,7 +1782,6 @@ export function WorkbenchPage() {
             </header>
 
             <SettingsView
-              key={`settings-ctx-${contextEpoch}`}
               tab={settingsTab}
               initialSubTab={settingsInitialSubTab}
               onTabChange={(nextTab) => navigate(`/settings/${nextTab}`)}
@@ -1707,7 +1800,7 @@ export function WorkbenchPage() {
         ) : !routeRunId ? (
           /* ── New Task / Empty Hero Mode ── */
           <>
-            <header className="wb-topbar">
+            <header className="wb-topbar wb-topbar--views">
               <div className="wb-tb-left">
                 <button
                   type="button"
@@ -1719,10 +1812,33 @@ export function WorkbenchPage() {
                 </button>
                 <span className="wb-tb-title">新任务</span>
               </div>
+              <WorkbenchViewSwitch active={workbenchView} onSelect={selectWorkbenchView} />
               <div className="wb-tb-right" />
             </header>
 
-            <div className="wb-hero" data-testid="new-task-hero">
+            {workbenchView === 'nodes' ? (
+              <NodesStatusView
+                projectId={activeProjectId ?? undefined}
+                localAgents={agentsSnapshot?.agents.map((agent) => ({ id: agent.id, name: agent.name, status: agent.status })) ?? []}
+                activeTaskCount={tasks.filter((task) => ['pending', 'running', 'paused'].includes(task.status)).length}
+                onNotify={notify}
+                onChanged={refreshAfterWorkerChange}
+                onOpenSettings={() => navigate('/settings/workers')}
+              />
+            ) : workbenchView === 'delivery' ? (
+              <DeliveryReviewView
+                key={activeProjectId}
+                projectId={activeProjectId ?? undefined}
+                tasks={tasks}
+                onNotify={notify}
+                onTaskMutated={async (targetRunId) => {
+                  await refreshActiveTask(targetRunId);
+                  await refreshTaskList();
+                }}
+              />
+            ) : (
+              <div id="workbench-view-console" className="wb-console-view wb-console-home" data-testid="workbench-view-console">
+                <div className="wb-hero" data-testid="new-task-hero">
               <h1>新建任务</h1>
 
               <div className="wb-hero-composer">
@@ -1861,12 +1977,18 @@ export function WorkbenchPage() {
                   </div>
                 );
               })() : null}
-            </div>
+                </div>
+                <OrchestratorSessionPanel
+                  projectId={activeProjectId ?? undefined}
+                  onTaskChanged={refreshTaskList}
+                />
+              </div>
+            )}
           </>
         ) : !currentTask ? (
           /* ── Task Loading / Load Error State (never shows stale previous task!) ── */
           <>
-            <header className="wb-topbar">
+            <header className="wb-topbar wb-topbar--views">
               <div className="wb-tb-left">
                 <button
                   type="button"
@@ -1880,6 +2002,7 @@ export function WorkbenchPage() {
                   {loadingTask || !taskLoadError ? '加载任务中…' : '无法加载任务'}
                 </span>
               </div>
+              <WorkbenchViewSwitch active={workbenchView} onSelect={selectWorkbenchView} />
               <div className="wb-tb-right">
                 <WidthMenu
                   value={prefs.contentWidth}
@@ -1922,10 +2045,61 @@ export function WorkbenchPage() {
               )}
             </div>
           </>
+        ) : workbenchView === 'nodes' ? (
+          <>
+            <header className="wb-topbar wb-topbar--views">
+              <div className="wb-tb-left">
+                <button type="button" className="wb-icon-btn wb-menu-btn" onClick={toggleSidebar} aria-label="打开任务列表">
+                  {WbIcons.menu}
+                </button>
+                <span className="wb-tb-title" title={currentTask.title}>{currentTask.title}</span>
+              </div>
+              <WorkbenchViewSwitch active={workbenchView} onSelect={selectWorkbenchView} />
+              <div className="wb-tb-right">
+                <WidthMenu value={prefs.contentWidth} onChange={(next) => void handleUpdatePrefs({ contentWidth: next })} />
+              </div>
+            </header>
+            <NodesStatusView
+              projectId={activeProjectId ?? undefined}
+              localAgents={agentsSnapshot?.agents.map((agent) => ({ id: agent.id, name: agent.name, status: agent.status })) ?? []}
+              activeTaskCount={tasks.filter((task) => ['pending', 'running', 'paused'].includes(task.status)).length}
+              onNotify={notify}
+              onChanged={refreshAfterWorkerChange}
+              onOpenSettings={() => navigate('/settings/workers')}
+            />
+          </>
+        ) : workbenchView === 'delivery' ? (
+          <>
+            <header className="wb-topbar wb-topbar--views">
+              <div className="wb-tb-left">
+                <button type="button" className="wb-icon-btn wb-menu-btn" onClick={toggleSidebar} aria-label="打开任务列表">
+                  {WbIcons.menu}
+                </button>
+                <span className="wb-tb-title" title={currentTask.title}>{currentTask.title}</span>
+              </div>
+              <WorkbenchViewSwitch active={workbenchView} onSelect={selectWorkbenchView} />
+              <div className="wb-tb-right">
+                <WidthMenu value={prefs.contentWidth} onChange={(next) => void handleUpdatePrefs({ contentWidth: next })} />
+              </div>
+            </header>
+            <DeliveryReviewView
+              key={`${activeProjectId}:${currentTask.runId}`}
+              projectId={activeProjectId ?? undefined}
+              routeRunId={currentTask.runId}
+              initialTask={currentTask}
+              tasks={tasks}
+              onNotify={notify}
+              onTaskMutated={async (targetRunId) => {
+                await refreshActiveTask(targetRunId);
+                await refreshTaskList();
+              }}
+            />
+          </>
         ) : (
           /* ── Task Detail Mode ── */
           <>
-            <header className="wb-topbar">
+            <div id="workbench-view-console" className="wb-console-view" data-testid="workbench-view-console">
+            <header className="wb-topbar wb-topbar--task">
               <div className="wb-tb-left">
                 <button
                   type="button"
@@ -1950,7 +2124,8 @@ export function WorkbenchPage() {
                 </span>
               </div>
 
-              <div className="wb-tb-right">
+              <WorkbenchViewSwitch active={workbenchView} onSelect={selectWorkbenchView} />
+              <div className="wb-tb-right wb-task-subbar">
                 <WidthMenu
                   value={prefs.contentWidth}
                   onChange={(next) => void handleUpdatePrefs({ contentWidth: next })}
@@ -2120,6 +2295,8 @@ export function WorkbenchPage() {
                 </button>
               </div>
             </header>
+
+            <ConsoleBudgetStrip budget={currentTask.budget} />
 
             {cancelConfirmOpen ? (
               <div
@@ -2634,15 +2811,23 @@ export function WorkbenchPage() {
                                   onClick={async () => {
                                     const targetRunId = currentTask.runId;
                                     const gen = authContextGenRef.current;
+                                    const pinnedToken = getRpcSessionToken();
+                                    const pinnedProjectId = getRpcProjectId() || activeProjectId || 'proj_default';
                                     setBusyControl(true);
                                     try {
-                                      await rpc.call('worker.approveCrossBoundary', {
+                                      await callWithStepUp('worker.approveCrossBoundary', {
                                         jobId: n.activeWorkerJobId!,
                                         ...(n.resolvedWorkerId || n.placement?.workerId
                                           ? { targetWorkerId: n.resolvedWorkerId || n.placement?.workerId }
                                           : {}),
                                         ...(n.activeWorkerAttempt ? { expectedAttempt: n.activeWorkerAttempt } : {}),
                                         expectedNodeAttemptGeneration: n.attemptGeneration,
+                                      }, {
+                                        action: 'worker.approveCrossBoundary',
+                                        resourceId: n.activeWorkerJobId!,
+                                        projectId: pinnedProjectId,
+                                        expectedToken: pinnedToken,
+                                        isStale: () => gen !== authContextGenRef.current,
                                       });
                                       if (gen !== authContextGenRef.current) return;
                                       const refreshed = await rpc.call('task.get', { runId: targetRunId });
@@ -2779,13 +2964,21 @@ export function WorkbenchPage() {
                                 };
                                 setBusyControl(true);
                                 try {
-                                  const updRes = await rpc.call('task.updateBudget', {
+                                  const pinnedToken = getRpcSessionToken();
+                                  const pinnedProjectId = getRpcProjectId() || activeProjectId || 'proj_default';
+                                  const updRes = await callWithStepUp('task.updateBudget', {
                                     runId: targetRunId,
                                     budget: Object.keys(nextBudget).length > 0 ? nextBudget : null,
                                     expectedDecisionVersion: currentTask.decisionVersion,
                                     expectedBudgetFactVersion: currentTask.budget?.budgetFactVersion ?? 0,
                                     acknowledgeUnknownTokens: budgetAckUnknownTokens,
                                     acknowledgeUnknownCost: budgetAckUnknownCost,
+                                  }, {
+                                    action: 'task.updateBudget',
+                                    resourceId: targetRunId,
+                                    projectId: pinnedProjectId,
+                                    expectedToken: pinnedToken,
+                                    isStale: () => gen !== authContextGenRef.current,
                                   });
                                   if (gen !== authContextGenRef.current) return;
                                   const resRes = await rpc.call('task.resume', {
@@ -2829,13 +3022,21 @@ export function WorkbenchPage() {
                                 const gen = authContextGenRef.current;
                                 setBusyControl(true);
                                 try {
-                                  const updRes = await rpc.call('task.updateBudget', {
+                                  const pinnedToken = getRpcSessionToken();
+                                  const pinnedProjectId = getRpcProjectId() || activeProjectId || 'proj_default';
+                                  const updRes = await callWithStepUp('task.updateBudget', {
                                     runId: targetRunId,
                                     budget: null,
                                     expectedDecisionVersion: currentTask.decisionVersion,
                                     expectedBudgetFactVersion: currentTask.budget?.budgetFactVersion ?? 0,
                                     acknowledgeUnknownTokens: budgetAckUnknownTokens,
                                     acknowledgeUnknownCost: budgetAckUnknownCost,
+                                  }, {
+                                    action: 'task.updateBudget',
+                                    resourceId: targetRunId,
+                                    projectId: pinnedProjectId,
+                                    expectedToken: pinnedToken,
+                                    isStale: () => gen !== authContextGenRef.current,
                                   });
                                   if (gen !== authContextGenRef.current) return;
                                   const resRes = await rpc.call('task.resume', {
@@ -3575,6 +3776,22 @@ export function WorkbenchPage() {
                   </div>
                 </div>
 
+                <OrchestratorSessionPanel
+                  projectId={activeProjectId ?? undefined}
+                  runId={currentTask.runId}
+                  refreshKey={sessionRefreshKey}
+                  showComposer={
+                    currentTask.executor !== 'workbench' ||
+                    !['running', 'paused', 'passed'].includes(currentTask.status) ||
+                    currentTask.blueprintStatus === 'review' ||
+                    currentTask.blueprintStatus === 'planning'
+                  }
+                  onTaskChanged={async () => {
+                    await refreshActiveTask(currentTask.runId);
+                    await refreshTaskList();
+                  }}
+                />
+
                 {/* Bottom Contextual Composer */}
                 {currentTask.executor === 'workbench' &&
                 (currentTask.status === 'running' ||
@@ -3603,11 +3820,9 @@ export function WorkbenchPage() {
                     ) : null}
                     <div className="wb-composer">
                       <textarea
-                        placeholder={
-                          currentTask.status === 'passed'
-                            ? '继续追问…'
-                            : '补充约束或反馈…'
-                        }
+                        placeholder={currentTask.status === 'passed'
+                          ? '描述下一个目标；以“追问:”开头可继续当前任务…'
+                          : '补充约束、答复提问或询问任务状态…'}
                         value={composerText}
                         onChange={(e) => {
                           setComposerText(e.target.value);
@@ -3621,9 +3836,8 @@ export function WorkbenchPage() {
                           }
                         }}
                         rows={2}
-                        aria-label={
-                          currentTask.status === 'passed' ? '继续追问' : '补充约束'
-                        }
+                        aria-label={currentTask.status === 'passed' ? '继续追问' : '补充约束'}
+                        data-testid="orchestrator-session-input"
                       />
                       <div className="wb-composer-foot">
                         <div className="wb-composer-left">
@@ -3648,6 +3862,7 @@ export function WorkbenchPage() {
                           disabled={!composerText.trim() || sendingComposer}
                           onClick={() => void handleTaskComposerSend()}
                           aria-label="发送"
+                          data-testid="orchestrator-session-send-btn"
                         >
                           {WbIcons.send}
                         </button>
@@ -3668,6 +3883,7 @@ export function WorkbenchPage() {
                   onInspectNode={(nodeId) => openInspector('ctx', { nodeId })}
                 />
               ) : null}
+            </div>
             </div>
           </>
         )}
@@ -3702,6 +3918,7 @@ export function WorkbenchPage() {
       {/* Code Diff & Line-Level Review Modal (M1a D4) */}
       {diffOpen && currentTask ? (
         <CodeDiffView
+          key={`${activeProjectId}:${currentTask.runId}`}
           runId={currentTask.runId}
           nodes={currentTask.nodes.map((n) => ({ id: n.id, name: n.name, role: n.role }))}
           decisionVersion={currentTask.decisionVersion}

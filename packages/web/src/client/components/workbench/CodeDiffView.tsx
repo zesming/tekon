@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState } from 'react';
-import { rpc } from '../../lib/rpc-client.js';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { getRpcProjectId, rpc } from '../../lib/rpc-client.js';
 import { WbIcons } from './AgentIcon.js';
 
 interface DiffFileSummary {
@@ -68,6 +68,7 @@ export function CodeDiffView({
   onClose,
   onSubmitted,
   onNotify,
+  embedded = false,
 }: {
   runId: string;
   nodes: Array<{ id: string; name: string; role: string }>;
@@ -76,6 +77,7 @@ export function CodeDiffView({
   onClose: () => void;
   onSubmitted: () => Promise<void>;
   onNotify: (msg: string) => void;
+  embedded?: boolean;
 }) {
   const [scopeKind, setScopeKind] = useState<'run' | 'node' | 'live'>(
     hasActiveWorktree ? 'live' : 'run',
@@ -101,8 +103,20 @@ export function CodeDiffView({
   );
   const [summaryNote, setSummaryNote] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const loadSeqRef = useRef(0);
+  const projectId = getRpcProjectId();
+  const activeRun = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    activeRun.current = runId;
+    return () => {
+      activeRun.current = null;
+      loadSeqRef.current += 1;
+    };
+  }, [projectId, runId]);
+  const isCurrent = () => activeRun.current === runId && getRpcProjectId() === projectId;
 
   const loadSummaryAndComments = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     setError(null);
     try {
@@ -115,6 +129,7 @@ export function CodeDiffView({
         }),
         rpc.call('diff.listComments', { runId }),
       ]);
+      if (seq !== loadSeqRef.current) return;
       const typedSum = sumRes as unknown as DiffSummary;
       setSummary(typedSum);
       setComments((comRes.comments ?? []) as unknown as DiffComment[]);
@@ -123,11 +138,33 @@ export function CodeDiffView({
         return typedSum.files[0]?.path ?? null;
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : '加载代码 Diff 失败');
+      if (seq === loadSeqRef.current) {
+        setError(err instanceof Error ? err.message : '加载代码 Diff 失败');
+      }
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) setLoading(false);
     }
   }, [runId, scopeKind, scopeNodeId, ignoreWhitespace]);
+
+  useEffect(() => {
+    loadSeqRef.current += 1;
+    setScopeKind(hasActiveWorktree ? 'live' : 'run');
+    setScopeNodeId(nodes[0]?.id ?? '');
+    setIgnoreWhitespace(false);
+    setSummary(null);
+    setSelectedFile(null);
+    setFileDetail(null);
+    setComments([]);
+    setError(null);
+    setLoading(true);
+    setComposerAnchor(null);
+    setCommentBody('');
+    setReworkTargetNodeId(nodes.find((node) => node.role === 'coder')?.id ?? nodes[0]?.id ?? '');
+    setSummaryNote('');
+    setSubmitting(false);
+  // This reset is bound to the run identity. The parent may recreate `nodes`
+  // on unrelated renders, so those values must not discard an in-progress review.
+  }, [runId]);
 
   useEffect(() => {
     void loadSummaryAndComments();
@@ -175,30 +212,31 @@ export function CodeDiffView({
         snippet: composerAnchor.snippet,
         body: commentBody.trim(),
       });
+      if (!isCurrent()) return;
       setComposerAnchor(null);
       setCommentBody('');
       await loadSummaryAndComments();
-      onNotify('已添加行级批注草稿');
+      if (isCurrent()) onNotify('已添加行级批注草稿');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '添加批注失败');
+      if (isCurrent()) onNotify(err instanceof Error ? err.message : '添加批注失败');
     }
   }
 
   async function handleDeleteComment(commentId: string) {
     try {
       await rpc.call('diff.deleteComment', { commentId });
-      await loadSummaryAndComments();
+      if (isCurrent()) await loadSummaryAndComments();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '删除失败');
+      if (isCurrent()) onNotify(err instanceof Error ? err.message : '删除失败');
     }
   }
 
   async function handleResolveComment(commentId: string) {
     try {
       await rpc.call('diff.resolveComment', { commentId });
-      await loadSummaryAndComments();
+      if (isCurrent()) await loadSummaryAndComments();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '标记已解决失败');
+      if (isCurrent()) onNotify(err instanceof Error ? err.message : '标记已解决失败');
     }
   }
 
@@ -222,15 +260,18 @@ export function CodeDiffView({
         idempotencyKey,
         expectedDecisionVersion: decisionVersion,
       });
+      if (!isCurrent()) return;
       setSummaryNote('');
       await loadSummaryAndComments();
+      if (!isCurrent()) return;
       await onSubmitted();
+      if (!isCurrent()) return;
       onNotify(action === 'rework' ? '已提交批注并打回返工' : '已保存代码审阅记录');
       if (action === 'rework') onClose();
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : '提交审阅失败');
+      if (isCurrent()) onNotify(err instanceof Error ? err.message : '提交审阅失败');
     } finally {
-      setSubmitting(false);
+      if (isCurrent()) setSubmitting(false);
     }
   }
 
@@ -264,8 +305,8 @@ export function CodeDiffView({
   const fileComments = comments.filter((c) => c.filePath === selectedFile);
 
   return (
-    <div className="wb-diff-overlay" data-testid="code-diff-view">
-      <div className="wb-diff-modal">
+    <div className={embedded ? 'wb-diff-embedded' : 'wb-diff-overlay'} data-testid="code-diff-view">
+      <div className={`wb-diff-modal${embedded ? ' wb-diff-modal-embedded' : ''}`}>
         <div className="wb-diff-head">
           <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <strong style={{ fontSize: 14 }}>代码变更与行级审阅</strong>
@@ -338,14 +379,14 @@ export function CodeDiffView({
                 </button>
               </>
             ) : null}
-            <button
+            {!embedded ? <button
               type="button"
               className="wb-icon-btn wb-icon-btn-sm"
               onClick={onClose}
               aria-label="关闭 Diff 视图"
             >
               ×
-            </button>
+            </button> : null}
           </div>
         </div>
 

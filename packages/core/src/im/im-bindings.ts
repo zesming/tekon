@@ -5,8 +5,9 @@ import { appendHubAuditEvent } from '../hub/hub-db.js';
 import {
   isHubGlobalAdmin,
   isPrincipalActive,
+  hasScope,
   type HubPrincipal,
-  type PrincipalScope,
+  mapPrincipalRow,
 } from '../hub/principal-store.js';
 
 export type ImChannelKind = 'lark' | 'telegram' | 'slack' | 'wecom';
@@ -53,6 +54,19 @@ function mapBindingRow(row: Record<string, unknown>): ImBindingRecord {
   };
 }
 
+function readImPrincipal(db: TekonDatabase, id: string): HubPrincipal | null {
+  if (!isPrincipalActive(db, id)) return null;
+  const row = db.prepare('select * from hub_principals where id = ?').get(id) as
+    | Record<string, unknown>
+    | undefined;
+  return row ? mapPrincipalRow(row) : null;
+}
+
+function canUseIm(principal: HubPrincipal): boolean {
+  return principal.kind === 'issued-token' &&
+    !principal.scopes.includes('admin') && hasScope(principal, 'read');
+}
+
 /**
  * Binds an external IM identity (e.g. Feishu open_id + optional chat_id) to a scoped Hub Principal.
  * Red Line #3: Only Hub Global Admin may bind IM allowlist identities.
@@ -81,19 +95,17 @@ export function bindImAccount(
   const externalChatId = input.externalChatId?.trim() || null;
   const principalId = input.principalId.trim();
 
-  // Verify target principal exists and is NOT owner-session (IM bindings must always map to scoped tokens!)
-  const prnRow = db
-    .prepare('select id, kind, revoked_at, expires_at from hub_principals where id = ?')
-    .get(principalId) as
-    | { id: string; kind: string; revoked_at: string | null; expires_at: string }
-    | undefined;
-  if (!prnRow || prnRow.revoked_at || Date.now() >= Date.parse(prnRow.expires_at)) {
+  const target = readImPrincipal(db, principalId);
+  if (!target) {
     throw new Error(`PRINCIPAL_NOT_FOUND: 目标令牌 '${principalId}' 不存在或已失效。`);
   }
-  if (prnRow.kind === 'owner-session' || prnRow.kind === 'owner-local') {
+  if (target.kind === 'owner-session' || target.kind === 'owner-local') {
     throw new Error(
       'IM_OWNER_BINDING_FORBIDDEN: 禁止将 IM 身份直接绑定到 Owner 会话，请先签发受限作用域令牌。',
     );
+  }
+  if (!canUseIm(target)) {
+    throw new Error('IM_BINDING_PRINCIPAL_FORBIDDEN: IM 仅支持有效且非管理员的 issued-token 主体。');
   }
 
   const id = `imb_${randomUUID().replace(/-/gu, '').slice(0, 12)}`;
@@ -242,27 +254,8 @@ export function resolveBoundImPrincipal(
     } else if (binding.externalChatId && binding.externalChatId !== (input.externalChatId ?? null)) {
       continue;
     }
-    if (!isPrincipalActive(db, binding.principalId)) {
-      continue;
-    }
-    const prnRow = db
-      .prepare('select * from hub_principals where id = ?')
-      .get(binding.principalId) as Record<string, unknown> | undefined;
-    if (!prnRow) continue;
-    const principal: HubPrincipal = {
-      id: String(prnRow.id),
-      kind: String(prnRow.kind) as HubPrincipal['kind'],
-      label: String(prnRow.label),
-      scopes: JSON.parse(String(prnRow.scopes_json ?? '[]')) as PrincipalScope[],
-      projectIds: JSON.parse(String(prnRow.project_ids_json ?? '[]')) as string[],
-      expiresAt: String(prnRow.expires_at),
-      revokedAt: prnRow.revoked_at ? String(prnRow.revoked_at) : null,
-      lastUsedAt: prnRow.last_used_at ? String(prnRow.last_used_at) : null,
-      createdByPrincipalId: prnRow.created_by_principal_id
-        ? String(prnRow.created_by_principal_id)
-        : null,
-      createdAt: String(prnRow.created_at),
-    };
+    const principal = readImPrincipal(db, binding.principalId);
+    if (!principal || !canUseIm(principal)) continue;
     return { binding, principal };
   }
   return null;

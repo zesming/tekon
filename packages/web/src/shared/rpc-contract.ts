@@ -853,6 +853,9 @@ export const deliveryDryRunOutputSchema = z.object({
   }),
   pendingHumanDecisions: z.number(),
   deliveryStatus: z.string(),
+  branch: z.string().nullable(),
+  baseBranch: z.string().nullable(),
+  prUrl: z.string().nullable(),
   readyForPrepare: z.boolean(),
   // PD-21：与 core evaluatePrePullRequestReadiness 同源的逐项裁决结果，
   // 供 Web 在禁用 Prepare 时展示具体原因（check-labels 负责中文文案）。
@@ -1089,7 +1092,11 @@ export const procedureSpecs = {
 
   'delivery.prepare': {
     auth: 'token' as const,
-    input: tokenRunInputSchema,
+    input: z.object({
+      runId: z.string().min(1),
+      token: z.string().min(1).optional(),
+      _hubAuthorized: z.boolean().optional(),
+    }),
     output: deliveryPrepareOutputSchema,
   },
   'delivery.createPr': {
@@ -1099,7 +1106,11 @@ export const procedureSpecs = {
   },
   'delivery.dryRun': {
     auth: 'token' as const,
-    input: tokenRunInputSchema,
+    input: z.object({
+      runId: z.string().min(1),
+      token: z.string().min(1).optional(),
+      _hubAuthorized: z.boolean().optional(),
+    }),
     output: deliveryDryRunOutputSchema,
   },
   'delivery.ciStatus': {

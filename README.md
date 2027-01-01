@@ -1,10 +1,12 @@
 # 天工 Tekon
 
-**自托管的跨设备 × 跨 Agent 多角色工作流 ADE 控制面（v0.52.0 候选：M1a 本地 ADE 核心、M1b 随身控制/飞书 IM、M2/M4-G0/M4-G4 跨 OS 执行节点网 `tekon worker` 含一等执行位置自动派发、增量回写/并行 Fan-in 汇合、实时进度/取消下传/WIP 接管与 Run 级硬熔断 + L2 工具同步、M4-G2 受限 `orchestrator` 主控主体与 8 条主控命令接口、M4-G3 事件驱动单 Owner 唤醒与单调风险包络重规划（全量回归与独立评审待复验），以及 M3 开放 ACP 生态/强容器沙箱/团队 RBAC/项目记忆/Eval 模型推荐/脱敏导出与留存清理已落地）。**
+**Tekon 是自托管的跨设备、多 Agent 工作台。**
+
+v0.53.0 候选版将主控台、节点状态、交付审阅放在同一工作台。可以在飞书发目标，在 Web 或 PWA 核对蓝图并亲自确认，再从交付卡片查看变更和 Gate。主控和飞书都不能批准蓝图、跨信任域执行或创建 PR。
 
 Tekon 将异构 Agent（原生支持 `claude-code`、`codex`、`agy`、开放 **ACP JSON-RPC 2.0 适配器** 及外部能力交接）按静态模板、并行 DAG 或动态蓝图编入可追溯的角色工作流：通过**单进程多项目 Hub 与多用户 5 角色团队 RBAC / 作用域令牌**、**跨 OS 纯出站执行节点网（`tekon worker`，支持 Ed25519 签名信封、本地策略硬上限、强容器沙箱 `docker/podman/container`、4 级能力路由、双向 Git Bundle 快照与增量回写落盘、流式脱敏进度、单任务取消与 Run 取消下传、心跳登录态探测与失败 WIP 拉回）**、**Run 级五维硬熔断**、**L1/L2 统一工具链与跨设备同步（`tools.lock.json` + `tekon tool sync`）**、**移动端 PWA 与零信任设备配对**、**Passkey 二次强认证与 RFC 8291 Web Push**、**飞书纯出站长连接 IM 网关**、**跨任务项目记忆与 Eval 贝叶斯模型推荐**、**实时流式 Mid-Turn Steer**、**模型自动容灾与无损脏工作树重置**、**Code Diff 行级批注打回与 IDE/终端逃生舱**、**脱敏只读 Run 证据包导出与可恢复留存清理**及**Schema v12 复盘与防篡改哈希审计链**实现受控交付。当前默认 `127.0.0.1` 本地 Hub 运行（远程暴露强制原生 TLS 或回环反代 HTTPS），push、创建 PR、合入和上线始终保留人工强认证控制；完整架构与演进记录见[ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md)。
 
-[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [现行产品范围](docs/product/tekon-current-product-scope.md) · [ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md) · [v0.52.0 M4-G3 验收](docs/reviews/2027-01-01-v0.52.0-m4-g3-acceptance.md) · [更新记录](CHANGELOG.md)
+[用户手册 & 部署指南](https://htmlpreview.github.io/?https://github.com/zesming/tekon/blob/main/docs/manual/tekon-user-manual.html#13-多-agent-工作台与部署指南) · [文档索引](docs/README.md) · [现行产品范围](docs/product/tekon-current-product-scope.md) · [ADE 产品蓝图](docs/product/tekon-ade-product-blueprint.md) · [v0.53.0 验证与限制](docs/reviews/2027-01-01-v0.53.0-m4-g1-acceptance.md) · [更新记录](CHANGELOG.md)
 
 ## 快速开始
 
@@ -51,7 +53,7 @@ flowchart LR
 
 - **开放 Agent 生态（ACP）、强容器沙箱、团队 RBAC 与生命周期治理（M3）**：新增通用 ACP JSON-RPC 2.0 NDJSON 适配器（实测本机 `agy acp --stdio` 握手通过，仅加载用户级 `~/.tekon/agents.yaml` 受信声明，支持协商确认的实时流式 Mid-Turn Steer、只读 `-32001` 拒绝与异常 `stopReason` 拦截）；Worker 支持 `sandboxMode: 'container'` 强容器隔离（`docker`/`podman`/`container`，`--network=none`、`--read-only`、`--cap-drop=ALL`、敏感挂载/环境变量阻断、fail-closed 永不静默降级）；Hub 新增 5 角色团队 RBAC（`owner`/`admin`/`maintainer`/`operator`/`viewer`，多项目取最小角色、禁用原子吊销全部令牌，CLI `tekon user`）；新增跨任务项目记忆（`tekon memory`，自动凭据扫描与冻结注入）、Eval 贝叶斯模型推荐（`tekon eval recommend`）、脱敏只读 Run 证据包导出与 SHA-256 校验（`tekon export`）及 3 态可恢复生命周期留存清理（`tekon retention`，SQLite 原子锁、永久保留审计链）；Web 新增「设置 → 生态与治理」（`/settings/ecosystem`）8 号页签。
 - **跨 OS 分布式执行节点（`tekon worker`）、增量回写闭环与 Run 级硬熔断（M2 + M4-G0）**：任何 macOS / Linux / Windows 机器均可零入站端口纯出站注册至 Hub（`tekon worker token-create` / `enroll` / `start` / `drain` / `resume` / `revoke` / `cancel` / `progress` / `pull-wip`），在 Web「设置 → 节点与治理」统一运维；支持 Ed25519 签名信封、本地策略硬上限、4 级能力路由（显式 `pin` 未命中阻断或超时转人工，不静默替换）、Hub→Worker 128 MiB 初始快照与 Worker→Hub 20 MiB 增量 Git Bundle 回写防污染落盘、跨块跨行流式脱敏进度、单任务取消与 Run 取消下传、心跳执行器登录态探测、失败现场 `0o700` 保留与 WIP 拉回接管，以及覆盖本地/容灾/返工/远端 Worker 的五维 Run 级硬熔断（`tekon run budget`）；`tekon tool list|add|remove|sync` 基于官方 `semver` 校验实现 L2 CLI 工具跨设备对齐。
-- **随身控制面（移动 PWA、零信任配对、Web Push、Passkey 与飞书 IM）**：支持 `tekon pair create` / `tekon device list|revoke` 与 Web「设置 → 设备与 IM」生成单次防提权配对链接（`#pair=` 自动兑换，随时吊销即刻断连）；响应式 PWA 提供跨项目「待我处理」收件箱、RFC 8291 `aes128gcm` 脱敏 Web Push 与 WebAuthn Passkey 二次强认证（保护远程创建 PR 等高危动作）；内置基于 `lark-cli` 的纯出站飞书 WebSocket IM 网关（支持 `tekon im config|status|bind|unbind|send-test`、`tekon ui --lark [profile]` / `--no-lark` 以及在 Web「设置 → 设备与 IM」直接下拉选择本机 Profile、开启自动连接并热切换，配置后日常仅需 `tekon ui`），支持卡片轻量审批与边界约束注入，高危动作在 IM 硬拒绝。
+- **随身控制面（移动 PWA、零信任配对、Web Push、Passkey 与飞书 IM）**：支持 `tekon pair create` / `tekon device list|revoke` 与 Web「设置 → 远程与 IM」生成单次防提权配对链接（`#pair=` 自动兑换，随时吊销即刻断连）；响应式 PWA 提供跨项目「待我处理」收件箱、RFC 8291 `aes128gcm` 脱敏 Web Push 与 WebAuthn Passkey 二次强认证（保护远程创建 PR 等高危动作）；内置基于 `lark-cli` 的纯出站飞书 WebSocket IM 网关（支持 `tekon im config|status|bind|unbind|send-test`、`tekon ui --lark [profile]` / `--no-lark` 以及在 Web「设置 → 远程与 IM」直接下拉选择本机 Profile、开启自动连接并热切换，配置后日常仅需 `tekon ui`），支持带版本号的常规检查点审批与边界约束注入，高危动作在 IM 硬拒绝。
 - **单进程多项目 Hub 与作用域令牌**：通过 `~/.tekon/hub/hub.sqlite` 统一纳管多个 Git 仓库，Web 左下角一键切换或注册项目；支持签发/吊销带权限域（`read/operate/approve/admin`）与项目范围的作用域令牌，本地逃生舱严格限制为 `ownerSessionOnly`。
 - **L1 统一工具链、角色 Persona 与自动容灾**：在 `设置 → 工具/角色` 或 `tekon skill|mcp` 统一管理 Skills 与 MCP（写入 `tools.lock.json` 并按准入冻结）；每个角色可绑定专属技能/MCP 及备选模型链，遇到 429/503/限额时自动触发熔断与备选切换（脏工作树先完成字节级严格 UTF-8 校验与 `0o600` 无损归档再重置，人工接管修改受保护）。
 - **Code Diff 行级批注、逃生舱与并行 DAG**：Web 内置结构化 Code Diff 审阅器（行级批注草稿、原子批次打回、返工后行号自动迁移）与本机/SSH 远程 IDE/终端逃生舱；支持写域互斥校验的并行 `worktree` DAG 波次与隔离 detached Fan-in 合并。
@@ -89,7 +91,7 @@ v0.41.0 已完成全仓自动化测试、Chromium Playwright 9 项全流程 E2E 
 | 本地 CLI / Web、受控 workflow、结构化产物、检查与审计 | 支持运行完成后多轮追问；运行中 steer、持续协作与完整模型流式输出未开放 |
 | mock、Claude Code、Codex、Antigravity (`agy`) | `dsh-headless` 为实验性 Provider，默认关闭、网络不受限、仅 Goal 可用 |
 | 原请求重试、暂停与显式恢复 | 取消为不可恢复终态；Goal 不接交付流程，默认拒绝源码改动 |
-| 多项目 Hub、L1/L2 工具链、自动容灾、Code Diff 行级打回、并行 DAG、移动 PWA、设备配对、Passkey、飞书 IM、开放 ACP、强容器沙箱、团队 RBAC、跨 OS `tekon worker` 增量回写、Run 级硬熔断、Worker 自动派发、受限主控命令和事件驱动重规划 | 常驻主控会话与三视图工作台（M4-G1）、强容器真实 Agent 凭据与出网白名单仍未开放 |
+| 多项目 Hub、L1/L2 工具链、自动容灾、Code Diff 行级打回、并行 DAG、移动 PWA、设备配对、Passkey、飞书 IM、开放 ACP、强容器沙箱、团队 RBAC、跨 OS `tekon worker` 增量回写、Run 级硬熔断、Worker 自动派发、受限主控命令、事件驱动重规划、常驻主控会话与三视图工作台 | G3 和 G1 待正式复验，强容器真实 Agent 凭据与出网白名单仍未开放 |
 
 适合可回滚、可人工审阅的中小任务。完整权限、执行环境和交付限制见[产品范围](docs/product/tekon-current-product-scope.md)。
 

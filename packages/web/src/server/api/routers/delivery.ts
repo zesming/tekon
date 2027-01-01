@@ -2,14 +2,16 @@ import { createPullRequestPreparation, createScmDelivery, evaluatePrePullRequest
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { ServerContext, TokenRunInput, DeliveryCreatePrInput, DeliveryCiStatusInput } from '../context.js';
+import type { ServerContext, DeliveryRunInput, DeliveryCreatePrInput, DeliveryCiStatusInput } from '../context.js';
 import { assertRunInScope, listArtifacts, listGates, listHumanDecisions, mustGetRun } from '../queries.js';
 import { assertSessionToken } from '../common.js';
 
 export function createDeliveryRouter(context: ServerContext) {
   return {
-    async prepare(deliveryInput: TokenRunInput) {
-      assertSessionToken(context.projectContext, deliveryInput.token);
+    async prepare(deliveryInput: DeliveryRunInput) {
+      if (deliveryInput._hubAuthorized !== true) {
+        assertSessionToken(context.projectContext, deliveryInput.token ?? '');
+      }
       assertRunInScope(context.db, context.projectContext, deliveryInput.runId);
       const preparation = await createPullRequestPreparation({
         repoPath: context.projectContext.projectRoot,
@@ -78,8 +80,10 @@ export function createDeliveryRouter(context: ServerContext) {
       };
     },
 
-    async dryRun(deliveryInput: TokenRunInput) {
-      assertSessionToken(context.projectContext, deliveryInput.token);
+    async dryRun(deliveryInput: DeliveryRunInput) {
+      if (deliveryInput._hubAuthorized !== true) {
+        assertSessionToken(context.projectContext, deliveryInput.token ?? '');
+      }
       assertRunInScope(context.db, context.projectContext, deliveryInput.runId);
 
       // Read-only checks — do NOT call createPullRequestPreparation() here,
@@ -114,6 +118,9 @@ export function createDeliveryRouter(context: ServerContext) {
         },
         pendingHumanDecisions: pendingDecisions.length,
         deliveryStatus: delivery?.status ?? 'not-prepared',
+        branch: delivery?.branch ?? null,
+        baseBranch: delivery?.baseBranch ?? null,
+        prUrl: delivery?.prUrl ?? null,
         readyForPrepare: readiness.ready,
         readinessChecks: readiness.checks,
         dryRun: true as const,

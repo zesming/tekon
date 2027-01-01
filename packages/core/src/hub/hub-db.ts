@@ -18,7 +18,7 @@ import {
   type RawOutboxRowForCollision,
 } from './outbox-collision.js';
 
-export const HUB_SCHEMA_VERSION = 7;
+export const HUB_SCHEMA_VERSION = 8;
 
 export function resolveTekonHome(userHome?: string): string {
   const base = userHome ?? process.env.TEKON_USER_HOME ?? homedir();
@@ -341,6 +341,43 @@ export function migrateHubDatabase(
         primary key (project_id, run_id, channel, chat_id)
       );
 
+      -- Hub Schema v8 (M4-G1: thin orchestrator conversation storage)
+      create table if not exists hub_orchestrator_sessions (
+        id text primary key,
+        project_id text not null,
+        owner_principal_id text not null,
+        active_run_id text,
+        surface text not null default 'web',
+        im_channel text,
+        im_chat_id text,
+        im_binding_id text,
+        title text not null,
+        status text not null default 'active',
+        created_at text not null,
+        updated_at text not null
+      );
+      create index if not exists idx_hub_orch_sessions_project
+        on hub_orchestrator_sessions(project_id, status, updated_at desc);
+      create index if not exists idx_hub_orch_sessions_im_chat
+        on hub_orchestrator_sessions(im_channel, im_chat_id, project_id, status);
+
+      create table if not exists hub_orchestrator_turns (
+        id text primary key,
+        session_id text not null references hub_orchestrator_sessions(id) on delete cascade,
+        seq integer not null,
+        role text not null,
+        surface text not null default 'web',
+        actor_principal_id text,
+        linked_run_id text,
+        intent_kind text,
+        content text not null,
+        metadata_json text not null default '{}',
+        created_at text not null,
+        unique(session_id, seq)
+      );
+      create index if not exists idx_hub_orch_turns_session_seq
+        on hub_orchestrator_turns(session_id, seq desc);
+
       -- Hub Schema v3 (M2: Cross-Device Execution Mesh - tekon worker)
       create table if not exists hub_worker_enrollments (
         id text primary key,
@@ -620,7 +657,7 @@ export function migrateHubDatabase(
         id integer primary key check (id = 1),
         snapshot_lock_domain_id text not null,
         snapshot_lock_domain_path text not null,
-        min_writer_schema_version integer not null default 7,
+        min_writer_schema_version integer not null default 8,
         upgraded_by_version text not null,
         created_at text not null
       );
@@ -751,7 +788,7 @@ export function migrateHubDatabase(
         db.snapshotLockDomainId ?? `snapdom_hub_${randomUUID()}`,
         db.snapshotLockDomainPath ?? db.filenamePath ?? ':memory:',
         HUB_SCHEMA_VERSION,
-        '0.51.0',
+        '0.53.0',
         nowIso,
       );
     } else {
@@ -759,7 +796,7 @@ export function migrateHubDatabase(
         `update hub_meta
          set min_writer_schema_version = ?, upgraded_by_version = ?
          where id = 1 and min_writer_schema_version < ?`,
-      ).run(HUB_SCHEMA_VERSION, '0.51.0', HUB_SCHEMA_VERSION);
+      ).run(HUB_SCHEMA_VERSION, '0.53.0', HUB_SCHEMA_VERSION);
     }
 
     // Re-check Hub schema version INSIDE exclusive transaction before historical migrations!
@@ -781,8 +818,8 @@ export function migrateHubDatabase(
       migrateHubV5ToV6Data(db, nowIso);
     }
 
-    // Install Hub v7 integrity & read-only quarantine triggers + universal v7 writer-protocol triggers
-    installHubV6Triggers(db);
+    // Install Hub integrity & read-only quarantine triggers + universal v8 writer-protocol triggers
+    installHubV8Triggers(db);
 
     db.prepare(
       'insert or ignore into hub_schema_migrations (version, applied_at) values (?, ?)',
@@ -1075,7 +1112,7 @@ function migrateHubV5ToV6Data(db: TekonDatabase, nowIso: string): void {
   }
 }
 
-function installHubV6Triggers(db: TekonDatabase): void {
+function installHubV8Triggers(db: TekonDatabase): void {
   // 1. Unanchored or frozen job claim guard
   db.exec(`
     drop trigger if exists trg_hub_v6_unanchored_claim;
@@ -1141,11 +1178,11 @@ function installHubV6Triggers(db: TekonDatabase): void {
     end;
   `);
 
-  // 3. Universal v7 writer-protocol triggers across ALL non-sqlite_* user tables
-  // Drop legacy v6 writer triggers first while preserving all domain/quarantine triggers.
+  // 3. Universal v8 writer-protocol triggers across ALL non-sqlite_* user tables
+  // Drop legacy v6/v7 writer triggers first while preserving domain/quarantine triggers.
   const oldWriterTriggers = db
     .prepare(
-      "select name from sqlite_master where type = 'trigger' and name like 'trg_v6_writer_%'",
+      "select name from sqlite_master where type = 'trigger' and (name like 'trg_v6_writer_%' or name like 'trg_v7_writer_%')",
     )
     .all() as Array<{ name: string }>;
   for (const { name } of oldWriterTriggers) {
@@ -1161,14 +1198,14 @@ function installHubV6Triggers(db: TekonDatabase): void {
   for (const { name } of tables) {
     const safeIdent = name.replace(/"/gu, '""');
     for (const op of ['insert', 'update', 'delete'] as const) {
-      const trigName = `trg_v7_writer_${op}_${name}`.replace(/"/gu, '""');
+      const trigName = `trg_v8_writer_${op}_${name}`.replace(/"/gu, '""');
       db.exec(`
         drop trigger if exists "${trigName}";
         create trigger "${trigName}"
         before ${op} on "${safeIdent}"
         when tekon_hub_writer_protocol_version() < ${HUB_WRITER_PROTOCOL_VERSION}
         begin
-          select raise(abort, 'HUB_SCHEMA_V7_WRITER_REQUIRED');
+          select raise(abort, 'HUB_SCHEMA_V8_WRITER_REQUIRED');
         end;
       `);
     }

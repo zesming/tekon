@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAuth } from '../../context/auth-context.js';
 import { getRpcSessionToken, rpc } from '../../lib/rpc-client.js';
+import { callWithStepUp } from '../../lib/step-up-rpc.js';
+import { workerJobProjectLabel } from '../../lib/workbench-view.js';
 import type { HubProjectItem } from './HubPanels.js';
 
 interface WorkerRecordView {
@@ -75,6 +77,7 @@ export function WorkersSettingsPanel({
 
   const [workers, setWorkers] = useState<WorkerRecordView[]>([]);
   const [jobs, setJobs] = useState<WorkerJobView[]>([]);
+  const [approvalTrustZoneByJob, setApprovalTrustZoneByJob] = useState<Record<string, string>>({});
   const [enrollLabel, setEnrollLabel] = useState('Mac mini Worker');
   const [enrollProjectId, setEnrollProjectId] = useState('*');
   const [enrollTtlMinutes, setEnrollTtlMinutes] = useState(10);
@@ -108,6 +111,7 @@ export function WorkersSettingsPanel({
     loadSeqRef.current += 1;
     setWorkers([]);
     setJobs([]);
+    setApprovalTrustZoneByJob({});
     setEnrollLabel('Mac mini Worker');
     setEnrollProjectId('*');
     setEnrollTtlMinutes(10);
@@ -204,13 +208,20 @@ export function WorkersSettingsPanel({
   async function handleApproveCrossBoundary(job: WorkerJobView) {
     const authGen = authGenRef.current;
     const pinnedToken = getRpcSessionToken();
+    const trustZone = approvalTrustZoneByJob[job.id];
+    if (!job.targetWorkerId && !job.assignedWorkerId && !trustZone) {
+      onNotify('请选择明确的目标节点或信任域');
+      return;
+    }
     setBusyAction(true);
     try {
-      await rpc.callWithOptions(
+      await callWithStepUp(
         'worker.approveCrossBoundary',
         {
           jobId: job.id,
           ...(job.targetWorkerId ? { targetWorkerId: job.targetWorkerId } : {}),
+          ...(!job.targetWorkerId && job.assignedWorkerId ? { targetWorkerId: job.assignedWorkerId } : {}),
+          ...(!job.targetWorkerId && !job.assignedWorkerId && trustZone ? { trustZone } : {}),
           ...(job.managedBy === 'engine'
             ? {
                 expectedAttempt: job.attempt,
@@ -220,7 +231,13 @@ export function WorkersSettingsPanel({
               }
             : {}),
         },
-        { token: pinnedToken },
+        {
+          action: 'worker.approveCrossBoundary',
+          projectId: job.projectId,
+          resourceId: job.id,
+          expectedToken: pinnedToken,
+          isStale: () => authGen !== authGenRef.current,
+        },
       );
       if (authGen !== authGenRef.current) return;
       onNotify('已批准跨边界执行');
@@ -396,6 +413,7 @@ export function WorkersSettingsPanel({
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <span className="wb-mono">{j.runId}</span>
                     <span style={{ fontSize: 12.5 }}>{j.nodeId}</span>
+                    <span style={{ fontSize: 12, color: 'var(--text-t)' }}>项目 {workerJobProjectLabel(j.projectId, projects)}</span>
                     <span className={statusBadgeClass(j.status)}>{j.status}</span>
                     {!j.crossBoundaryApproved ? (
                       <span className="wb-badge-warn">待审批</span>
@@ -403,14 +421,29 @@ export function WorkersSettingsPanel({
                   </div>
                   <div style={{ display: 'flex', gap: 6 }}>
                     {j.status === 'queued' && !j.crossBoundaryApproved ? (
-                      <button
-                        type="button"
-                        className="wb-btn wb-btn-xs wb-btn-primary"
-                        disabled={busyAction}
-                        onClick={() => void handleApproveCrossBoundary(j)}
-                      >
-                        批准执行
-                      </button>
+                      <>
+                        {!j.targetWorkerId && !j.assignedWorkerId ? (
+                          <select
+                            className="wb-select"
+                            aria-label={`选择 ${j.id} 的批准信任域`}
+                            value={approvalTrustZoneByJob[j.id] ?? ''}
+                            onChange={(event) => setApprovalTrustZoneByJob((current) => ({ ...current, [j.id]: event.target.value }))}
+                          >
+                            <option value="">选择目标信任域</option>
+                            {[...new Set(workers.filter((worker) => worker.status === 'online').map((worker) => worker.trustZone))].map((trustZone) => (
+                              <option key={trustZone} value={trustZone}>{trustZone}</option>
+                            ))}
+                          </select>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="wb-btn wb-btn-xs wb-btn-primary"
+                          disabled={busyAction || (!j.targetWorkerId && !j.assignedWorkerId && !approvalTrustZoneByJob[j.id])}
+                          onClick={() => void handleApproveCrossBoundary(j)}
+                        >
+                          Passkey 确认执行
+                        </button>
+                      </>
                     ) : null}
                     {j.status === 'interrupted' ? (
                       <button

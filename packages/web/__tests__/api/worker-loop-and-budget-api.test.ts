@@ -525,20 +525,13 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     });
     expect(emptyBudget.status).toBe(400);
 
-    // 6. RBAC on `task.updateBudget`: operate-only token gets 403; approve token gets 200!
+    // 6. Operator-only tokens are denied. Owner paths exercise the run-level CAS checks.
     const operateOnly = issueScopedToken(server.hub.hubDb, {
       label: 'Operator Only',
       scopes: ['read', 'operate'],
       projectIds: [projectId],
       issuer: createOwnerSessionPrincipal(server.hub.hubDb, { label: 'Issuer' }).principal,
     });
-    const approveTok = issueScopedToken(server.hub.hubDb, {
-      label: 'Approver',
-      scopes: ['read', 'operate', 'approve'],
-      projectIds: [projectId],
-      issuer: createOwnerSessionPrincipal(server.hub.hubDb, { label: 'Issuer 2' }).principal,
-    });
-
     const deniedBudget = await rpcCall(server.url, operateOnly.plaintextToken, 'task.updateBudget', {
       runId,
       budget: { maxAttempts: 5 },
@@ -546,8 +539,8 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     });
     expect(deniedBudget.status).toBe(403);
 
-    // Omitting expectedDecisionVersion MUST be rejected (400 validation error)!
-    const missingVerBudget = await rpcCall(server.url, approveTok.plaintextToken, 'task.updateBudget', {
+    // Owner requests reach the run-level CAS validation after authorization.
+    const missingVerBudget = await rpcCall(server.url, ownerToken, 'task.updateBudget', {
       runId,
       budget: { maxAttempts: 5 },
     });
@@ -556,13 +549,13 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
     // Fetch current decisionVersion + budgetFactVersion, test stale version (409), then valid explicit versions (200)!
     const curTask = await rpcCall<{ task?: { decisionVersion?: number; budget?: { budgetFactVersion?: number } } }>(
       server.url,
-      approveTok.plaintextToken,
+      ownerToken,
       'task.get',
       { runId },
     );
     const curDecVer = curTask.body.result?.task?.decisionVersion ?? 0;
     const curBudgetFactVer = curTask.body.result?.task?.budget?.budgetFactVersion ?? 0;
-    const staleBudget = await rpcCall(server.url, approveTok.plaintextToken, 'task.updateBudget', {
+    const staleBudget = await rpcCall(server.url, ownerToken, 'task.updateBudget', {
       runId,
       budget: { maxAttempts: 5 },
       expectedDecisionVersion: curDecVer + 99,
@@ -572,7 +565,7 @@ describe('Worker writeback, progress, cancel, WIP pull, crash recovery & Run bud
 
     const allowedBudget = await rpcCall<{ task: { budget?: { limits?: { maxAttempts?: number } } } }>(
       server.url,
-      approveTok.plaintextToken,
+      ownerToken,
       'task.updateBudget',
       {
         runId,
