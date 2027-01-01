@@ -489,15 +489,15 @@ describe('M4-G2 Wave 1: Orchestrator Principal, Hub v7 / Project v14 Migration &
 
     const upgradedHub = openHubDatabase({ dbPath: hubPath, skipHubLockCheck: true });
     try {
-      expect(HUB_SCHEMA_VERSION).toBe(7);
-      // Verify pre-upgrade v6 Hub audit chain stays valid AND stays valid after appending a v7 dedup_key event!
+      expect(HUB_SCHEMA_VERSION).toBe(8);
+      // Verify pre-upgrade v6 Hub audit chain stays valid AND stays valid after appending an event after the v8 upgrade!
       expect(verifyHubAuditChain(upgradedHub)).toMatchObject({ valid: true, eventCount: 1 });
       appendHubAuditEvent(upgradedHub, {
         type: 'hub.orchestrator.command_accepted',
         principalId: 'prn_orch_v7',
         principalKind: 'orchestrator',
         projectId: 'prj_v6',
-        dedupKey: 'v7_dedup_after_upgrade_1',
+        dedupKey: 'v8_dedup_after_upgrade_1',
         payload: { afterUpgrade: true },
       });
       expect(verifyHubAuditChain(upgradedHub)).toMatchObject({ valid: true, eventCount: 2 });
@@ -514,20 +514,21 @@ describe('M4-G2 Wave 1: Orchestrator Principal, Hub v7 / Project v14 Migration &
       expect(attRow.diagnostic_code).toBeNull();
 
       const meta = upgradedHub.prepare('select min_writer_schema_version from hub_meta where id = 1').get() as { min_writer_schema_version: number };
-      expect(meta.min_writer_schema_version).toBe(7);
+      expect(meta.min_writer_schema_version).toBe(8);
       expect(upgradedHub.prepare("select name from sqlite_master where type = 'trigger' and name like 'trg_v6_writer_%'").all()).toHaveLength(0);
+      expect(upgradedHub.prepare("select name from sqlite_master where type = 'trigger' and name like 'trg_v7_writer_%'").all()).toHaveLength(0);
     } finally {
       upgradedHub.close();
     }
 
-    // Exhaustive per-table DML writer-protocol matrix (INSERT, UPDATE, DELETE under old v6, missing UDF, and current v7)!
+    // Exhaustive per-table DML writer-protocol matrix (INSERT, UPDATE, DELETE under old v7, missing UDF, and current v8)!
     assertFullWriterProtocolDmlMatrix({
       dbPath: hubPath,
-      triggerPrefix: 'trg_v7_writer_',
+      triggerPrefix: 'trg_v8_writer_',
       udfName: 'tekon_hub_writer_protocol_version',
-      oldVersion: 6,
-      currentVersion: 7,
-      expectedErrorRegex: /HUB_SCHEMA_V7_WRITER_REQUIRED/u,
+      oldVersion: 7,
+      currentVersion: 8,
+      expectedErrorRegex: /HUB_SCHEMA_V8_WRITER_REQUIRED/u,
       expectedMinTables: 20,
     });
 

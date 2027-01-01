@@ -1,8 +1,15 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, test } from '@playwright/test';
+import { expect, test, type Locator } from '@playwright/test';
 import {
+  addHubProject,
+  createOwnerLocalPrincipal,
+  createOwnerSessionPrincipal,
   createProviderAdapterResolver,
+  createWorkerEnrollment,
+  enqueueWorkerJob,
+  getWorkerJob,
+  redeemWorkerEnrollment,
   type AgentAdapter,
   type AgentDiscoveryRegistry,
   type AgentDiscoverySnapshot,
@@ -16,6 +23,7 @@ interface HarnessOptions {
   failOnceNodeRole?: string;
   planFailOnce?: boolean;
   slowFirstNodeMs?: number;
+  hubOwnerSession?: boolean;
 }
 
 async function startWorkbenchHarness(opts: HarnessOptions = {}) {
@@ -206,6 +214,7 @@ async function startWorkbenchHarness(opts: HarnessOptions = {}) {
 
   const server: RunningWebServer = await createWebServer({
     projectRoot: fixture.projectRoot,
+    userHome: join(fixture.projectRoot, '.tekon', 'home'),
     port: 0,
     vite: false,
     workbenchDiscovery: discovery,
@@ -213,11 +222,16 @@ async function startWorkbenchHarness(opts: HarnessOptions = {}) {
   });
   await server.listen();
 
-  const token = (
-    JSON.parse(
-      readFileSync(join(fixture.projectRoot, '.tekon', 'web-session.json'), 'utf8'),
-    ) as { token: string }
-  ).token;
+  const token = opts.hubOwnerSession
+    ? createOwnerSessionPrincipal(server.hub.hubDb, {
+        label: 'Workbench E2E Hub Owner',
+        projectIds: ['*'],
+      }).plaintextToken
+    : (
+        JSON.parse(
+          readFileSync(join(fixture.projectRoot, '.tekon', 'web-session.json'), 'utf8'),
+        ) as { token: string }
+      ).token;
 
   if (!ready) {
     // Explicitly bind explorer to unauthenticated claude-code so preflight blocker triggers
@@ -365,7 +379,7 @@ test.describe('Tekon v2 Workbench E2E', () => {
       await page.setViewportSize({ width: 1440, height: 900 });
 
       // Post-completion follow-up turn
-      await page.getByLabel('继续追问').fill('请再补充一下落地排期建议');
+      await page.getByLabel('继续追问').fill('追问: 请再补充一下落地排期建议');
       await page.getByLabel('发送').click();
       await expect(page.getByText(/追问回复/)).toBeVisible({ timeout: 8_000 });
     } finally {
@@ -572,6 +586,194 @@ test.describe('Tekon v2 Workbench E2E', () => {
       await expect(page.getByTestId('task-load-error')).toBeVisible({ timeout: 5_000 });
       await expect(page.getByTestId('task-timeline')).toHaveCount(0);
       await expect(page.getByLabel('终止任务')).toHaveCount(0);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  test('M4-G1 clears a private conversation draft when switching projects', async ({ page }) => {
+    const h = await startWorkbenchHarness({ hubOwnerSession: true });
+    const other = await createWebFixtureProject();
+    try {
+      addHubProject(h.server.hub.hubDb, { repoPath: other.projectRoot, name: 'Second project' });
+      await page.setViewportSize({ width: 1280, height: 860 });
+      const defaultProjectReady = page.waitForResponse(
+        (res) =>
+          res.url().endsWith('/api/rpc') &&
+          res.request().postData()?.includes('"orchestratorSession.get"') === true &&
+          res.request().postData()?.includes(h.server.hub.defaultProjectId) === true,
+      );
+      await page.goto(h.urlWithToken);
+      await defaultProjectReady;
+      const draft = page.getByTestId('orchestrator-session-input');
+      await expect(page.locator('.wb-orch-empty')).toBeVisible();
+      await draft.fill('只属于第一个项目的草稿');
+      await expect(draft).toHaveValue('只属于第一个项目的草稿');
+      await page.getByTestId('project-switcher-btn').click();
+      await page.getByTestId('project-switcher-popover').getByText('Second project').click();
+      await expect(page.getByTestId('project-switcher-btn')).toContainText('Second project');
+      await expect(draft).toHaveValue('');
+    } finally {
+      await h.cleanup();
+      other.cleanup();
+    }
+  });
+
+  test('M4-G1 follows a mobile goal through human review, nodes and delivery in both themes', async ({
+    page,
+  }) => {
+    const h = await startWorkbenchHarness();
+    try {
+      const { hubDb, defaultProjectId: projectId, userHome } = h.server.hub;
+      function enroll(name: string) {
+        const { enrollmentCode } = createWorkerEnrollment(hubDb, {
+          label: name,
+          projectIds: [projectId],
+          issuer: createOwnerLocalPrincipal(),
+        });
+        return redeemWorkerEnrollment(hubDb, {
+          code: enrollmentCode,
+          userHome,
+          os: 'linux',
+          arch: 'x64',
+          hostname: name,
+          name,
+          capabilities: {
+            executors: ['mock'],
+            models: {},
+            tools: [],
+            capabilities: [],
+            hasGui: false,
+            computerUse: false,
+            labels: ['test'],
+            executorAuth: { mock: 'authenticated' },
+            protocolFeatures: ['execution_token_v1', 'progress_v1'],
+          },
+          policySummary: {
+            readOnly: true,
+            maxConcurrency: 1,
+            allowedExecutors: ['mock'],
+            sandboxMode: 'host-process',
+            allowedProjectCount: 1,
+            allowsAllProjects: false,
+          },
+        }).worker;
+      }
+      const worker = enroll('linux-check');
+      const alternative = enroll('linux-backup');
+      const job = enqueueWorkerJob(hubDb, {
+        projectId,
+        runId: 'manual',
+        nodeId: 'check',
+        jobKind: 'node_exec',
+        targetWorkerId: worker.id,
+        actor: createOwnerLocalPrincipal(),
+        payload: { standaloneManual: true },
+      });
+      hubDb.prepare("update hub_worker_jobs set status = 'interrupted' where id = ?").run(job.id);
+      const expectReachable = async (control: Locator) => {
+        await control.waitFor({ state: 'visible' });
+        await control.evaluate((element) => {
+          element.scrollIntoView({ block: 'center', inline: 'nearest' });
+        });
+        await expect(control).toBeInViewport({ ratio: 1 });
+        await expect.poll(() => control.evaluate((element) => {
+          const rect = element.getBoundingClientRect();
+          return element.contains(document.elementFromPoint(
+            rect.left + rect.width / 2, rect.top + rect.height / 2,
+          ));
+        })).toBe(true);
+      };
+      const send = async (text: string) => {
+        await page.getByTestId('orchestrator-session-input').fill(text);
+        await page.getByTestId('orchestrator-session-send-btn').click();
+      };
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(h.urlWithToken);
+      await expect(page.getByTestId('workbench-tab-console')).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      await send('研究离线部署流程');
+      await expect(page.getByTestId('blueprint-card')).toBeVisible();
+      const runId = new URL(page.url()).pathname.split('/').pop()!;
+      await expect(page.getByTestId('console-budget-strip')).toContainText('未设上限');
+      await send('批准跨信任域');
+      await page.getByRole('button', { name: '前往节点状态' }).last().click();
+      await expect(page.getByText('本机控制中心')).toBeVisible();
+      await page
+        .getByTestId('node-row-' + worker.id)
+        .getByRole('button', { name: '查看任务' })
+        .click();
+      const panel = page.getByTestId('node-escape-panel');
+      await expect(panel).toBeVisible();
+      await panel.getByRole('combobox').selectOption(alternative.id);
+      await panel.getByRole('button', { name: '确认改派并恢复' }).click();
+      await expect.poll(() => getWorkerJob(hubDb, job.id)?.targetWorkerId).toBe(alternative.id);
+      await page.getByTestId('workbench-tab-console').click();
+      await page.getByRole('button', { name: /确认开始执行/ }).click();
+      await expect(page.locator('.wb-tb-status')).toContainText('已完成', { timeout: 10000 });
+      await send('请帮我创建 PR');
+      await page.getByRole('button', { name: '前往交付审阅' }).last().click();
+      await expect(page.getByTestId('delivery-run-selector')).toHaveValue(runId);
+      await expect(page.getByTestId('delivery-readiness-panel')).toContainText('Gate');
+      await expect(page.getByTestId('code-diff-view')).toBeVisible();
+      await expect(page.getByTestId('delivery-create-pr-btn')).toBeVisible();
+      for (const size of [
+        { width: 390, height: 844 },
+        { width: 1280, height: 860 },
+      ]) {
+        await page.setViewportSize(size);
+        for (const view of ['console', 'nodes', 'delivery'] as const) {
+          await page.getByTestId('workbench-tab-' + view).click();
+          await expect(page.getByTestId('workbench-view-' + view)).toBeVisible();
+          if (view === 'delivery') await expect(page.getByTestId('code-diff-view')).toBeVisible();
+          if (view === 'nodes')
+            await expect(page.getByTestId('node-row-' + worker.id)).toBeVisible();
+          for (const theme of ['light', 'dark'] as const) {
+            await page
+              .locator('.wb-app')
+              .evaluate((app, value) => app.setAttribute('data-theme', value), theme);
+            if (view === 'console') {
+              const budget = page.getByTestId('console-budget-strip');
+              await expect(budget).toContainText(/\d+ tokens/);
+              await expect(budget).toContainText(/尝试 \d+/);
+              await expectReachable(budget);
+            }
+            if (view === 'delivery' && size.width === 390) {
+              const diff = page.getByTestId('code-diff-view');
+              const note = diff.getByPlaceholder('可选：填写审阅总评…');
+              await expectReachable(note);
+              await note.fill('核对文档中的示例');
+              const rework = diff.getByRole('button', { name: '提交批注并打回返工' });
+              await expectReachable(rework);
+              await rework.click({ trial: true });
+              await expectReachable(page.getByRole('button', { name: '准备 PR 材料' }));
+              await expectReachable(page.getByTestId('delivery-create-pr-btn'));
+            }
+            const dims = await page.evaluate(() => ({
+              document: document.documentElement.scrollWidth,
+              viewport: window.innerWidth,
+              tabs: document.querySelector('[role=tablist]')!.getBoundingClientRect().right,
+            }));
+            expect(dims.document, view + ' ' + theme).toBeLessThanOrEqual(dims.viewport);
+            expect(dims.tabs).toBeLessThanOrEqual(dims.viewport);
+          }
+        }
+      }
+      await page.getByTestId('delivery-run-selector').selectOption('run_0');
+      await expect(page).toHaveURL(/\/tasks\/run_0\?view=delivery/);
+      await page.goto(
+        h.server.url +
+          '/?project=' +
+          projectId +
+          '&task=' +
+          runId +
+          '&view=delivery#token=' +
+          encodeURIComponent(h.token),
+      );
+      await expect(page.getByTestId('delivery-run-selector')).toHaveValue(runId);
+      await expect(page.getByTestId('code-diff-view')).toBeVisible();
     } finally {
       await h.cleanup();
     }

@@ -194,6 +194,9 @@ import {
   type AgentDiscoveryRegistry,
   type ArtifactDescriptor,
   type CliToolPackageManager,
+  resolveBoundImPrincipal,
+  type DeviceSurface,
+  type ImCommandResponse,
   type HubPrincipal,
   type HubProjectRecord,
   type HubRbacRole,
@@ -213,6 +216,8 @@ import {
 
 import { createApiCaller, type ApiCaller } from './api/root.js';
 import { ApiError } from './api/errors.js';
+import { dispatchSession, openQuestions, sendSessionMessage, sessionLink, taskView } from './orchestrator-session.js';
+import { sessionMessageInput } from '../shared/workbench-contract.js';
 
 export interface CreateHubManagerOptions {
   defaultProjectRoot: string;
@@ -294,6 +299,8 @@ export interface HubManager {
     /** Active project ID from request context (for step-up project binding). */
     projectId?: string;
     hasValidStepUp?: boolean;
+    surface?: DeviceSurface;
+    deviceId?: string | null;
   }): Promise<unknown> | null;
   close(): Promise<void>;
 }
@@ -302,6 +309,7 @@ const HUB_NAMESPACES = new Set([
   'hub',
   'token',
   'orchestratorAdmin',
+  'orchestratorSession',
   'tool',
   'failover',
   'device',
@@ -2660,6 +2668,8 @@ export async function createHubManager(
   };
 
   type ImTaskDetailLike = {
+    questions?: Parameters<typeof openQuestions>[0];
+    blueprintEnvelopeViolations?: unknown[];
     runId: string;
     title: string;
     status: string;
@@ -2689,24 +2699,18 @@ export async function createHubManager(
   ): ImStatusCardPayload => {
     const curNode = detail.nodes.find((n) => n.id === detail.currentNodeId);
     const doneCount = detail.nodes.filter((n) => n.status === 'passed').length;
-    const pauseNote =
-      detail.pauseReason === 'confirm_checkpoint'
-        ? '等待人工批准常规确认点'
-        : detail.pauseReason === 'blueprint_review'
-          ? '动态工作流计划已生成，等待确认后开始执行'
-          : detail.pauseReason === 'merge_conflict'
-            ? '存在分支合并冲突，请前往 Web 端处理'
-            : detail.pauseReason === 'awaiting_external'
-              ? '等待外部代理完成并回传交接结果'
-              : detail.pauseReason === 'budget_exceeded'
-                ? '已触发 Run 级预算熔断，请调整预算后再恢复'
-                : detail.pauseReason === 'awaiting_worker_approval'
-                  ? '等待跨边界远端执行审批'
-                  : detail.pauseReason === 'worker_attention'
-                    ? '远端节点需要处理'
-                    : detail.pauseReason === 'user_pause'
-                  ? '已由人工暂停'
-                  : '';
+    const pauseNotes: Record<string, string> = {
+      confirm_checkpoint: '等待人工批准常规确认点',
+      blueprint_review: '动态工作流计划已生成，等待确认后开始执行',
+      merge_conflict: '存在分支合并冲突，请前往 Web 端处理',
+      awaiting_external: '等待外部代理完成并回传交接结果',
+      budget_exceeded: '已触发 Run 级预算熔断，请调整预算后再恢复',
+      awaiting_worker_approval: '等待跨边界远端执行审批',
+      worker_attention: '远端节点需要处理',
+      awaiting_human_answer: '等待人工答复',
+      user_pause: '已由人工暂停',
+    };
+    const pauseNote = pauseNotes[detail.pauseReason ?? ''];
     const bpSteps =
       detail.pauseReason === 'blueprint_review' && detail.blueprint?.nodes?.length
         ? [
@@ -2727,9 +2731,17 @@ export async function createHubManager(
       ...(curNode ? [`当前节点：${curNode.name}`] : []),
       ...(pauseNote ? [`说明：${pauseNote}`] : []),
       ...bpSteps,
+      ...(detail.pauseReason === 'blueprint_review'
+        ? [`蓝图待人工确认 · 决策版本 v${detail.decisionVersion ?? 0}`,
+          ...(detail.blueprintEnvelopeViolations?.length ? ['风险范围扩大，请 Owner 审阅。'] : [])]
+        : []),
+      ...openQuestions(detail.questions).slice(0, 5).map(q =>
+        `待回答：${q.questionText.slice(0, 160)}\n/answer ${detail.runId} ${q.id} <答复>`),
     ];
     const origin = resolveTrustedOrigin(baseUrl).origin;
     const isHighRiskPause =
+      detail.pauseReason === 'blueprint_review' ||
+      detail.pauseReason === 'awaiting_worker_approval' ||
       detail.pauseReason === 'merge_conflict' ||
       detail.pauseReason === 'budget_exceeded';
     return {
@@ -2739,18 +2751,15 @@ export async function createHubManager(
       title: `任务 ${detail.runId.slice(-8)} · ${detail.status}`,
       status: detail.status,
       pauseReason: detail.pauseReason,
-      currentNodeName: curNode?.name ?? null,
-      summaryMarkdown: summaryLines.join('\n'),
-      webDeepLink: `${origin}/?project=${encodeURIComponent(projectId)}&task=${encodeURIComponent(detail.runId)}`,
+      currentNodeName: curNode ? redactSecrets(curNode.name).content : null,
+      summaryMarkdown: redactSecrets(summaryLines.join('\n')).content,
+      webDeepLink: sessionLink(origin, projectId, detail.runId, taskView(detail)),
       decisionVersion: detail.decisionVersion ?? 0,
       allowApproveCheckpoint:
         !isHighRiskPause &&
         detail.status === 'paused' &&
         detail.pauseReason === 'confirm_checkpoint',
-      allowConfirmBlueprint:
-        !isHighRiskPause &&
-        detail.status === 'paused' &&
-        detail.pauseReason === 'blueprint_review',
+      allowConfirmBlueprint: false,
       allowPause: detail.status === 'running',
       allowResume: detail.status === 'paused' && detail.pauseReason === 'user_pause',
       requiresStrongWebAction: isHighRiskPause,
@@ -2964,6 +2973,7 @@ export async function createHubManager(
         (detail.status === 'paused' &&
           (detail.pauseReason === 'confirm_checkpoint' ||
             detail.pauseReason === 'blueprint_review' ||
+            detail.pauseReason === 'awaiting_human_answer' ||
             detail.pauseReason === 'merge_conflict' ||
             detail.pauseReason === 'budget_exceeded' ||
             detail.pauseReason === 'awaiting_worker_approval' ||
@@ -3043,21 +3053,14 @@ export async function createHubManager(
               break;
             }
             if (route.channel !== 'lark') continue;
-            const bRow = hubDb
-              .prepare(
-                'select principal_id, enabled, revoked_at from hub_im_bindings where id = ?',
-              )
-              .get(route.bindingId) as
-              | { principal_id: string; enabled: number; revoked_at: string | null }
-              | undefined;
-            if (!bRow || !bRow.enabled || bRow.revoked_at) continue;
-            if (!isPrincipalActive(hubDb, bRow.principal_id)) continue;
-            const pRow = hubDb
-              .prepare('select project_ids_json from hub_principals where id = ?')
-              .get(bRow.principal_id) as { project_ids_json: string } | undefined;
-            if (!pRow) continue;
-            const pIds = JSON.parse(pRow.project_ids_json) as string[];
-            if (!pIds.includes('*') && !pIds.includes(projectId)) continue;
+            const binding = hubDb.prepare('select external_user_id from hub_im_bindings where id = ?')
+              .get(route.bindingId) as { external_user_id: string } | undefined;
+            if (!binding) continue;
+            const bound = resolveBoundImPrincipal(hubDb, {
+              channel: route.channel, externalUserId: binding.external_user_id,
+              externalChatId: route.chatId, chatType: 'unknown', cardRoute: { projectId, runId },
+            });
+            if (bound?.binding.id !== route.bindingId || !canAccessProject(bound.principal, projectId)) continue;
             try {
               await notifyAdapter.sendStatusCard(route.chatId, card);
             } catch (imErr) {
@@ -3399,13 +3402,22 @@ export async function createHubManager(
 
     closePrincipalStreams,
 
-    dispatchHubProcedure({ path, rawInput, principal, serverOrigin, projectId: reqProjectId, hasValidStepUp }) {
+    dispatchHubProcedure({ path, rawInput, principal, serverOrigin, projectId: reqProjectId, hasValidStepUp, surface = 'web', deviceId }) {
       if (!isHubLevelProcedure(path)) return null;
       return (async () => {
         try {
           const inp = (rawInput ?? {}) as Record<string, unknown>;
           const trustedOrigin = resolveTrustedOrigin(serverOrigin);
           switch (path) {
+            case 'orchestratorSession.list':
+            case 'orchestratorSession.get':
+            case 'orchestratorSession.create':
+            case 'orchestratorSession.attachRun':
+            case 'orchestratorSession.sendMessage':
+              return await dispatchSession({
+                hubDb, principal, projectId: reqProjectId ?? defaultProjectId, surface: surface === 'relay' ? 'web' : surface, deviceId,
+                userHome, origin: '', resolveApi: resolveProjectApi,
+              }, path, inp);
             case 'hub.listProjects': {
               const projects: HubProjectRecord[] = listHubProjects(hubDb, {
                 allowedProjectIds: principal.projectIds,
@@ -3832,6 +3844,7 @@ export async function createHubManager(
                 'merge_conflict',
                 'budget_exceeded',
                 'blueprint_review',
+                'awaiting_human_answer',
               ]);
               for (const proj of projectList) {
                 let api: ApiCaller;
@@ -4037,18 +4050,56 @@ export async function createHubManager(
                   }
                   return null;
                 }
+                let found: { projectId: string; projectName: string; api: ApiCaller } | null = null;
                 for (const p of fallbackList) {
+                  let api: ApiCaller;
                   try {
-                    const api = await resolveProjectApi(p.id);
+                    api = await resolveProjectApi(p.id);
                     await api.task.get({ runId });
-                    return { projectId: p.id, projectName: p.name, api };
                   } catch {
-                    // continue
+                    continue;
                   }
+                  if (found) throw new Error('PROJECT_AMBIGUOUS: 多个项目含同一任务，请在 Web 中选择项目。');
+                  found = { projectId: p.id, projectName: p.name, api };
                 }
-                return null;
+                return found;
+              };
+              const chatMessage = async (
+                imPrincipal: HubPrincipal,
+                req: Parameters<NonNullable<ImCommandExecutor['sendSessionMessage']>>[1],
+              ): Promise<ImCommandResponse> => {
+                const last = !req.projectId && !req.runId
+                  ? hubDb.prepare(`select project_id from hub_orchestrator_sessions
+                      where im_channel = ? and im_chat_id = ? and status = 'active'
+                      order by updated_at desc, rowid desc limit 1`)
+                    .get(req.channel, req.chatId) as { project_id: string } | undefined
+                  : undefined;
+                const found = await findProjectForRun(imPrincipal, req.runId, req.projectId ?? last?.project_id);
+                if (!found) throw new Error('未找到有权访问的项目或任务。');
+                const response = await sendSessionMessage({
+                  hubDb, principal: imPrincipal, projectId: found.projectId, userHome,
+                  surface: req.channel === 'lark' ? 'im_lark' : 'im_generic',
+                  origin: trustedOrigin.origin, resolveApi: async () => found.api,
+                  im: { channel: req.channel, chatId: req.chatId, bindingId: req.binding.id },
+                }, sessionMessageInput.parse({
+                  text: req.text, runId: req.runId, mode: req.mode, templateId: req.templateId,
+                  replyToQuestionId: req.replyToQuestionId,
+                }));
+                const { content, task, intentKind, deniedCode, webDeepLink } = response;
+                if (deniedCode || intentKind === 'checkpoint_reminder' ||
+                  intentKind === 'question_disambiguation' || intentKind === 'question_pending') {
+                  return { ok: false, deniedCode, text: content + '\n' + webDeepLink };
+                }
+                if (!task) return { ok: true, text: content };
+                const card = buildSafeImCard(found.projectId, found.projectName, task, serverOrigin);
+                card.summaryMarkdown = content + '\n' + card.summaryMarkdown;
+                return { ok: true, text: content, card };
               };
               const imExecutor: ImCommandExecutor = {
+                sendSessionMessage: chatMessage,
+                answerQuestion: (actor, req) => chatMessage(actor, {
+                  ...req, text: '答复：' + req.answerText, replyToQuestionId: req.questionId,
+                }),
                 async listTasks(imPrincipal) {
                   const projs = listHubProjects(hubDb).filter((p) =>
                     canAccessProject(imPrincipal, p.id),
@@ -4081,11 +4132,7 @@ export async function createHubManager(
                     const d = (await found.api.task.get({ runId })) as { task: ImTaskDetailLike };
                     return buildSafeImCard(found.projectId, found.projectName, d.task, serverOrigin);
                   }
-                  const listed = (await found.api.task.list({})) as { tasks: Array<{ runId: string }> };
-                  const latest = listed.tasks[0];
-                  if (!latest) return null;
-                  const d = (await found.api.task.get({ runId: latest.runId })) as { task: ImTaskDetailLike };
-                  return buildSafeImCard(found.projectId, found.projectName, d.task, serverOrigin);
+                  return null;
                 },
                 async startTask(imPrincipal, req) {
                   const found = await findProjectForRun(imPrincipal, undefined, req.projectId);
@@ -4106,7 +4153,13 @@ export async function createHubManager(
                 async resumeTask(imPrincipal, runId, _binding, explicitProjectId) {
                   const found = await findProjectForRun(imPrincipal, runId, explicitProjectId);
                   if (!found) throw new Error(`TASK_NOT_FOUND: 未找到任务 ${runId}`);
-                  const res = (await found.api.task.resume({ runId })) as { task: ImTaskDetailLike };
+                  const current = (await found.api.task.get({ runId }) as {task: ImTaskDetailLike}).task;
+                  if (current.status !== 'paused' || current.pauseReason !== 'user_pause') {
+                    throw new Error('只能恢复人工暂停的任务。');
+                  }
+                  const res = (await found.api.task.resume({
+                    runId, resumeMode: 'user_pause', expectedDecisionVersion: current.decisionVersion,
+                  })) as { task: ImTaskDetailLike };
                   return buildSafeImCard(found.projectId, found.projectName, res.task, serverOrigin);
                 },
                 async approveCheckpoint(imPrincipal, runId, decisionVersion, _binding, explicitProjectId) {
@@ -4118,26 +4171,17 @@ export async function createHubManager(
                   })) as { task: ImTaskDetailLike };
                   return buildSafeImCard(found.projectId, found.projectName, res.task, serverOrigin);
                 },
-                async confirmBlueprint(imPrincipal, runId, decisionVersion, _binding, explicitProjectId) {
-                  const found = await findProjectForRun(imPrincipal, runId, explicitProjectId);
-                  if (!found) throw new Error(`TASK_NOT_FOUND: 未找到任务 ${runId}`);
-                  // MF-B12/B14 (#8): Atomic SQLite decision_version CAS inside confirmBlueprint!
-                  const res = (await found.api.task.confirmBlueprint({
-                    runId,
-                    expectedDecisionVersion: decisionVersion,
-                  })) as { task: ImTaskDetailLike };
-                  return buildSafeImCard(found.projectId, found.projectName, res.task, serverOrigin);
-                },
                 async steerTask(imPrincipal, runId, note, _binding, explicitProjectId) {
                   const found = await findProjectForRun(imPrincipal, runId, explicitProjectId);
                   if (!found) throw new Error(`TASK_NOT_FOUND: 未找到任务 ${runId}`);
                   const res = (await found.api.task.steer({ runId, note })) as { task: ImTaskDetailLike };
                   return buildSafeImCard(found.projectId, found.projectName, res.task, serverOrigin);
                 },
-                buildWebDeepLink(runId, projectId) {
+                buildWebDeepLink(runId, projectId, view = 'console') {
                   const params = new URLSearchParams();
                   if (projectId) params.set('project', projectId);
                   if (runId) params.set('task', runId);
+                  params.set('view', view);
                   const qs = params.toString();
                   return `${trustedOrigin.origin}/${qs ? `?${qs}` : ''}`;
                 },
@@ -5073,6 +5117,10 @@ export async function createHubManager(
             case 'worker.approveCrossBoundary': {
               const targetJobId = String(inp.jobId ?? '');
               const preJob = getWorkerJob(hubDb, targetJobId);
+              if (preJob && (!canAccessProject(principal, preJob.projectId) ||
+                (reqProjectId && preJob.projectId !== reqProjectId))) {
+                throw new ApiError('FORBIDDEN', 'PROJECT_ACCESS_DENIED: 任务与批准项目不匹配。');
+              }
               const approvalOptions = {
                 targetWorkerId:
                   typeof inp.targetWorkerId === 'string' ? inp.targetWorkerId : undefined,
@@ -5629,6 +5677,9 @@ export async function createHubManager(
                   : undefined,
                 targetOs: typeof inp.targetOs === 'string' ? inp.targetOs : undefined,
                 driver: typeof inp.driver === 'string' ? inp.driver : undefined,
+                requiredLabels: Array.isArray(inp.requiredLabels)
+                  ? (inp.requiredLabels as string[])
+                  : undefined,
                 preferredLabels: Array.isArray(inp.preferredLabels)
                   ? (inp.preferredLabels as string[])
                   : undefined,

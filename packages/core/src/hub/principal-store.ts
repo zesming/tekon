@@ -56,7 +56,7 @@ function timingSafeHexEquals(a: string, b: string): boolean {
   }
 }
 
-function mapPrincipalRow(row: Record<string, unknown>): HubPrincipal {
+export function mapPrincipalRow(row: Record<string, unknown>): HubPrincipal {
   return {
     id: String(row.id),
     kind: String(row.kind) as PrincipalKind,

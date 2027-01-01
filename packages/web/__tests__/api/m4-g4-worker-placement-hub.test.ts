@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import {
   createIncrementalGitBundle,
   createOwnerLocalPrincipal,
+  createOwnerSessionPrincipal,
   createWorkerEnrollment,
   defaultWorkerLocalPolicy,
   enqueueWorkerJob,
@@ -95,6 +96,9 @@ describe('M4-G4 Hub + HTTP Worker Placement E2E', () => {
       scopes: ['read', 'operate', 'approve', 'admin'],
       projectIds: ['*'],
       issuer: createOwnerLocalPrincipal(),
+    }).plaintextToken;
+    const ownerToken = createOwnerSessionPrincipal(server.hub.hubDb, {
+      label: 'm4-g4-cross-boundary-owner',
     }).plaintextToken;
     const projectId = server.hub.defaultProjectId;
 
@@ -216,7 +220,7 @@ describe('M4-G4 Hub + HTTP Worker Placement E2E', () => {
     // 5. Approve cross-boundary via RPC with 3-element binding
     const approved = await rpcCall<{ job: { id: string; crossBoundaryApproved: boolean } }>(
       baseUrl,
-      token,
+      ownerToken,
       projectId,
       'worker.approveCrossBoundary',
       {
@@ -463,6 +467,9 @@ describe('M4-G4 Hub + HTTP Worker Placement E2E', () => {
       projectIds: ['*'],
       issuer: createOwnerLocalPrincipal(),
     }).plaintextToken;
+    const ownerToken = createOwnerSessionPrincipal(server.hub.hubDb, {
+      label: 'm4-g4-writeback-owner',
+    }).plaintextToken;
     const projectId = server.hub.defaultProjectId;
 
     const enr = createWorkerEnrollment(server.hub.hubDb, {
@@ -554,7 +561,7 @@ describe('M4-G4 Hub + HTTP Worker Placement E2E', () => {
     }
     expect(jobId).toBeTruthy();
 
-    const approved = await rpcCall(baseUrl, token, projectId, 'worker.approveCrossBoundary', {
+    const approved = await rpcCall(baseUrl, ownerToken, projectId, 'worker.approveCrossBoundary', {
       jobId,
       targetWorkerId: creds.workerId,
       expectedAttempt: 1,

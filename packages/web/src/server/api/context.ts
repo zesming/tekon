@@ -84,6 +84,13 @@ export interface TokenRunInput {
   token: string;
 }
 
+export interface DeliveryRunInput {
+  runId: string;
+  token?: string;
+  /** Set only by the authenticated Hub HTTP dispatcher. */
+  _hubAuthorized?: boolean;
+}
+
 export interface ResumeInput extends TokenRunInput, ResumeConfirmation {}
 
 export interface ProjectRunInput {
@@ -394,7 +401,7 @@ export interface ApiCaller {
     }>;
   };
   delivery: {
-    prepare(input: TokenRunInput): Promise<{
+    prepare(input: DeliveryRunInput): Promise<{
       runId: string;
       branch: string;
       baseBranch: string;
@@ -412,13 +419,16 @@ export interface ApiCaller {
       branch: string | null;
       baseBranch: string | null;
     }>;
-    dryRun(input: TokenRunInput): Promise<{
+    dryRun(input: DeliveryRunInput): Promise<{
       runId: string;
       workflowStatus: string;
       artifacts: number;
       gates: { total: number; passed: number };
       pendingHumanDecisions: number;
       deliveryStatus: string;
+      branch: string | null;
+      baseBranch: string | null;
+      prUrl: string | null;
       readyForPrepare: boolean;
       readinessChecks: Array<{
         id: string;
@@ -537,7 +547,7 @@ export interface ApiCaller {
   };
   agent: Record<string, (input?: any) => Promise<unknown>>;
   prefs: Record<string, (input?: any) => Promise<unknown>>;
-  task: Record<string, (input?: any) => Promise<unknown>>;
+  task: Record<string, (input?: any, callContext?: RpcCallContext) => Promise<unknown>>;
   doc: Record<string, (input?: any) => Promise<unknown>>;
   context: Record<string, (input?: any) => Promise<unknown>>;
   handoff: Record<string, (input?: any) => Promise<unknown>>;

@@ -651,9 +651,34 @@ async function handleRpc(input: {
       typeof input.request.headers['x-project-id'] === 'string'
         ? input.request.headers['x-project-id'].trim()
         : '';
+    const bodyProjectId =
+      typeof body.projectId === 'string' ? body.projectId.trim() : '';
+    const inputProjectId =
+      typeof bodyInputObj?.projectId === 'string' ? bodyInputObj.projectId.trim() : '';
+    const isOrchestratorSessionRpc = body.path.startsWith('orchestratorSession.');
+    const projectCandidates = isOrchestratorSessionRpc
+      ? [bodyProjectId, headerProjectId, inputProjectId].filter(Boolean)
+      : [];
+    if (isOrchestratorSessionRpc && new Set(projectCandidates).size > 1) {
+      await recordAccessDenialAudit(input.hub.hubDb, {
+        targetPath: body.path,
+        httpMethod: input.request.method,
+        projectId: bodyProjectId || headerProjectId || inputProjectId,
+        runId: safeAuditRunId,
+        idempotencyKey: safeAuditIdempKey,
+        reasonCode: 'PROJECT_CONTEXT_CONFLICT',
+        surface: requestSurfaceEarly,
+        userHome: input.hub.userHome,
+      });
+      throw new ApiError(
+        'FORBIDDEN',
+        'PROJECT_ACCESS_DENIED: RPC 外层、请求头和会话输入中的项目不一致。',
+      );
+    }
     const requestedProjectId =
-      (typeof body.projectId === 'string' && body.projectId.trim()) ||
+      bodyProjectId ||
       headerProjectId ||
+      (isOrchestratorSessionRpc ? inputProjectId : '') ||
       input.hub.defaultProjectId;
 
     // Origin (exact scheme + host) + Sec-Fetch-Site check for every procedure
@@ -855,11 +880,22 @@ async function handleRpc(input: {
         body.input && typeof body.input === 'object'
           ? (body.input as Record<string, unknown>)
           : {};
+      if (body.path === 'worker.approveCrossBoundary') {
+        // Cross-boundary authorization operates on the Worker Job ID. Ignore any
+        // caller-supplied runId so the WebAuthn grant cannot bind to a different object.
+        return typeof inpObj.jobId === 'string' ? inpObj.jobId : '';
+      }
       return typeof inpObj.runId === 'string'
         ? inpObj.runId
         : typeof inpObj.sessionId === 'string'
           ? inpObj.sessionId
           : '';
+    };
+
+    const consumeProcedureStepUp = (p: HubPrincipal) => {
+      if (body.path === 'task.updateBudget' || body.path === 'worker.approveCrossBoundary') {
+        tryConsumeStepUp(p, body.path, extractResourceId(), requestedProjectId);
+      }
     };
 
     const resolveDualAuditProjectTarget = () => {
@@ -869,6 +905,16 @@ async function handleRpc(input: {
 
     const runAuthorizeWithDenialAudit = async (p: HubPrincipal) => {
       try {
+        if (body.path === 'worker.approveCrossBoundary') {
+          const jobId = extractResourceId();
+          const job = jobId ? getWorkerJob(input.hub.hubDb, jobId) : null;
+          if (job && job.projectId !== requestedProjectId) {
+            throw new ApiError(
+              'FORBIDDEN',
+              'PROJECT_ACCESS_DENIED: Worker Job 所属项目与当前授权项目不一致。',
+            );
+          }
+        }
         authorizePrincipalForProcedure({
           principal: p,
           path: body.path as string,
@@ -912,11 +958,13 @@ async function handleRpc(input: {
       } else if (body.path === 'device.createPasskeyRegChallenge') {
         tryConsumeStepUp(principal, 'device.registerPasskey', 'self', requestedProjectId);
       }
+      consumeProcedureStepUp(principal);
       await runAuthorizeWithDenialAudit(principal);
     } else if (principal) {
       if (body.path === 'delivery.createPr') {
         tryConsumeStepUp(principal, 'delivery.createPr', extractResourceId(), requestedProjectId);
       }
+      consumeProcedureStepUp(principal);
       await runAuthorizeWithDenialAudit(principal);
     } else if (spec && spec.auth === 'token') {
       // MF-04: Normalize legacy token-in-body into a verified Principal and run unified Hub authorization!
@@ -998,6 +1046,8 @@ async function handleRpc(input: {
         serverOrigin: derivedServerOrigin,
         projectId: requestedProjectId,
         hasValidStepUp,
+        surface: requestSurface,
+        deviceId: activeDeviceId,
       });
       writeJson(input.response, 200, { result: spec.output.parse(result) });
       return;
@@ -1069,6 +1119,67 @@ async function handleRpc(input: {
       }
       throw projErr;
     }
+
+    if (
+      principal &&
+      !isOwnerPrincipal(principal) &&
+      body.path === 'task.confirmBlueprint'
+    ) {
+      const runId = extractResourceId();
+      const latest = runId
+        ? (projectApi.db
+            .prepare('select version from blueprint_versions where run_id = ? order by version desc limit 1')
+            .get(runId) as { version: number } | undefined)
+        : undefined;
+      const review = runId
+        ? (projectApi.db
+            .prepare(
+              `select payload from audit_events
+               where run_id = ? and type = 'orchestrator.blueprint.review_required'
+               order by rowid desc limit 1`,
+            )
+            .get(runId) as { payload: string } | undefined)
+        : undefined;
+      let requiresOwner = false;
+      if (review) {
+        try {
+          const payload = JSON.parse(review.payload) as {
+            blueprintVersion?: number;
+            violations?: unknown;
+          };
+          requiresOwner =
+            !latest ||
+            payload.blueprintVersion !== latest.version ||
+            !Array.isArray(payload.violations) ||
+            payload.violations.length > 0;
+        } catch {
+          requiresOwner = true;
+        }
+      }
+      if (requiresOwner) {
+        await recordAccessDenialAudit(input.hub.hubDb, {
+          principal,
+          targetPath: body.path,
+          httpMethod: input.request.method,
+          projectId: requestedProjectId,
+          runId: safeAuditRunId,
+          idempotencyKey: safeAuditIdempKey,
+          reasonCode: 'RISK_EXPANDED_BLUEPRINT_OWNER_REQUIRED',
+          surface: requestSurface,
+          userHome: input.hub.userHome,
+          projectAuditTarget: {
+            db: projectApi.db,
+            repoPath: projectApi.projectRoot,
+            writeQueue: projectApi.writeQueue,
+          },
+        });
+        throw new ApiError(
+          'FORBIDDEN',
+          'RISK_EXPANDED_BLUEPRINT_OWNER_REQUIRED: 风险扩大或评审版本不明确的蓝图仅允许 Owner 确认。',
+        );
+      }
+    }
+
     // Strip internal server-only fields from untrusted client payloads before injecting trusted server context
     let rpcInput = body.input;
     if (rpcInput && typeof rpcInput === 'object' && !Array.isArray(rpcInput)) {
@@ -1106,6 +1217,17 @@ async function handleRpc(input: {
         ...(rpcInput as Record<string, unknown>),
         _hubAuthorized: true,
         _approvedBy: activeDeviceId ? `device:${activeDeviceId}` : principal.kind,
+      };
+    }
+    if (
+      principal &&
+      (body.path === 'delivery.dryRun' || body.path === 'delivery.prepare') &&
+      rpcInput &&
+      typeof rpcInput === 'object'
+    ) {
+      rpcInput = {
+        ...(rpcInput as Record<string, unknown>),
+        _hubAuthorized: true,
       };
     }
     const callContext: RpcCallContext | undefined = principal

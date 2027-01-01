@@ -25,7 +25,7 @@ import Database from 'better-sqlite3';
 import { TekonDomainError } from '../workflow/errors.js';
 
 export const PROJECT_WRITER_PROTOCOL_VERSION = 14;
-export const HUB_WRITER_PROTOCOL_VERSION = 7;
+export const HUB_WRITER_PROTOCOL_VERSION = 8;
 
 export type TekonDatabaseRole = 'project' | 'hub';
 

@@ -1,6 +1,6 @@
 # 天工（Tekon）用户使用手册
 
-适用版本：**v0.52.0**（当前版本以根 `package.json` 为准）。固定入口：[文档总索引](../README.md) · [产品范围](../product/tekon-current-product-scope.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [部署指南](#13-多-agent-工作台与部署指南)。在目标项目根目录执行示例命令；跨仓库操作时追加 `--repo /path/to/project`。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。
+适用版本：**v0.53.0**（当前版本以根 `package.json` 为准）。固定入口：[文档总索引](../README.md) · [产品范围](../product/tekon-current-product-scope.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [部署指南](#13-多-agent-工作台与部署指南)。在目标项目根目录执行示例命令；跨仓库操作时追加 `--repo /path/to/project`。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。
 
 ## 1. 天工是什么
 
@@ -1322,7 +1322,7 @@ WantedBy=default.target
      tekon ui --host 127.0.0.1 --trust-proxy --public-url https://tekon.tailnet.ts.net
      ```
 2. **零信任设备配对与响应式移动 PWA**：
-   - 在 Web「设置 → 设备与 IM」或 CLI 生成 5 分钟内单次有效的防提权配对链接（`#pair=`），手机打开后自动兑换独立可吊销令牌并从地址栏清除 hash；iOS Safari（16.4+）可通过「分享 → 添加到主屏幕」以独立 PWA 运行并启用底部导航与 Web Push：
+   - 在 Web「设置 → 远程与 IM」或 CLI 生成 5 分钟内单次有效的防提权配对链接（`#pair=`），手机打开后自动兑换独立可吊销令牌并从地址栏清除 hash；iOS Safari（16.4+）可通过「分享 → 添加到主屏幕」以独立 PWA 运行并启用底部导航与 Web Push：
      ```bash
      tekon pair create --label "iPhone PWA" --scopes read,operate,approve --projects "*" --ttl-days 30
      tekon device list
@@ -1334,7 +1334,7 @@ WantedBy=default.target
    - Web Push 载荷经 RFC 8291 `aes128gcm` 端到端加密且**绝不携带代码、Prompt 或密钥**（仅含任务标题、枚举状态与同源跳转路径）；推送网络层强制校验公开 IPv4/IPv6 CIDR 与单次独立连接 DNS 钉扎防 SSRF。
 4. **飞书（Lark）纯出站长连接 IM 双向控制**：
    - 基于本机已登录的 `lark-cli`（纯出站 WebSocket，**无需暴露公网 Webhook 端口**），支持持久化配置与快捷启动：
-     - **Web 快捷配置（推荐）**：打开 Web「设置 → 设备与 IM」，在「飞书 IM 网关」卡片中直接从本机 `lark-cli` Profile 下拉列表选择目标机器人（例如隔离 Profile `tekon`，避免干扰宿主机原有默认助手），勾选「启动 `tekon ui` 时自动连接」并保存即可热生效（运行中会自动等待旧机器人出站消息完成后无缝热切换，无需重启 Hub）。
+     - **Web 快捷配置（推荐）**：打开 Web「设置 → 远程与 IM」，在「飞书 IM 网关」卡片中直接从本机 `lark-cli` Profile 下拉列表选择目标机器人（例如隔离 Profile `tekon`，避免干扰宿主机原有默认助手），勾选「启动 `tekon ui` 时自动连接」并保存即可热生效（运行中会自动等待旧机器人出站消息完成后无缝热切换，无需重启 Hub）。
      - **CLI 精简命令**：首次持久化配置或临时覆盖均支持短参数，配置自动连接后日常启动仅需 `tekon ui`：
        ```bash
        # 一次配置持久化（保存到 ~/.tekon/hub/hub.sqlite）
@@ -1354,7 +1354,7 @@ WantedBy=default.target
        tekon im send-test --chat <oc_xxx|ou_xxx> [--profile <name>] [--message <内容>]
        ```
      - **配置优先级与安全边界**：Profile 生效顺序为 `CLI 参数（--lark <name> / --profile） > 环境变量 TEKON_LARK_PROFILE > Hub 持久化配置（tekon im config / Web） > lark-cli 默认 Profile`；若持久化配置损坏，系统严格 fail-closed 禁止自动连接且绝不静默降级至宿主机默认机器人，仅允许本机 Owner 在 Web 点击「重置为默认配置」或执行 `tekon im config --profile ""` 显式修复。
-     - 通过白名单将飞书 Open ID 绑定到最小权限 `issued-token`（禁止直接绑定 Owner 会话）；`send-test` 与出站推送会自动识别目标前缀（`ou_` 走 `--user-id`，`oc_` 走 `--chat-id`）；支持指令 `/list`、`/status [runId]`、`/run <模板> <需求>`、`/pause <runId>`、`/resume <runId>`、`/approve <runId> v<N>`、`/approve-plan <runId> v<N>`、`/steer <runId> <约束>` 及飞书 Card 2.0 按钮回调；**高危动作（创建 PR / push / merge / 逃生舱）在 IM 端硬拒绝**，卡片仅提供跳转强认证 Web/PWA 的安全深链。
+     - 通过白名单将飞书 Open ID 绑定到最小权限 `issued-token`（禁止直接绑定 Owner 会话）；`send-test` 与出站推送会自动识别目标前缀（`ou_` 走 `--user-id`，`oc_` 走 `--chat-id`）；支持指令 `/list`、`/status [runId]`、`/run --project <项目ID> --template <模板ID> <需求>`、`/pause <runId>`、`/resume <runId>`、`/approve <runId> v<N>`、`/answer <runId> [问题ID] <答复>`、`/steer <runId> <约束>` 及飞书 Card 2.0 按钮回调；**高危动作（创建 PR / push / merge / 逃生舱）在 IM 端硬拒绝**，卡片仅提供跳转强认证 Web/PWA 的安全深链。
 
 ### 13.10 M2 跨设备执行节点（`tekon worker`）与 L2 工具同步（v0.46.0）
 
@@ -1477,7 +1477,7 @@ WantedBy=default.target
      tekon orchestrator cmd ask <runId> --expected-version <n> --text "<问题>" --options "选项A,选项B" --key <k> --hub-url <url> --project <id> --token <tko_...> --json
      tekon orchestrator answer <runId> <questionId> --answer "<答复>" [--option "<选项>"] --hub-url <url> --token <ownerToken> --project <id> --json
      ```
-   - 剩余边界：常驻主控会话与三视图工作台（M4-G1）及容器模式真实 Agent 凭据注入尚未开放，详见[现行产品范围](../product/tekon-current-product-scope.md#尚未开放与独立工作项)。
+   - 剩余边界：容器模式真实 Agent 凭据注入尚未开放，详见[现行产品范围](../product/tekon-current-product-scope.md#尚未开放与独立工作项)。
 
 ### 13.13 M4-G3 事件驱动主控重规划与单调风险包络（v0.52.0 候选）
 
@@ -1490,3 +1490,15 @@ WantedBy=default.target
 5. **核实远端退出与预算**。结算未完成时等待系统继续处理。若无法证明旧进程退出，先在原设备核查，确认退出后再重调度。此时提问卡片与 `worker_attention` 可同时存在。自动操作因余额不足被拒绝时查看提问卡片，已触发 `budget_exceeded` 时按预算通知核对用量并由人工调整后恢复。
 
 主控不能批准人工检查点、跨信任域派发、合并冲突或扩大的风险包络，也不能执行 push、创建 PR 或放宽预算。测试范围和待复验项见 [v0.52.0 验收记录](../reviews/2027-01-01-v0.52.0-m4-g3-acceptance.md)。
+
+### 13.14 在主控台和飞书中接续任务
+
+**发目标。** 在主控台发送「核对 README 和命令帮助是否一致」。主控会生成动态蓝图。在等待确认时，用「重新规划：先检查安装步骤」调整计划。核对新版本、执行器和写入范围后，在 Web 或 PWA 人工确认。风险范围扩大时请 Owner 审阅。普通文本不会启动待确认的计划。
+
+**跟进与答复。** 主控台的预算条显示用量和已设上限。输入「进度」「预算」「节点状态」查看实时信息。运行中可发送补充要求，或输入「暂停」。只有人工暂停可以直接「恢复」。有一个开放问题时可输入「答复：使用中文」，多题在提问卡片中逐项回答。答复最长 4000 字，版本冲突时刷新再核对。任务通过后用「追问：还有哪些限制」继续讨论，普通新目标会创建新任务。中途另开任务可用「新建任务：检查安装脚本」。
+
+**从飞书接续。** 在「设置 → 远程与 IM」将 Open ID 绑定到指定项目的受限人类令牌，群聊需绑定聊天 ID 并 @机器人。多项目先发送 `/run --project <项目ID> <目标>`。后续直接问进度或用 `/answer <runId> <问题ID> <答复>`。只读用户可查询，启动任务和答复需要操作权限。蓝图卡片只提供人工入口，旧版 `/approve-plan` 同样被拒。带版本的 `/approve` 仅供有审批权限的人确认常规检查点。
+
+**处置节点。** 切到「节点状态」核对登录、负载与能力。展开远端节点可查脱敏进度、排空或恢复接单。任务未分配或原设备已吊销时，在「未归属任务」中处理。审批前核对所属项目和目标信任域。中断任务先检查原进程是否退出，再选择符合策略的设备改派。无法证明退出时请 Worker 机主检查本地现场。可用的半成品可拉回独立 WIP 分支。
+
+**审阅交付。** 从完成卡片或「交付审阅」选择目标任务，检查变更、Gate、就绪状态和审计链。可在代码行上批注并打回，再回主控台跟踪返工。准备 PR 材料不会创建 PR。创建 PR、调整预算和批准跨信任域执行需要 Owner 或有审批权限的设备完成 Passkey 认证。若发送后未收到回复，先检查任务列表，避免重复提交。

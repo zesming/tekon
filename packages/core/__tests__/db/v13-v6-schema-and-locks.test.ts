@@ -438,7 +438,7 @@ describe('Slice 2: DB locks, SQL classification, strict JSON, Project v13 & Hub 
       const dir = makeTempDir();
       const hubPath = join(dir, 'hub.sqlite');
       const hubDb = openHubDatabase({ dbPath: hubPath });
-      expect(HUB_SCHEMA_VERSION).toBe(7);
+      expect(HUB_SCHEMA_VERSION).toBe(8);
 
       // NULL idempotency_key insert blocked by trg_outbox_no_null_key_insert
       expect(() =>
@@ -553,7 +553,7 @@ describe('Slice 2: DB locks, SQL classification, strict JSON, Project v13 & Hub 
             `INSERT INTO hub_audit_events (id, stream_id, type, payload, hash, created_at) VALUES ('a1', 'hub', 'test', '{}', 'h1', '2026-12-31T00:00:00.000Z')`,
           )
           .run(),
-      ).toThrow(/tekon_hub_writer_protocol_version|HUB_SCHEMA_V7_WRITER_REQUIRED/);
+      ).toThrow(/tekon_hub_writer_protocol_version|HUB_SCHEMA_V8_WRITER_REQUIRED/);
       rawHub.close();
     });
 
@@ -662,10 +662,10 @@ describe('Slice 2: DB locks, SQL classification, strict JSON, Project v13 & Hub 
         ]),
       );
 
-      // Forward-version guard (v8)
+      // Forward-version guard (v9)
       hubDb
         .prepare(
-          `INSERT INTO hub_schema_migrations (version, applied_at) VALUES (8, '2026-12-31T00:00:00.000Z')`,
+          `INSERT INTO hub_schema_migrations (version, applied_at) VALUES (9, '2026-12-31T00:00:00.000Z')`,
         )
         .run();
       expect(() => migrateHubDatabase(hubDb)).toThrow(/SCHEMA_TOO_NEW_DOWNGRADE_FORBIDDEN/);

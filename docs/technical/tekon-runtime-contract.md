@@ -1,6 +1,6 @@
 # Tekon 运行时与 Harness 集成合同
 
-2027-01-01 · 适用 `v0.52.0`（当前版本以根 `package.json` 为准）· 状态：现行维护合同（§13 中 G0/G4/G2 已验收，G3 为实现候选且待复验，G1 为演进规划）；验证结果见[正式审阅入口](../reviews/current.md) · [文档总索引](../README.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)
+2027-01-01 · 适用 `v0.53.0`（当前版本以根 `package.json` 为准）· 状态：现行维护合同（§13 中 G0/G4/G2 已验收，G3、G1 已实现且待复验）；验证结果见[正式审阅入口](../reviews/current.md) · [文档总索引](../README.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)
 
 本文归并已落地的计划受理、Session/Job、运行控制和 Provider 边界。产品范围见[产品说明](../product/tekon-current-product-scope.md)，操作见[手册](../manual/tekon-user-manual.md)。规范描述预期不变式，不以本文代替发布验收。
 
@@ -178,9 +178,9 @@ DSH 要求 Node `^22.19.0 || >=24.0.0`，Tekon 主合同为 `^20.19.0 || >=22.12
 5. **Run 级硬熔断（Project Schema v12 / Hub Schema v5）**：每个 Run 按 token、估算费用（USD）、attempt 次数、改派次数与并行扇出数实施硬上限，覆盖本地节点、容灾链、返工循环及远端 Worker Outbox 核算。触顶自动将 Run 转入 `paused`（`pause_reason = 'budget_exceeded'`）并通知人工，永不自动放宽，仅人工显式提高预算或授权后恢复。
 6. **强容器模式与现行限制**：`sandboxMode: container` 在没有可用运行时时拒绝执行，不降级到宿主进程；容器挂载严格屏蔽宿主敏感目录与 `~/.tekon`，仅放行精确单任务代码叶子目录 `tekon-wexec-.../workspace`。默认 `--network=none`；`allowContainerNetwork: true` 时 Docker/Podman 使用 `bridge`、Apple container 使用 `default`，即不受限出网，不是端点白名单。容器内不注入任何模型凭据并拦截 `OPENAI_`、`ANTHROPIC_`、`GEMINI_`、`GOOGLE_`、`GH_` 等前缀的环境变量，因此当前只适合不调用模型 API 的执行器。宿主进程模式下，Agent 子进程与 Worker 同一用户，可以读取该用户的 `gh` 登录态（`~/.config/gh`），Tekon 不能阻止其自行推送。
 
-## 13. 双层主控与 Worker 协同合同（G0 / G4 / G2 已验收，G3 实现候选，G1 规划中）
+## 13. 双层主控与 Worker 协同合同（G0 / G4 / G2 已验收，G3、G1 实现候选）
 
-本节记录双层主控协同架构合同：其中 `G0`（v0.49.0）、`G4`（v0.50.0）、`G2`（v0.51.0）与 `G3`（v0.52.0，事件驱动单 Owner 唤醒与单调风险包络重规划）实现候选已完成；`G1`（常驻主控薄会话与三视图工作台）为后续演进规划，产品方案与分期见 [ADE 产品蓝图 §9](../product/tekon-ade-product-blueprint.md)。
+本节记录双层主控协同架构合同：其中 `G0`（v0.49.0）、`G4`（v0.50.0）、`G2`（v0.51.0）与 `G3`（v0.52.0，事件驱动单 Owner 唤醒与单调风险包络重规划）实现候选已完成；`G1`（常驻主控薄会话与三视图工作台）于 v0.53.0 接入，产品方案与分期见 [ADE 产品蓝图 §9](../product/tekon-ade-product-blueprint.md)。
 
 ### 13.1 主控命令契约
 
@@ -237,3 +237,15 @@ DSH 要求 Node `^22.19.0 || >=24.0.0`，Tekon 主合同为 `^20.19.0 || >=22.12
 | `RUN_BUDGET_EXCEEDED` | 未熔断的准入拒绝转人工提问。已经或刚刚触发硬熔断的 Run 保持 `budget_exceeded`，由预算通知处理。 |
 
 同一 Hub 进程内以项目和 Run 为单位串行评估。域事件可合并，挂载时补扫失败和中断节点。该机制不提供跨进程选主或全域事件重放。
+
+### 13.8 常驻主控会话与人类授权
+
+Hub Schema v8 在 `hub.sqlite` 中新增 `hub_orchestrator_sessions` 和 `hub_orchestrator_turns`。迁移清除旧写入触发器，写者协议最低为 8。项目库保持 v14。序号在即时事务中按会话分配，标题脱敏后限 120 字，轮次限 8192 字，元数据仅留安全摘要。对话历史不参与裁决，每次从项目和可见 Worker 重新投影进度、预算、蓝图、开放提问和在线数。
+
+`orchestratorSession.list/get` 需 read，`create/attachRun/sendMessage` 需 operate。请求的项目标识必须一致。Web 和 PWA 按项目与人类主体隔离，IM 按项目、渠道和聊天复用，每条消息重新验证绑定，轮次记录真实发言主体。Worker 和机器主控不得使用人类会话，原有 8 条机器命令不变。
+
+状态查询先于隐式答复。明确答复携带人类主体和决策版本，多题先消歧。只有人工暂停可从会话恢复。重新规划先进入规划中，生成后再等人工确认。领域调用不跨库持有会话事务，失败写入脱敏提示。回复丢失时先从任务列表核对结果，客户端不自动重发。
+
+主控会话和 IM 均不能确认蓝图。IM 仅允许具备 approve 权限的人显式提交常规检查点版本。风险扩大蓝图由 Owner 确认。创建 PR、调整预算、跨信任域批准要求 Owner 或具有 approve 权限的设备完成绑定项目、动作和 Run 或 Job 的一次性 Passkey 认证。受控动作和拒绝进入 Hub 审计链。交付预检只读，准备材料需 operate。
+
+飞书仅绑定受限的人类令牌。只读查询不写会话或轮次。待答问题进入收件箱、推送和飞书卡片。深链保留项目、Run 和 `view`，完成指向 delivery，Worker 处置指向 nodes，其他状态指向 console。深链本身不授予权限。

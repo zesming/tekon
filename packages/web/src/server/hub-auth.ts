@@ -417,6 +417,13 @@ export function isRequestPrincipalStillActive(
 }
 
 const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
+  // M4-G1: conversational sessions are human-facing project resources.
+  'orchestratorSession.list': { requiredScope: 'read', requiresProject: true },
+  'orchestratorSession.get': { requiredScope: 'read', requiresProject: true },
+  'orchestratorSession.create': { requiredScope: 'operate', requiresProject: true },
+  'orchestratorSession.attachRun': { requiredScope: 'operate', requiresProject: true },
+  'orchestratorSession.sendMessage': { requiredScope: 'operate', requiresProject: true },
+
   // Hub management
   'hub.listProjects': { requiredScope: 'read', requiresProject: false },
   'hub.addProject': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
@@ -448,6 +455,8 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   'escape.open': { requiredScope: 'operate', ownerSessionOnly: true, requiresProject: true },
   'escape.links': { requiredScope: 'read', requiresProject: true },
   'delivery.createPr': { requiredScope: 'approve', ownerSessionOnly: true, requiresProject: true },
+  'delivery.dryRun': { requiredScope: 'read', requiresProject: true },
+  'delivery.prepare': { requiredScope: 'operate', requiresProject: true },
 
   // Diff review
   'diff.summary': { requiredScope: 'read', requiresProject: true },
@@ -463,7 +472,7 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   // Approval checkpoints & human answers
   'task.approveCheckpoint': { requiredScope: 'approve', requiresProject: true },
   'task.confirmBlueprint': { requiredScope: 'approve', requiresProject: true },
-  'task.updateBudget': { requiredScope: 'approve', requiresProject: true },
+  'task.updateBudget': { requiredScope: 'approve', ownerSessionOnly: true, requiresProject: true },
   'task.resolveMergeConflict': { requiredScope: 'operate', requiresProject: true },
   'task.steer': { requiredScope: 'operate', requiresProject: true },
   'task.answerQuestion': { requiredScope: 'operate', requiresProject: true },
@@ -509,7 +518,11 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   'worker.pullWip': { requiredScope: 'operate', requiresProject: false },
   'worker.resumeJob': { requiredScope: 'operate', requiresProject: false },
   'worker.sweepLeases': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
-  'worker.approveCrossBoundary': { requiredScope: 'approve', requiresProject: false },
+  'worker.approveCrossBoundary': {
+    requiredScope: 'approve',
+    ownerSessionOnly: true,
+    requiresProject: true,
+  },
   'worker.acknowledgeAttemptExit': { requiredScope: 'operate', requiresProject: false },
   'worker.acknowledgeLegacyAttempt': { requiredScope: 'operate', requiresProject: false },
   'worker.acknowledgeAccountingException': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: false },
@@ -543,6 +556,12 @@ const PROCEDURE_POLICY_OVERRIDES: Record<string, ProcedureAuthPolicy> = {
   'retention.plan': { requiredScope: 'read', requiresProject: true },
   'retention.apply': { requiredScope: 'admin', ownerSessionOnly: true, requiresProject: true },
 };
+
+const STEP_UP_APPROVABLE_PROCEDURES = new Set([
+  'delivery.createPr',
+  'task.updateBudget',
+  'worker.approveCrossBoundary',
+]);
 
 export function resolveProcedurePolicy(path: string): ProcedureAuthPolicy {
   if (PROCEDURE_POLICY_OVERRIDES[path]) {
@@ -617,8 +636,9 @@ export function authorizePrincipalForProcedure(input: {
   const policy = resolveProcedurePolicy(input.path);
   const isLegacySingleRepo = input.principal.id.startsWith('prn_legacy_');
 
-  // MF-01 + M1b Red Line #5: Hub-global owner-only actions require true Hub Global Admin;
-  // project-scoped high-risk actions (`delivery.createPr`) allow paired devices ONLY with verified Passkey step-up!
+  // Hub-global owner-only actions require true Hub Global Admin. Project-scoped high-risk actions
+  // allow non-owner paired devices only with Passkey step-up bound to the authorized project and
+  // the action's run or worker job.
   if (policy.ownerSessionOnly) {
     if (!policy.requiresProject) {
       if (isLegacySingleRepo || !isHubGlobalAdmin(input.principal)) {
@@ -628,11 +648,12 @@ export function authorizePrincipalForProcedure(input: {
         );
       }
     } else if (!isOwnerPrincipal(input.principal)) {
-      const allowsStepUp = input.path === 'delivery.createPr' && input.hasValidStepUp === true;
+      const allowsStepUp =
+        STEP_UP_APPROVABLE_PROCEDURES.has(input.path) && input.hasValidStepUp === true;
       if (!allowsStepUp) {
         throw new ApiError(
           'FORBIDDEN',
-          input.path === 'delivery.createPr'
+          STEP_UP_APPROVABLE_PROCEDURES.has(input.path)
             ? `STEP_UP_REQUIRED: 操作 '${input.path}' 需要本机 Owner 会话或通过 Passkey 二次强认证。`
             : `OWNER_SESSION_REQUIRED: 操作 '${input.path}' 仅允许本机 Owner 会话执行。`,
         );

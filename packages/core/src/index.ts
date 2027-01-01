@@ -113,6 +113,7 @@ export * from './hub/principal-store.js';
 export * from './hub/hub-settings.js';
 export * from './hub/device-pairing.js';
 export * from './hub/risk-policy.js';
+export * from './hub/orchestrator-session.js';
 export * from './hub/web-push.js';
 export * from './hub/e2e-relay.js';
 export * from './im/im-bindings.js';

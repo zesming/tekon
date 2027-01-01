@@ -641,7 +641,153 @@ export const nodeContextPackageSchema = z.object({
   mountedArchives: z.array(contextArchiveEntrySchema),
 });
 
+const sessionKey = z.string().trim().min(1);
+const sessionScope = {
+  projectId: sessionKey.optional(),
+  runId: sessionKey.optional(),
+};
+const sessionStatus = z.enum(['active', 'archived']);
+const sessionView = z.object({
+  id: sessionKey,
+  projectId: sessionKey,
+  ownerPrincipalId: sessionKey,
+  activeRunId: z.string().nullable(),
+  surface: z.string(),
+  title: z.string(),
+  status: sessionStatus,
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+const turnView = z.object({
+  id: sessionKey,
+  sessionId: sessionKey,
+  seq: z.number().int(),
+  role: z.enum(['user', 'orchestrator', 'system']),
+  surface: z.string(),
+  actorPrincipalId: z.string().nullable(),
+  linkedRunId: z.string().nullable(),
+  intentKind: z.string().nullable(),
+  content: z.string(),
+  createdAt: z.string(),
+  metadata: z.object({
+    webDeepLink: z.string().optional(),
+    deniedCode: z.string().optional(),
+    targetView: z.string().optional(),
+    questionId: z.string().optional(),
+    errorCode: z.string().optional(),
+  }),
+});
+const liveRunView = z.object({
+  runId: z.string(),
+  title: z.string(),
+  status: z.string(),
+  pauseReason: z.string().nullable(),
+  decisionVersion: z.number(),
+  currentNodeName: z.string().nullable(),
+  completedNodes: z.number(),
+  totalNodes: z.number(),
+  blueprintStatus: z.string().nullable(),
+  blueprintEnvelopeViolationsCount: z.number(),
+  openQuestions: z.array(
+    runQuestionViewSchema.pick({
+      id: true,
+      questionText: true,
+      options: true,
+      expiresAt: true,
+    }),
+  ),
+  budgetSummary: z
+    .object({
+      usedTokens: z.number(),
+      maxTokens: z.number().optional(),
+      usedCostUsd: z.number(),
+      maxCostUsd: z.number().optional(),
+    })
+    .optional(),
+});
+const sessionSnapshot = z.object({
+  session: sessionView.nullable(),
+  turns: z.array(turnView),
+  totalTurns: z.number(),
+  truncated: z.boolean(),
+  liveContext: z.object({
+    projectId: sessionKey,
+    activeRun: liveRunView.nullable(),
+    workers: z.object({
+      online: z.number(),
+      offline: z.number(),
+      drained: z.number(),
+      unauthenticated: z.number(),
+    }),
+  }),
+});
+export const sessionMessageInput = z
+  .object({
+    ...sessionScope,
+    sessionId: sessionKey.optional(),
+    text: z.string().trim().min(1).max(8192),
+    templateId: sessionKey.optional(),
+    mode: z.enum(['auto', 'new_task', 'follow_up']).optional(),
+    replyToQuestionId: sessionKey.optional(),
+    expectedDecisionVersion: z.number().int().nonnegative().optional(),
+  })
+  .strict();
+
 export const workbenchProcedureSpecs = {
+  'orchestratorSession.list': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        ...sessionScope,
+        status: sessionStatus.optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      })
+      .strict(),
+    output: z.object({ sessions: z.array(sessionView) }),
+  },
+  'orchestratorSession.get': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        ...sessionScope,
+        sessionId: sessionKey.optional(),
+        turnLimit: z.number().int().min(1).max(200).optional(),
+      })
+      .strict(),
+    output: sessionSnapshot,
+  },
+  'orchestratorSession.create': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        ...sessionScope,
+        title: z.string().trim().max(120).optional(),
+        reuseActive: z.boolean().optional(),
+      })
+      .strict(),
+    output: sessionSnapshot.extend({ session: sessionView }),
+  },
+  'orchestratorSession.attachRun': {
+    auth: 'session' as const,
+    input: z
+      .object({ ...sessionScope, sessionId: sessionKey, runId: sessionKey })
+      .strict(),
+    output: sessionSnapshot.extend({ session: sessionView }),
+  },
+  'orchestratorSession.sendMessage': {
+    auth: 'session' as const,
+    input: sessionMessageInput,
+    output: z.object({
+      session: sessionView,
+      userTurn: turnView,
+      assistantTurn: turnView,
+      intentKind: z.string(),
+      deniedCode: z.string().optional(),
+      webDeepLink: z.string().optional(),
+      linkedTask: liveRunView.nullable(),
+    }),
+  },
+
   // ── Agents & Local Discovery (auth: 'session') ──
   'agent.list': {
     auth: 'session' as const,
@@ -1873,6 +2019,7 @@ export const workbenchProcedureSpecs = {
       targetOs: z.string().min(1).optional(),
       driver: z.string().min(1).optional(),
       preferredLabels: z.array(z.string().min(1)).optional(),
+      requiredLabels: z.array(z.string().min(1)).optional(),
       requiresWrite: z.boolean().optional(),
       writebackRequired: z.boolean().optional(),
       noProgressTimeoutMs: z.number().int().min(0).max(86_400_000).optional(),
