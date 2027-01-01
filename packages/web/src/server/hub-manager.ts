@@ -62,8 +62,11 @@ import {
   extractWorkerJobUsageForOutbox,
   findDeviceByPrincipalId,
   findEngineWorkerJobByDispatchKey,
+  buildOrchestratorStatusProjection,
   flushPendingWorkerBudgetOutbox,
   flushOrchestratorPostCommitOutbox,
+  OrchestratorWakeupCoordinator,
+  type WakeupDecisionOutcome,
   freezeQueuedWorkerJobsForRun,
   getHubProject,
   getHubProjectByPath,
@@ -239,6 +242,11 @@ export interface HubManager {
   /** Returns an already-mounted ApiCaller without mounting or starting any project runtime. */
   getMountedProjectApi(projectId?: string): ApiCaller | null;
   sweepOrchestratorQuestionsAndOutboxStep(): Promise<void>;
+  triggerOrchestratorWakeup(
+    projectId: string,
+    runId: string,
+    reason?: string,
+  ): Promise<WakeupDecisionOutcome>;
   getProjectFingerprint(projectId: string): string | null;
   isProjectStillValid(projectId: string, expectedFingerprint: string | null): boolean;
   registerSseStream(principalId: string, response: ServerResponse): () => void;
@@ -2402,6 +2410,151 @@ export async function createHubManager(
     });
   };
 
+  const orchestratorWakeup = new OrchestratorWakeupCoordinator({
+    resolveAuthorizedPrincipal(projectId) {
+      const settings = getHubSettings(hubDb);
+      if (!settings.autoOrchestratorEnabled) {
+        return { enabled: false, principal: null };
+      }
+      const pid = settings.autoOrchestratorPrincipalId?.trim() || null;
+      if (!pid || !isPrincipalActive(hubDb, pid)) {
+        return { enabled: true, principal: null };
+      }
+      const candidates = listHubPrincipals(hubDb, {
+        kind: 'orchestrator',
+        includeRevoked: false,
+      });
+      const principal = candidates.find((p) => p.id === pid) ?? null;
+      if (!principal || !canAccessProject(principal, projectId)) {
+        return { enabled: true, principal: null };
+      }
+      return { enabled: true, principal };
+    },
+    async queryRunProjection({ projectId, runId }) {
+      const api = projectApis.get(projectId);
+      if (!api || api.db.isClosed()) return null;
+      const repoPath = projectRootsById.get(projectId) ?? defaultRoot;
+      try {
+        return buildOrchestratorStatusProjection({
+          projDb: api.db,
+          hubDb,
+          projectId,
+          repoPath,
+          runId,
+        });
+      } catch {
+        return null;
+      }
+    },
+    getLastFailedWorkerId(projectId, runId, nodeId) {
+      const api = projectApis.get(projectId);
+      if (!api || api.db.isClosed()) return null;
+      try {
+        const row = api.db
+          .prepare(
+            `select worker_id from execution_attempts
+             where run_id = ? and node_id = ? and worker_id is not null
+             order by started_at desc, rowid desc limit 1`,
+          )
+          .get(runId, nodeId) as { worker_id: string | null } | undefined;
+        return row?.worker_id ?? null;
+      } catch {
+        return null;
+      }
+    },
+    async reassignNode(req) {
+      const api = projectApis.get(req.projectId);
+      if (!api || api.db.isClosed()) throw new Error('PROJECT_NOT_MOUNTED');
+      return api.workbenchRuntime.orchestratorReassignNode(
+        {
+          principal: req.principal,
+          projectId: req.projectId,
+          surface: 'hub-wakeup',
+          hubDb,
+          userHome,
+          systemActor: createOwnerLocalPrincipal(),
+        },
+        {
+          runId: req.runId,
+          nodeId: req.nodeId,
+          idempotencyKey: req.idempotencyKey,
+          expectedDecisionVersion: req.expectedDecisionVersion,
+          expectedAttemptGeneration: req.expectedAttemptGeneration,
+          placement: req.overridePlacement,
+          reason: req.reason,
+        },
+      );
+    },
+    async retryNode(req) {
+      const api = projectApis.get(req.projectId);
+      if (!api || api.db.isClosed()) throw new Error('PROJECT_NOT_MOUNTED');
+      return api.workbenchRuntime.orchestratorRetryNode(
+        {
+          principal: req.principal,
+          projectId: req.projectId,
+          surface: 'hub-wakeup',
+          hubDb,
+          userHome,
+          systemActor: createOwnerLocalPrincipal(),
+        },
+        {
+          runId: req.runId,
+          nodeId: req.nodeId,
+          idempotencyKey: req.idempotencyKey,
+          expectedDecisionVersion: req.expectedDecisionVersion,
+          expectedAttemptGeneration: req.expectedAttemptGeneration,
+          reason: req.reason,
+        },
+      );
+    },
+    async askHuman(req) {
+      const api = projectApis.get(req.projectId);
+      if (!api || api.db.isClosed()) throw new Error('PROJECT_NOT_MOUNTED');
+      return api.workbenchRuntime.orchestratorAskHuman(
+        {
+          principal: req.principal,
+          projectId: req.projectId,
+          surface: 'hub-wakeup',
+          hubDb,
+          userHome,
+          systemActor: createOwnerLocalPrincipal(),
+        },
+        {
+          runId: req.runId,
+          nodeId: req.nodeId,
+          idempotencyKey: req.idempotencyKey,
+          expectedDecisionVersion: req.expectedDecisionVersion,
+          questionText: req.questionText,
+          options: req.options,
+        },
+      );
+    },
+  });
+
+  function sweepUnhandledWakeupsForProject(projectId: string, api: ApiCaller): void {
+    if (hubClosed || api.db.isClosed()) return;
+    if (!getHubSettings(hubDb).autoOrchestratorEnabled) return;
+    try {
+      const rows = api.db
+        .prepare(
+          `select distinct run_id from nodes
+           where status in ('failed', 'interrupted')
+              or (status in ('paused', 'blocked') and pause_reason = 'worker_attention')
+           limit 50`,
+        )
+        .all() as Array<{ run_id: string }>;
+      for (const r of rows) {
+        orchestratorWakeup.notify({
+          projectId,
+          runId: r.run_id,
+          reason: 'startup_compensation_sweep',
+        });
+      }
+    } catch {
+      // ignore startup compensation query errors
+    }
+  }
+
   let hubClosed = false;
   let workerLeaseSweepInFlight = false;
   const workerLeaseSweeper = setInterval(() => {
@@ -2430,6 +2583,11 @@ export async function createHubManager(
                 if (!seenRuns.has(k)) {
                   seenRuns.add(k);
                   await notifyRunWorkerJobEventInternal(j.projectId, j.runId);
+                  orchestratorWakeup.notify({
+                    projectId: j.projectId,
+                    runId: j.runId,
+                    reason: 'worker_lease_expired',
+                  });
                 }
               }
             }
@@ -3005,11 +3163,30 @@ export async function createHubManager(
                 return;
               }
               void notifyTaskLifecycle(projectId, projName, runId, ev.type);
+              // M4-G3: Event-driven orchestrator wakeup on node/run failure or worker_attention (zero polling)
+              const evStatus = typeof (payload as { status?: unknown })?.status === 'string'
+                ? (payload as { status: string }).status
+                : '';
+              const evPause = typeof payload?.pauseReason === 'string' ? payload.pauseReason : '';
+              if (
+                (ev.type === 'node/status' || ev.type === 'workflow/status') &&
+                (evStatus === 'failed' ||
+                  evStatus === 'interrupted' ||
+                  evPause === 'worker_attention')
+              ) {
+                orchestratorWakeup.notify({
+                  projectId,
+                  runId,
+                  reason: `${ev.type}:${evStatus || evPause}`,
+                });
+              }
             }
           }
         });
         busUnsubs.push(unsub);
       }
+      // M4-G3: One-shot startup compensation sweep for unhandled failed/worker_attention runs (at-least-once)
+      sweepUnhandledWakeupsForProject(projectId, caller);
       return caller;
     })();
 
@@ -3148,6 +3325,13 @@ export async function createHubManager(
     },
     async sweepOrchestratorQuestionsAndOutboxStep(): Promise<void> {
       await sweepOrchestratorQuestionsAndOutboxStepInternal();
+    },
+    async triggerOrchestratorWakeup(
+      projectId: string,
+      runId: string,
+      reason = 'manual_trigger',
+    ): Promise<WakeupDecisionOutcome> {
+      return orchestratorWakeup.evaluateNow({ projectId, runId, reason });
     },
 
     getProjectFingerprint(projectId: string): string | null {
@@ -3292,6 +3476,35 @@ export async function createHubManager(
             }
             case 'hub.updateSettings': {
               const patch = { ...(inp as Record<string, unknown>) };
+              // M4-G3: Explicit Owner authorization binding for event-driven auto-orchestrator
+              const curSettings = getHubSettings(hubDb);
+              const effectiveAutoEnabled =
+                typeof patch.autoOrchestratorEnabled === 'boolean'
+                  ? patch.autoOrchestratorEnabled
+                  : Boolean(curSettings.autoOrchestratorEnabled);
+              const effectiveAutoPid =
+                'autoOrchestratorPrincipalId' in patch
+                  ? typeof patch.autoOrchestratorPrincipalId === 'string' &&
+                    patch.autoOrchestratorPrincipalId.trim()
+                    ? patch.autoOrchestratorPrincipalId.trim()
+                    : null
+                  : (curSettings.autoOrchestratorPrincipalId ?? null);
+              if (effectiveAutoEnabled) {
+                if (!effectiveAutoPid || !isPrincipalActive(hubDb, effectiveAutoPid)) {
+                  throw new Error(
+                    'AUTO_ORCHESTRATOR_PRINCIPAL_REQUIRED: 开启事件驱动自动主控重规划前，必须显式绑定一个有效且未吊销的 orchestrator 主体。',
+                  );
+                }
+                const validOrch = listHubPrincipals(hubDb, {
+                  kind: 'orchestrator',
+                  includeRevoked: false,
+                }).find((p) => p.id === effectiveAutoPid);
+                if (!validOrch) {
+                  throw new Error(
+                    `AUTO_ORCHESTRATOR_PRINCIPAL_INVALID: 主体 '${effectiveAutoPid}' 不是有效的 orchestrator 主体。`,
+                  );
+                }
+              }
               const hasLarkProfile = 'larkProfile' in patch;
               const hasLarkFields = hasLarkProfile || 'larkAutoStart' in patch;
               if (hasLarkProfile && patch.larkProfile === null) {
@@ -5409,6 +5622,22 @@ export async function createHubManager(
                   ...swept.interruptedJobIds,
                   ...swept.noProgressJobIds,
                 ]);
+                const seenSweepRuns = new Set<string>();
+                for (const jid of [...swept.interruptedJobIds, ...swept.noProgressJobIds]) {
+                  const j = getWorkerJob(hubDb, jid);
+                  if (j && j.managedBy === 'engine') {
+                    const k = `${j.projectId}:${j.runId}`;
+                    if (!seenSweepRuns.has(k)) {
+                      seenSweepRuns.add(k);
+                      await notifyRunWorkerJobEventInternal(j.projectId, j.runId);
+                      orchestratorWakeup.notify({
+                        projectId: j.projectId,
+                        runId: j.runId,
+                        reason: 'worker_lease_expired',
+                      });
+                    }
+                  }
+                }
               }
               return swept;
             }

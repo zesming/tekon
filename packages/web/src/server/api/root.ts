@@ -474,6 +474,7 @@ export async function createApiCaller(
     bus,
     db,
     writeQueue,
+    workbenchRuntime,
     projectRoot: projectContext.projectRoot,
     async notifyWorkerJobEvent(runId: string) {
       await workbenchRuntime.notifyWorkerJobEvent(runId);

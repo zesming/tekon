@@ -16,6 +16,7 @@ import type {
   SubprocessRegistry,
   TekonDatabase,
   TekonRepositories,
+  WorkbenchRuntime,
   WriteQueue,
   WorkReviewSurface,
   RunPlan,
@@ -629,6 +630,7 @@ export interface ApiCaller {
   bus: SessionEventBus;
   db: TekonDatabase;
   writeQueue?: WriteQueue;
+  workbenchRuntime: WorkbenchRuntime;
   projectRoot: string;
   notifyWorkerJobEvent?(runId: string): Promise<void>;
   reconcileRemoteWorkerJobs?(runId: string): Promise<void>;

@@ -140,6 +140,8 @@ export * from './workflow/orchestrator-failure-policy.js';
 export * from './workflow/untrusted-data.js';
 export * from './workflow/orchestrator-commands.js';
 export * from './workflow/orchestrator-runtime-ops.js';
+export * from './workflow/risk-envelope.js';
+export * from './workflow/orchestrator-wakeup.js';
 export * from './workflow/agent-binding.js';
 export * from './workflow/failover-executor.js';
 export * from './workflow/merge-coordinator.js';

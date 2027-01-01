@@ -568,6 +568,15 @@ export const taskDetailViewSchema = z.object({
   runAttentionMessage: z.string().nullable().optional(),
   blueprintOriginPrincipalId: z.string().nullable().optional(),
   blueprintOriginSource: z.string().nullable().optional(),
+  blueprintEnvelopeViolations: z
+    .array(
+      z.object({
+        code: z.string(),
+        nodeId: z.string().optional(),
+        message: z.string(),
+      }),
+    )
+    .optional(),
   blueprint: z
     .object({
       summary: z.string().optional(),
@@ -1159,6 +1168,8 @@ export const workbenchProcedureSpecs = {
         maxDriverConcurrency: z.number().int().min(1).max(8).optional(),
         larkProfile: z.string().max(64).nullable().optional(),
         larkAutoStart: z.boolean().optional(),
+        autoOrchestratorEnabled: z.boolean().optional(),
+        autoOrchestratorPrincipalId: z.string().max(128).nullable().optional(),
       })
       .strict(),
     output: z.object({ settings: z.record(z.string(), z.unknown()) }),

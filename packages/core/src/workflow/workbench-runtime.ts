@@ -50,6 +50,12 @@ import {
 } from '../runtime/provider-diagnostics.js';
 import { classifyLocalFailureDiagnosticCode } from './orchestrator-failure-policy.js';
 import {
+  isPersistedNodeProtected,
+  toLogicalBlueprintNodeId,
+  type EnvelopeNodeSpec,
+  type RiskEnvelopeViolation,
+} from './risk-envelope.js';
+import {
   executeAnswerRunQuestion,
   executeOrchestratorAskHuman,
   executeOrchestratorCancelRun,
@@ -414,7 +420,8 @@ export interface BlueprintVersionRecord {
     | 'replan'
     | 'confirmed'
     | 'orchestrator_propose'
-    | 'orchestrator_revise';
+    | 'orchestrator_revise'
+    | 'orchestrator_auto_revise';
   blueprint: DynamicBlueprint;
   summary: string | null;
   note: string | null;
@@ -504,6 +511,7 @@ export interface TaskDetailView {
   blueprintStatus: BlueprintStatus | null;
   blueprintOriginPrincipalId?: string | null;
   blueprintOriginSource?: string | null;
+  blueprintEnvelopeViolations?: RiskEnvelopeViolation[];
   blueprint: DynamicBlueprint | null;
   questions?: RunQuestionView[];
   currentNodeId: string | null;
@@ -2319,6 +2327,36 @@ export function createWorkbenchRuntime(
       nodes,
     );
 
+    let blueprintEnvelopeViolations: RiskEnvelopeViolation[] = [];
+    if (row.blueprint_status === 'review') {
+      const latestBpVerRow = db
+        .prepare('select version from blueprint_versions where run_id = ? order by version desc limit 1')
+        .get(runId) as { version: number } | undefined;
+      const latestReviewAudit = db
+        .prepare(
+          `select payload from audit_events
+           where run_id = ? and type = 'orchestrator.blueprint.review_required'
+           order by rowid desc limit 1`,
+        )
+        .get(runId) as { payload: string } | undefined;
+      if (latestBpVerRow && latestReviewAudit?.payload) {
+        try {
+          const parsed = JSON.parse(latestReviewAudit.payload) as {
+            blueprintVersion?: number;
+            violations?: RiskEnvelopeViolation[];
+          };
+          if (
+            parsed.blueprintVersion === latestBpVerRow.version &&
+            Array.isArray(parsed.violations)
+          ) {
+            blueprintEnvelopeViolations = parsed.violations;
+          }
+        } catch {
+          // ignore malformed audit payload
+        }
+      }
+    }
+
     return {
       runId: row.run_id,
       sessionId: getSessionIdForRun(runId),
@@ -2342,6 +2380,7 @@ export function createWorkbenchRuntime(
       blueprintStatus: row.blueprint_status,
       blueprintOriginPrincipalId: row.blueprint_origin_principal_id ?? null,
       blueprintOriginSource: row.blueprint_origin_source ?? null,
+      blueprintEnvelopeViolations,
       blueprint,
       questions: listRunQuestionsSync(db, runId, { nowIso: new Date().toISOString(), limit: 50 }).items,
       currentNodeId: row.current_node_id,
@@ -10020,6 +10059,179 @@ export function createWorkbenchRuntime(
     }
   }
 
+  function applyPreparedNodesPreservingProtectedSync(
+    runId: string,
+    phaseId: string,
+    prepared: PreparedNodeSpec[],
+    now: string,
+  ): { preservedIds: string[]; replacedIds: string[] } {
+    const existingRows = db
+      .prepare(
+        `select id, status, pause_reason, active_owner_kind, active_worker_job_id, pending_writeback_job_id
+         from nodes where run_id = ?`,
+      )
+      .all(runId) as Array<{
+      id: string;
+      status: string;
+      pause_reason: string | null;
+      active_owner_kind: string | null;
+      active_worker_job_id: string | null;
+      pending_writeback_job_id: string | null;
+    }>;
+
+    const protectedNodeIds = new Set<string>();
+    const removableNodeIds: string[] = [];
+    for (const r of existingRows) {
+      const isProt = isPersistedNodeProtected({
+        id: r.id,
+        blueprintNodeId: toLogicalBlueprintNodeId(runId, r.id),
+        status: r.status,
+        pauseReason: r.pause_reason,
+        active: Boolean(
+          r.active_owner_kind !== null ||
+            r.active_worker_job_id !== null ||
+            r.pending_writeback_job_id !== null,
+        ),
+      });
+      if (isProt) {
+        protectedNodeIds.add(r.id);
+      } else {
+        removableNodeIds.push(r.id);
+      }
+    }
+
+    if (protectedNodeIds.size === 0) {
+      insertPreparedNodesSync(runId, phaseId, prepared, now);
+      return {
+        preservedIds: [],
+        replacedIds: prepared.map((p) => p.node.id),
+      };
+    }
+
+    const deleteNodeStmt = db.prepare(`delete from nodes where run_id = ? and id = ?`);
+    for (const rid of removableNodeIds) {
+      deleteNodeStmt.run(runId, rid);
+    }
+
+    const resolvedDepsMap = new Map<string, string[]>();
+    const nodeWsMap = new Map<string, NodeWorkspace>();
+    for (let i = 0; i < prepared.length; i += 1) {
+      const { node } = prepared[i]!;
+      const deps =
+        node.dependsOn !== undefined
+          ? node.dependsOn
+          : i > 0
+            ? [prepared[i - 1]!.node.id]
+            : [];
+      resolvedDepsMap.set(node.id, deps);
+      nodeWsMap.set(node.id, node.workspace ?? (node.roleId === 'coder' ? 'worktree' : 'none'));
+    }
+    const ancestorsOf = new Map<string, Set<string>>();
+    for (const { node } of prepared) {
+      const anc = new Set<string>();
+      const q = [...(resolvedDepsMap.get(node.id) ?? [])];
+      while (q.length > 0) {
+        const cur = q.shift()!;
+        if (anc.has(cur)) continue;
+        anc.add(cur);
+        for (const p of resolvedDepsMap.get(cur) ?? []) q.push(p);
+      }
+      ancestorsOf.set(node.id, anc);
+    }
+    const writableNonMergeIds = prepared
+      .filter(({ node }) => nodeWsMap.get(node.id) === 'worktree' && !node.merge)
+      .map(({ node }) => node.id);
+    const parallelWritableSet = new Set<string>();
+    for (const a of writableNonMergeIds) {
+      for (const b of writableNonMergeIds) {
+        if (a === b) continue;
+        if (!ancestorsOf.get(a)!.has(b) && !ancestorsOf.get(b)!.has(a)) {
+          parallelWritableSet.add(a);
+          break;
+        }
+      }
+    }
+
+    const insertStmt = db.prepare(
+      `insert into nodes (
+         id, run_id, phase_id, role, status, prompt, workspace, inputs, outputs,
+         gates, dependencies, node_order, name, resolved_driver, resolved_model,
+         resolved_effort, frozen_role_json, context_mode, doc_key, expected_doc,
+         confirm_after, attempt_generation, rework_count,
+         execution_target, requires_capabilities,
+         write_scope_json, is_merge_node, override_driver, fallback_policy,
+         placement_json, is_parallel_writable, write_scope_sha256,
+         created_at, updated_at
+       ) values (
+         ?, ?, ?, ?, 'pending', ?, ?, '[]', '[]',
+         '[]', ?, ?, ?, ?, ?,
+         ?, ?, ?, ?, ?,
+         ?, 1, 0,
+         ?, ?,
+         ?, ?, ?, ?,
+         ?, ?, ?,
+         ?, ?
+       )`,
+    );
+    const updateOrderStmt = db.prepare(
+      `update nodes set node_order = ?, updated_at = ? where run_id = ? and id = ?`,
+    );
+
+    const preservedIds: string[] = [];
+    const replacedIds: string[] = [];
+    for (let i = 0; i < prepared.length; i += 1) {
+      const { node, frozen } = prepared[i]!;
+      if (protectedNodeIds.has(node.id)) {
+        updateOrderStmt.run(i, now, runId, node.id);
+        preservedIds.push(node.id);
+        continue;
+      }
+      const deps = resolvedDepsMap.get(node.id) ?? [];
+      const ws: NodeWorkspace = nodeWsMap.get(node.id) ?? 'none';
+      const execTarget: NodeExecutionTarget =
+        node.executionTarget ?? frozen.executionTarget ?? 'local';
+      const nodePlacement = (node as { placement?: NodePlacement }).placement ?? frozen.placement ?? null;
+      const writeScopeArr = node.writeScope ?? [];
+      const isParallelWritable = parallelWritableSet.has(node.id) ? 1 : 0;
+      const writeScopeSha256 =
+        writeScopeArr.length > 0
+          ? createHash('sha256').update(JSON.stringify([...writeScopeArr].sort())).digest('hex')
+          : null;
+      insertStmt.run(
+        node.id,
+        runId,
+        phaseId,
+        node.roleId,
+        node.overridePrompt?.trim() || null,
+        ws,
+        JSON.stringify(deps),
+        i,
+        node.name,
+        frozen.driver,
+        frozen.model,
+        frozen.effort,
+        JSON.stringify(frozen),
+        node.contextMode ?? (frozen.isolated ? 'isolated' : 'auto'),
+        node.docKey ?? null,
+        node.expectedDoc ?? null,
+        node.confirmAfter ? 1 : 0,
+        execTarget,
+        JSON.stringify(node.requires ?? []),
+        JSON.stringify(writeScopeArr),
+        node.merge ? 1 : 0,
+        node.overrideDriver ?? null,
+        node.fallbackPolicy ?? frozen.fallbackPolicy ?? null,
+        nodePlacement ? JSON.stringify(nodePlacement) : null,
+        isParallelWritable,
+        writeScopeSha256,
+        now,
+        now,
+      );
+      replacedIds.push(node.id);
+    }
+    return { preservedIds, replacedIds };
+  }
+
   async function materializePreparedNodes(
     runId: string,
     phaseId: string,
@@ -10516,6 +10728,78 @@ export function createWorkbenchRuntime(
           })),
         };
       },
+      resolveBlueprintNodesForEnvelope: async (runId, bp) => {
+        const bpNodes = bp.nodes as unknown as DynamicBlueprintNode[];
+        const bpIdMap = new Map(
+          bpNodes.map((n, idx) => [
+            n.id || `n${idx + 1}`,
+            `${runId}_${n.id || `n${idx + 1}`}`,
+          ]),
+        );
+        const { blockers, prepared } = await resolveNodesForRun(
+          bpNodes.map((n, idx) => ({
+            id: `${runId}_${n.id || `n${idx + 1}`}`,
+            name: n.name,
+            roleId: n.roleId,
+            contextMode: n.contextMode,
+            docKey: n.docKey,
+            expectedDoc: n.expectedDoc,
+            confirmAfter: n.confirmAfter,
+            overrideDriver: n.overrideDriver,
+            overrideModel: n.overrideModel,
+            overrideEffort: n.overrideEffort,
+            executionTarget: n.executionTarget,
+            requires: n.requires,
+            ...(n.dependsOn !== undefined
+              ? {
+                  dependsOn: n.dependsOn.map(
+                    (d) => bpIdMap.get(d) ?? `${runId}_${d}`,
+                  ),
+                }
+              : {}),
+            ...(n.writeScope?.length ? { writeScope: n.writeScope } : {}),
+            ...(n.merge !== undefined ? { merge: n.merge } : {}),
+            ...(n.fallbackPolicy ? { fallbackPolicy: n.fallbackPolicy } : {}),
+            ...(n.placement ? { placement: n.placement } : {}),
+            ...(n.recommendation ? { recommendation: n.recommendation } : {}),
+          })),
+        );
+        const envelopeNodes: EnvelopeNodeSpec[] = prepared.map((p, idx) => {
+          const logicalId = toLogicalBlueprintNodeId(runId, p.node.id);
+          const rawDeps =
+            p.node.dependsOn !== undefined
+              ? p.node.dependsOn.map((d) => toLogicalBlueprintNodeId(runId, d))
+              : idx > 0
+                ? [toLogicalBlueprintNodeId(runId, prepared[idx - 1]!.node.id)]
+                : [];
+          const effWs: NodeWorkspace =
+            p.node.workspace ?? (p.node.roleId === 'coder' ? 'worktree' : 'none');
+          const effPlacement =
+            (p.node as { placement?: NodePlacement }).placement ?? p.frozen.placement;
+          return {
+            id: logicalId,
+            roleId: p.node.roleId,
+            workspace: effWs,
+            driver: p.frozen.driver,
+            writeScope: p.node.writeScope,
+            placement: effPlacement,
+            dependsOn: rawDeps,
+            merge: p.node.merge,
+          };
+        });
+        return {
+          blockers: blockers.map((b) => ({ message: b.message })),
+          envelopeNodes,
+          prepared,
+        };
+      },
+      applyPreparedNodesPreservingProtectedSync: (runId, phaseId, prepared, now) =>
+        applyPreparedNodesPreservingProtectedSync(
+          runId,
+          phaseId,
+          prepared as PreparedNodeSpec[],
+          now,
+        ),
       isRunActiveInProcess: (runId) => activeRuns.has(runId),
       abortPlanningForProposal: async (runId) => {
         const active = activeRuns.get(runId);
@@ -14969,8 +15253,7 @@ export function createWorkbenchRuntime(
             .run(now, runId, expectedVersion);
           updatedRows = info.changes;
           if (updatedRows === 1) {
-            db.prepare('delete from nodes where run_id = ?').run(runId);
-            insertPreparedNodesSync(runId, phaseId, prepared, now);
+            applyPreparedNodesPreservingProtectedSync(runId, phaseId, prepared, now);
             confirmVer = recordBlueprintVersionSync({
               runId,
               source: 'confirmed',

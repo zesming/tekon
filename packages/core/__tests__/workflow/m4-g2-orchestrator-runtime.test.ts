@@ -289,7 +289,7 @@ describe('M4-G2 Wave 3: WorkbenchRuntime orchestrator commands, guards & questio
       expect(confirmed.blueprintStatus).toBe('locked');
       await env.runtime.waitForIdle(runId);
 
-      // 7. Subsequent reviseBlueprint rejected because blueprint is locked
+      // 7. Subsequent reviseBlueprint rejected because run already completed (terminal)
       const latestDv = env.runtime.getTaskDetail(runId).decisionVersion;
       await expect(
         env.runtime.orchestratorReviseBlueprint(env.orchCtx, {
@@ -298,7 +298,7 @@ describe('M4-G2 Wave 3: WorkbenchRuntime orchestrator commands, guards & questio
           expectedDecisionVersion: latestDv,
           blueprint: bp1,
         }),
-      ).rejects.toMatchObject({ code: 'BLUEPRINT_ALREADY_LOCKED', httpStatus: 409 });
+      ).rejects.toMatchObject({ code: 'TASK_TERMINAL', httpStatus: 409 });
 
       // Audit chains remain 100% valid with full principal attribution & rejection records
       const projAudit = verifyRunAuditChainSync(env.db, runId);
