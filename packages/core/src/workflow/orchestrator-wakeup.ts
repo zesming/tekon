@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
 import type { HubPrincipal } from '../hub/principal-store.js';
 import type { OrchestratorSoftPlacement, OrchestratorStatusProjection } from './orchestrator-commands.js';
 import { classifyDiagnosticCodeForOrchestrator } from './orchestrator-failure-policy.js';
@@ -42,8 +44,14 @@ export interface OrchestratorWakeupBackend {
     runId: string;
     principal: HubPrincipal;
   }): Promise<OrchestratorStatusProjection | null>;
-  /** Returns the workerId of the last failed attempt for a node (to prefer a different worker on reassign). */
-  getLastFailedWorkerId?(projectId: string, runId: string, nodeId: string): string | null;
+  /** Whether ask_human already succeeded for this generation, including before restart. */
+  hasEscalated?(projectId: string, runId: string, key: string): boolean;
+  findAlternateWorkerId?(input: {
+    projectId: string;
+    runId: string;
+    nodeId: string;
+    attemptGeneration: number;
+  }): string | null;
   /** Invokes authoritative idempotent `orchestrator.reassignNode`. */
   reassignNode(input: {
     projectId: string;
@@ -83,9 +91,13 @@ export interface OrchestratorWakeupBackend {
 }
 
 const TRANSIENT_SETTLEMENT_WAIT_CODES = new Set([
-  'WORKER_JOB_STILL_ACTIVE',
-  'REMOTE_EXIT_UNVERIFIED',
-  'REMOTE_BUDGET_UNSETTLED',
+  'NODE_REMOTE_JOB_ACTIVE',
+  'NODE_OWNERSHIP_ACTIVE',
+  'REMOTE_STOP_IN_FLIGHT',
+  'WORKER_BUDGET_SETTLEMENT_PENDING',
+  'WORKER_BUDGET_RESERVATION_ACTIVE',
+  'WORKER_ADJUSTMENT_SETTLEMENT_PENDING',
+  'WORKER_REASSIGN_INTENT_PENDING',
   'WRITEBACK_COMMIT_PENDING',
   'CHECKPOINT_STALE',
   'ATTEMPT_GENERATION_STALE',
@@ -95,48 +107,17 @@ function isActionableNode(node: OrchestratorStatusProjection['nodes'][number]): 
   if (node.status === 'failed' || node.status === 'interrupted') {
     return true;
   }
-  if (
-    (node.status === 'paused' || node.status === 'blocked') &&
-    node.pauseReason === 'worker_attention'
-  ) {
+  if ((node.status === 'paused' || node.status === 'blocked') && node.pauseReason === 'worker_attention') {
     return true;
   }
   return false;
 }
 
-function canReassignToRemoteWorker(
-  frozenPlacement: Record<string, unknown> | null,
-): boolean {
-  if (!frozenPlacement) return false;
-  const mode = frozenPlacement.mode;
-  // Frozen `pin` or explicit `local` forbids soft remote placement override
-  return mode === 'prefer';
-}
-
-function pickAlternateWorker(
-  projection: OrchestratorStatusProjection,
-  lastFailedWorkerId: string | null,
-): OrchestratorStatusProjection['onlineWorkers'][number] | null {
-  const candidates = projection.onlineWorkers.filter((w) => {
-    if (w.status !== 'online') return false;
-    if (w.activeJobs >= w.maxConcurrency) return false;
-    // Skip workers where every reported executor is explicitly unauthenticated
-    const authValues = Object.values(w.executorAuth ?? {});
-    if (authValues.length > 0 && authValues.every((v) => v === 'unauthenticated')) {
-      return false;
-    }
-    return true;
-  });
-  if (candidates.length === 0) return null;
-  // Strongly prefer a different worker than the one that just failed
-  const alternate = lastFailedWorkerId
-    ? candidates.find((w) => w.workerId !== lastFailedWorkerId)
-    : undefined;
-  return alternate ?? candidates[0] ?? null;
-}
-
-function sanitizeIdempotencySegment(raw: string): string {
-  return raw.replace(/[^A-Za-z0-9_-]/gu, '_').slice(0, 48);
+function wakeupKey(runId: string, node: OrchestratorStatusProjection['nodes'][number]): string {
+  const id = createHash('sha256')
+    .update(JSON.stringify([runId, node.nodeId]))
+    .digest('hex');
+  return `${id}_g${node.attemptGeneration}`;
 }
 
 /**
@@ -149,6 +130,9 @@ function sanitizeIdempotencySegment(raw: string): string {
  *   idempotent `orchestrator.*` commands using an explicitly Owner-authorized principal.
  */
 export class OrchestratorWakeupCoordinator {
+  // Settlement and remote reconciliation may emit inside the project lifecycle lock.
+  // Each notification starts an independent command that acquires that lock normally.
+  private readonly runOutsidePublisher = AsyncLocalStorage.snapshot();
   private readonly activeKeys = new Set<string>();
   private readonly pendingTriggers = new Map<string, WakeupTriggerContext>();
   private readonly waiters = new Map<string, Array<() => void>>();
@@ -164,7 +148,7 @@ export class OrchestratorWakeupCoordinator {
       this.pendingTriggers.set(key, trigger);
       return;
     }
-    void this.drainKey(key, trigger);
+    void this.runOutsidePublisher(() => this.evaluateNow(trigger));
   }
 
   /**
@@ -172,11 +156,22 @@ export class OrchestratorWakeupCoordinator {
    */
   async evaluateNow(trigger: WakeupTriggerContext): Promise<WakeupDecisionOutcome> {
     const key = `${trigger.projectId}:${trigger.runId}`;
-    if (this.activeKeys.has(key)) {
-      this.pendingTriggers.set(key, trigger);
+    while (this.activeKeys.has(key)) {
       await this.waitForIdle(key);
     }
-    return this.runSingleEvaluation(trigger);
+    this.activeKeys.add(key);
+    try {
+      return await this.runSingleEvaluation(trigger);
+    } finally {
+      this.activeKeys.delete(key);
+      const next = this.pendingTriggers.get(key);
+      if (next) {
+        this.pendingTriggers.delete(key);
+        void this.evaluateNow(next);
+      } else {
+        this.notifyWaiters(key);
+      }
+    }
   }
 
   async waitForIdle(key: string): Promise<void> {
@@ -188,33 +183,21 @@ export class OrchestratorWakeupCoordinator {
     });
   }
 
-  private async drainKey(key: string, initial: WakeupTriggerContext): Promise<void> {
-    this.activeKeys.add(key);
-    let current: WakeupTriggerContext | undefined = initial;
-    try {
-      while (current) {
-        await this.runSingleEvaluation(current);
-        const next = this.pendingTriggers.get(key);
-        if (next) {
-          this.pendingTriggers.delete(key);
-          current = next;
-        } else {
-          current = undefined;
-        }
-      }
-    } finally {
-      this.activeKeys.delete(key);
-      const list = this.waiters.get(key);
-      if (list) {
-        this.waiters.delete(key);
-        for (const fn of list) fn();
-      }
+  async waitForAllIdle(): Promise<void> {
+    while (this.activeKeys.size > 0) {
+      await Promise.all([...this.activeKeys].map((key) => this.waitForIdle(key)));
     }
   }
 
-  private async runSingleEvaluation(
-    trigger: WakeupTriggerContext,
-  ): Promise<WakeupDecisionOutcome> {
+  private notifyWaiters(key: string): void {
+    const list = this.waiters.get(key);
+    if (list) {
+      this.waiters.delete(key);
+      for (const fn of list) fn();
+    }
+  }
+
+  private async runSingleEvaluation(trigger: WakeupTriggerContext): Promise<WakeupDecisionOutcome> {
     const { projectId, runId } = trigger;
     const emit = (outcome: WakeupDecisionOutcome): WakeupDecisionOutcome => {
       this.backend.onDecision?.(outcome);
@@ -282,20 +265,29 @@ export class OrchestratorWakeupCoordinator {
         });
       }
 
-      const target = projection.nodes.find(isActionableNode);
+      const target = projection.nodes.find(
+        (node) =>
+          isActionableNode(node) &&
+          !this.backend.hasEscalated?.(projectId, runId, `wk_esc_${wakeupKey(runId, node)}`),
+      );
       if (!target) {
         return emit({ projectId, runId, action: 'skipped_no_actionable_node' });
       }
 
       const decision = classifyDiagnosticCodeForOrchestrator(target.diagnosticCode);
-      const safeNodeSeg = sanitizeIdempotencySegment(target.nodeId);
+      const key = wakeupKey(runId, target);
       const attemptGen = target.attemptGeneration;
 
       if (decision.allowed && decision.category === 'transient') {
-        const lastWorker = this.backend.getLastFailedWorkerId?.(projectId, runId, target.nodeId) ?? null;
-        const alternate = canReassignToRemoteWorker(target.frozenPlacement)
-          ? pickAlternateWorker(projection, lastWorker)
-          : null;
+        const alternate =
+          target.frozenPlacement?.mode === 'prefer'
+            ? this.backend.findAlternateWorkerId?.({
+                projectId,
+                runId,
+                nodeId: target.nodeId,
+                attemptGeneration: attemptGen,
+              })
+            : null;
 
         try {
           if (alternate) {
@@ -304,11 +296,11 @@ export class OrchestratorWakeupCoordinator {
               runId,
               nodeId: target.nodeId,
               principal: auth.principal,
-              idempotencyKey: `wk_reas_${safeNodeSeg}_g${attemptGen}`,
+              idempotencyKey: `wk_reas_${key}`,
               expectedDecisionVersion: run.decisionVersion,
               expectedAttemptGeneration: attemptGen,
-              overridePlacement: { mode: 'prefer', workerId: alternate.workerId },
-              reason: `事件驱动自动改派：瞬时故障 (${decision.diagnosticCode})，改派至健康 Worker ${alternate.workerId}`,
+              overridePlacement: { mode: 'prefer', workerId: alternate },
+              reason: `事件驱动自动改派：瞬时故障 (${decision.diagnosticCode})，改派至健康 Worker ${alternate}`,
             });
             return emit({
               projectId,
@@ -316,7 +308,7 @@ export class OrchestratorWakeupCoordinator {
               action: 'auto_reassigned',
               nodeId: target.nodeId,
               diagnosticCode: decision.diagnosticCode,
-              targetWorkerId: alternate.workerId,
+              targetWorkerId: alternate,
             });
           }
 
@@ -325,7 +317,7 @@ export class OrchestratorWakeupCoordinator {
             runId,
             nodeId: target.nodeId,
             principal: auth.principal,
-            idempotencyKey: `wk_retry_${safeNodeSeg}_g${attemptGen}`,
+            idempotencyKey: `wk_retry_${key}`,
             expectedDecisionVersion: run.decisionVersion,
             expectedAttemptGeneration: attemptGen,
             reason: `事件驱动自动重试：瞬时故障 (${decision.diagnosticCode})`,
@@ -349,14 +341,24 @@ export class OrchestratorWakeupCoordinator {
               detail: `${code}: 等待远端退出或版本收敛后再处理。`,
             });
           }
-          // Budget exhausted or non-retryable rejection -> fall through cleanly to human escalation!
+          if (code === 'RUN_BUDGET_EXCEEDED') {
+            const latest = await this.backend.queryRunProjection({
+              projectId,
+              runId,
+              principal: auth.principal,
+            });
+            if (latest?.budget?.budgetStopActive || latest?.run.pauseReason === 'budget_exceeded') {
+              return emit({ projectId, runId, action: 'skipped_no_actionable_node' });
+            }
+          }
+          // A soft budget rejection or unverified process exit requires a human decision.
           const escalationDetail = err instanceof Error ? err.message : String(err);
           const askRes = await this.backend.askHuman({
             projectId,
             runId,
             nodeId: target.nodeId,
             principal: auth.principal,
-            idempotencyKey: `wk_esc_b_${safeNodeSeg}_g${attemptGen}`,
+            idempotencyKey: `wk_esc_${key}`,
             expectedDecisionVersion: run.decisionVersion,
             questionText: `节点「${target.name}」发生瞬时故障（${decision.diagnosticCode}），自动重调度被控制面拦截（${code || escalationDetail.slice(0, 120)}），请人工决策如何继续。`,
             options: ['调整预算/配置后手动重试', '修订蓝图后继续', '取消任务'],
@@ -380,10 +382,10 @@ export class OrchestratorWakeupCoordinator {
         runId,
         nodeId: target.nodeId,
         principal: auth.principal,
-        idempotencyKey: `wk_esc_d_${safeNodeSeg}_g${attemptGen}`,
+        idempotencyKey: `wk_esc_${key}`,
         expectedDecisionVersion: run.decisionVersion,
         questionText: `节点「${target.name}」因确定性故障（${diagLabel}）终止，主控禁止自动改派。${decision.reason}`,
-        options: ['已修复环境/凭据，手动重试节点', '修订蓝图绕过该节点', '取消任务'],
+        options: ['已修复环境/凭据，手动重试节点', '提交修订供人工确认', '取消任务'],
       });
       return emit({
         projectId,

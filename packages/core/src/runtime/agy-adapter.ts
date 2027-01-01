@@ -324,13 +324,12 @@ export function buildAgyCommand(
   ];
 
   if (effectiveReadOnly) {
-    // Headless `--sandbox` without `--mode accept-edits|auto` keeps
-    // `permission_mode: request-review` so all file writes/edits and arbitrary
-    // commands are auto-denied, while `--settings permissions.allow` permits
-    // exact read-only inspection commands (verified on agy 1.6.5 where
-    // `--mode plan` ignored permissions.allow and forced plan-artifact output).
+    // Pin request-review even when the user's default is auto. Plan mode
+    // changes the output contract and ignores the inspection allowlist.
     const readOnlySettings = JSON.stringify({
+      agentMode: '',
       permissions: {
+        deny: ['write_file(*)'],
         allow: READ_ONLY_COMMAND_ALLOW,
       },
     });
@@ -343,24 +342,9 @@ export function buildAgyCommand(
       'AGY_APPROVAL_UNSUPPORTED: agy CLI 在可写工作区下不支持可强制校验的 approval=on-request 模式（--mode 仅支持 plan/accept-edits/auto）；请改用只读节点（readOnlyWorkspace / sandbox=read-only）或显式配置 approval=on-failure。',
     );
   } else {
-    const writableSettings = JSON.stringify({
-      permissions: {
-        allow: [
-          ...READ_ONLY_COMMAND_ALLOW,
-          'command(pnpm *)',
-          'command(npm *)',
-          'command(npx *)',
-          'command(node *)',
-        ],
-      },
-    });
-    args.push(
-      '--disable-slash-commands',
-      '--mode',
-      'accept-edits',
-      '--settings',
-      writableSettings,
-    );
+    // In headless mode accept-edits still asks for shell approval. Let AGY
+    // authorize sandboxed commands while retaining review for risky actions.
+    args.push('--disable-slash-commands', '--mode', 'auto', '--sandbox');
     if (input.addDir) {
       args.push('--add-dir', assertSafeAgyAddDir(config, input.addDir));
     }

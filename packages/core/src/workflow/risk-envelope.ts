@@ -1,4 +1,10 @@
-import type { NodePlacement, NodeWorkspace } from '../types/domain.js';
+import type {
+  NodeContextMode,
+  NodeExecutionTarget,
+  NodePlacement,
+  NodeWorkspace,
+} from '../types/domain.js';
+import type { FallbackPolicy } from './failover-executor.js';
 import { normalizeWriteScopePattern } from './write-scope.js';
 
 const GLOB_META = /[*?[\]{}]/u;
@@ -10,6 +16,11 @@ export type RiskEnvelopeViolationCode =
   | 'WRITE_SCOPE_EXPANDED'
   | 'EXECUTOR_ADDED'
   | 'TRUST_ZONE_ADDED'
+  | 'EXECUTION_CONSTRAINT_DOWNGRADED'
+  | 'GATE_DOWNGRADED'
+  | 'DIAGNOSTIC_NOT_RETRYABLE'
+  | 'REASSIGNMENT_REVIEW_REQUIRED'
+  | 'NODE_REMOTE_JOB_UNVERIFIED'
   | 'BUDGET_EXCEEDED';
 
 export interface RiskEnvelopeViolation {
@@ -24,10 +35,22 @@ export interface EnvelopeNodeSpec {
   roleId: string;
   workspace: NodeWorkspace;
   driver: string;
+  model?: string;
+  effort?: string;
+  requires?: string[];
   writeScope?: string[];
   placement?: NodePlacement;
   dependsOn: string[];
   merge?: boolean;
+  confirmAfter?: boolean;
+  executionTarget?: NodeExecutionTarget;
+  fallbackPolicy?: FallbackPolicy;
+  fallbackDrivers?: string[];
+  contextMode?: NodeContextMode;
+  docKey?: string;
+  expectedDoc?: string;
+  /** Trust zone captured when a human confirmed the baseline. */
+  workerTrustZone?: string | null;
 }
 
 export interface PersistedNodeProtectionInfo {
@@ -38,6 +61,8 @@ export interface PersistedNodeProtectionInfo {
   status: string;
   pauseReason: string | null;
   active: boolean;
+  /** Current effective persisted execution definition, when available. */
+  persistedSpec?: Omit<EnvelopeNodeSpec, 'id' | 'workerTrustZone'>;
 }
 
 export interface RemainingEnvelopeBudget {
@@ -54,6 +79,7 @@ export interface RiskEnvelopeEvaluationResult {
 }
 
 const PROTECTED_PAUSE_REASONS = new Set([
+  'awaiting_external',
   'confirm_checkpoint',
   'awaiting_worker_approval',
   'awaiting_serial_promotion',
@@ -87,10 +113,7 @@ export function toLogicalBlueprintNodeId(runId: string, nodeId: string): string 
  * Conservative fail-closed subset check for writeScope patterns:
  * returns true ONLY when `candidateRaw` is provably contained within at least one pattern in `baselinePatterns`.
  */
-export function isWriteScopePatternCovered(
-  candidateRaw: string,
-  baselinePatterns: string[],
-): boolean {
+export function isWriteScopePatternCovered(candidateRaw: string, baselinePatterns: string[]): boolean {
   let candidate: string;
   try {
     candidate = normalizeWriteScopePattern(candidateRaw);
@@ -159,7 +182,110 @@ function normalizePlacementSignature(p?: NodePlacement): string {
     workerId: p.workerId ?? null,
     targetOs: p.targetOs ?? null,
     preferredLabels: labels,
+    queueTtlMs: p.queueTtlMs,
+    noProgressTimeoutMs: p.noProgressTimeoutMs,
   });
+}
+
+function executionTarget(node: Pick<EnvelopeNodeSpec, 'executionTarget'>): NodeExecutionTarget {
+  return node.executionTarget ?? 'local';
+}
+
+function fallbackPolicy(node: Pick<EnvelopeNodeSpec, 'fallbackPolicy'>): FallbackPolicy {
+  return node.fallbackPolicy ?? 'cross_provider';
+}
+
+// Snapshot the potential cross-provider set, independent of transient probe readiness.
+export function automaticFallbackDrivers(
+  driver: string,
+  policy: FallbackPolicy | undefined,
+  fallbacks: { driver: string }[] = [],
+): string[] {
+  if (policy && policy !== 'cross_provider') return [];
+  return [...new Set(fallbacks.map((f) => f.driver).filter((d) => d !== driver))].sort();
+}
+
+const FALLBACK_RESTRICTION: Record<FallbackPolicy, number> = {
+  cross_provider: 0,
+  same_provider: 1,
+  ask: 2,
+  pin: 3,
+};
+
+function isNodeDescendantOf(
+  nodeId: string,
+  ancestorId: string,
+  nodesById: Map<string, EnvelopeNodeSpec>,
+): boolean {
+  const visited = new Set<string>();
+  const pending = [...(nodesById.get(nodeId)?.dependsOn ?? [])];
+  while (pending.length > 0) {
+    const dependencyId = pending.pop()!;
+    if (dependencyId === ancestorId) return true;
+    if (visited.has(dependencyId)) continue;
+    visited.add(dependencyId);
+    pending.push(...(nodesById.get(dependencyId)?.dependsOn ?? []));
+  }
+  return false;
+}
+
+/** Checks the persisted definitions of nodes whose execution facts are protected. */
+export function protectedNodeViolations(
+  persistedNodes: PersistedNodeProtectionInfo[],
+  candidateNodes: EnvelopeNodeSpec[],
+  baselineNodes?: EnvelopeNodeSpec[] | null,
+): RiskEnvelopeViolation[] {
+  const violations: RiskEnvelopeViolation[] = [];
+  const candidateById = new Map(candidateNodes.map((node) => [node.id, node]));
+  const baselineById = new Map((baselineNodes ?? []).map((node) => [node.id, node]));
+
+  for (const persisted of persistedNodes) {
+    if (!isPersistedNodeProtected(persisted)) continue;
+    const logicalId = persisted.blueprintNodeId;
+    const candidate = candidateById.get(logicalId);
+    const reference = persisted.persistedSpec ?? baselineById.get(logicalId);
+    if (!candidate || !reference) {
+      violations.push({
+        code: 'COMPLETED_NODE_MUTATED',
+        nodeId: logicalId,
+        message: candidate
+          ? `受保护节点 '${logicalId}' 缺少可验证的执行定义，需人工审阅。`
+          : `受保护节点 '${logicalId}'（状态 ${persisted.status}）不可被删除。`,
+      });
+      continue;
+    }
+
+    const changed =
+      candidate.roleId !== reference.roleId ||
+      candidate.contextMode !== reference.contextMode ||
+      candidate.docKey !== reference.docKey ||
+      candidate.expectedDoc !== reference.expectedDoc ||
+      !sameStringArray(candidate.fallbackDrivers ?? [], reference.fallbackDrivers ?? []) ||
+      candidate.workspace !== reference.workspace ||
+      candidate.driver !== reference.driver ||
+      candidate.model !== reference.model ||
+      candidate.effort !== reference.effort ||
+      !sameStringArray([...(candidate.requires ?? [])].sort(), [...(reference.requires ?? [])].sort()) ||
+      !sameStringArray(
+        normalizeScopeList(candidate.writeScope),
+        normalizeScopeList(reference.writeScope),
+      ) ||
+      normalizePlacementSignature(candidate.placement) !==
+        normalizePlacementSignature(reference.placement) ||
+      !sameStringArray([...candidate.dependsOn].sort(), [...reference.dependsOn].sort()) ||
+      Boolean(candidate.merge) !== Boolean(reference.merge) ||
+      Boolean(candidate.confirmAfter) !== Boolean(reference.confirmAfter) ||
+      executionTarget(candidate) !== executionTarget(reference) ||
+      fallbackPolicy(candidate) !== fallbackPolicy(reference);
+    if (changed) {
+      violations.push({
+        code: 'COMPLETED_NODE_MUTATED',
+        nodeId: logicalId,
+        message: `受保护节点 '${logicalId}'（状态 ${persisted.status}）不可修改执行定义。`,
+      });
+    }
+  }
+  return violations;
 }
 
 function computeMaxParallelLayerWidth(nodes: EnvelopeNodeSpec[]): number {
@@ -233,35 +359,39 @@ export function evaluateBlueprintRiskEnvelope(input: {
   const baselineById = new Map(input.baselineNodes.map((n) => [n.id, n]));
   const candidateById = new Map(input.candidateNodes.map((n) => [n.id, n]));
 
-  // 1) Protected nodes (passed / running / active / confirm_checkpoint) must remain unchanged
+  // 1) Protected persisted nodes remain unchanged, including nodes added by earlier auto revisions.
   const protectedIds = new Set<string>();
   for (const p of input.persistedNodes) {
     if (!isPersistedNodeProtected(p)) continue;
-    const logicalId = p.blueprintNodeId || toLogicalBlueprintNodeId(input.runId, p.id);
-    protectedIds.add(logicalId);
-    const cand = candidateById.get(logicalId);
-    const base = baselineById.get(logicalId);
-    if (!cand) {
+    protectedIds.add(p.blueprintNodeId);
+  }
+  violations.push(
+    ...protectedNodeViolations(input.persistedNodes, input.candidateNodes, input.baselineNodes),
+  );
+
+  // Preserve existing gate dependencies. New writers have no approved position before a gate.
+  for (const gate of input.baselineNodes) {
+    if (!gate.confirmAfter) continue;
+    const gateState = input.persistedNodes.find((node) => node.blueprintNodeId === gate.id);
+    if (gateState?.status === 'passed') continue;
+    const candidateGate = candidateById.get(gate.id);
+    if (!candidateGate?.confirmAfter) {
       violations.push({
-        code: 'COMPLETED_NODE_MUTATED',
-        nodeId: logicalId,
-        message: `受保护节点 '${logicalId}'（状态 ${p.status}）不可被删除。`,
+        code: 'GATE_DOWNGRADED',
+        nodeId: gate.id,
+        message: `尚未通过的人工确认节点 '${gate.id}' 不可删除或关闭确认门禁。`,
       });
       continue;
     }
-    if (base) {
-      const changed =
-        cand.roleId !== base.roleId ||
-        cand.workspace !== base.workspace ||
-        cand.driver !== base.driver ||
-        !sameStringArray(normalizeScopeList(cand.writeScope), normalizeScopeList(base.writeScope)) ||
-        normalizePlacementSignature(cand.placement) !== normalizePlacementSignature(base.placement) ||
-        !sameStringArray([...cand.dependsOn].sort(), [...base.dependsOn].sort());
-      if (changed) {
+    for (const node of input.candidateNodes) {
+      const requiresGate = baselineById.has(node.id)
+        ? isNodeDescendantOf(node.id, gate.id, baselineById)
+        : node.workspace !== 'none';
+      if (requiresGate && !isNodeDescendantOf(node.id, gate.id, candidateById)) {
         violations.push({
-          code: 'COMPLETED_NODE_MUTATED',
-          nodeId: logicalId,
-          message: `受保护节点 '${logicalId}'（状态 ${p.status}）不可修改执行定义。`,
+          code: 'GATE_DOWNGRADED',
+          nodeId: gate.id,
+          message: `节点 '${node.id}' 已解除尚未通过的人工确认节点 '${gate.id}' 依赖。`,
         });
       }
     }
@@ -281,8 +411,14 @@ export function evaluateBlueprintRiskEnvelope(input: {
   }
 
   const baselineDrivers = new Set(input.baselineNodes.map((n) => n.driver.trim()).filter(Boolean));
+  const baselineFallbackDrivers = new Set(input.baselineNodes.flatMap((n) => n.fallbackDrivers ?? []));
+  const baselineExecutionTargets = new Set(input.baselineNodes.map(executionTarget));
+  const baselineFallbackRestriction = Math.min(
+    ...input.baselineNodes.map((node) => FALLBACK_RESTRICTION[fallbackPolicy(node)]),
+  );
 
   // Trust zone & remote placement envelope
+  const baselineOnlyLocal = input.baselineNodes.every((n) => n.placement?.mode === 'local');
   const baselineAllowsOpenRemote = input.baselineNodes.some(
     (n) => n.placement && n.placement.mode === 'prefer' && !n.placement.workerId,
   );
@@ -297,7 +433,10 @@ export function evaluateBlueprintRiskEnvelope(input: {
       if (n.placement.mode === 'pin') {
         baselinePinnedWorkers.add(n.placement.workerId);
       }
-      const tz = input.resolveWorkerTrustZone?.(n.placement.workerId);
+      const tz =
+        n.workerTrustZone !== undefined
+          ? n.workerTrustZone
+          : input.resolveWorkerTrustZone?.(n.placement.workerId);
       if (tz) baselineTrustZones.add(tz);
     }
   }
@@ -305,7 +444,47 @@ export function evaluateBlueprintRiskEnvelope(input: {
   for (const cand of input.candidateNodes) {
     const baseNode = baselineById.get(cand.id);
 
-    // 2) Write permission monotonicity
+    // 2) Effective execution target, pinning, target OS and failover policy cannot be relaxed.
+    const candidateTarget = executionTarget(cand);
+    const baselineTarget = baseNode ? executionTarget(baseNode) : null;
+    if (
+      (baselineTarget !== null && candidateTarget !== baselineTarget) ||
+      (baselineTarget === null && !baselineExecutionTargets.has(candidateTarget))
+    ) {
+      violations.push({
+        code: 'EXECUTION_CONSTRAINT_DOWNGRADED',
+        nodeId: cand.id,
+        message: `节点 '${cand.id}' 改变了已确认的执行目标 '${baselineTarget ?? [...baselineExecutionTargets].join('/')}'。`,
+      });
+    }
+    const basePlacement = baseNode?.placement;
+    const candidatePlacement = cand.placement;
+    if (
+      (basePlacement?.mode === 'pin' &&
+        (candidatePlacement?.mode !== 'pin' ||
+          candidatePlacement.workerId !== basePlacement.workerId)) ||
+      (basePlacement?.mode === 'local' && candidatePlacement?.mode !== 'local') ||
+      (basePlacement?.targetOs !== undefined && candidatePlacement?.targetOs !== basePlacement.targetOs)
+    ) {
+      violations.push({
+        code: 'EXECUTION_CONSTRAINT_DOWNGRADED',
+        nodeId: cand.id,
+        message: `节点 '${cand.id}' 放宽了已确认的本机、固定 Worker 或操作系统约束。`,
+      });
+    }
+    const candidateFallbackRestriction = FALLBACK_RESTRICTION[fallbackPolicy(cand)];
+    const baseFallbackRestriction = baseNode
+      ? FALLBACK_RESTRICTION[fallbackPolicy(baseNode)]
+      : baselineFallbackRestriction;
+    if (candidateFallbackRestriction < baseFallbackRestriction) {
+      violations.push({
+        code: 'EXECUTION_CONSTRAINT_DOWNGRADED',
+        nodeId: cand.id,
+        message: `节点 '${cand.id}' 放宽了已确认的容灾策略。`,
+      });
+    }
+
+    // 3) Write permission monotonicity
     if (cand.workspace !== 'none') {
       if (!baselineHasAnyWritable) {
         violations.push({
@@ -330,7 +509,7 @@ export function evaluateBlueprintRiskEnvelope(input: {
         }
       }
 
-      // 3) WriteScope subset monotonicity
+      // 4) WriteScope subset monotonicity
       if (!baselineHasUnrestrictedWrite) {
         if (!cand.writeScope || cand.writeScope.length === 0) {
           violations.push({
@@ -352,7 +531,7 @@ export function evaluateBlueprintRiskEnvelope(input: {
       }
     }
 
-    // 4) Executor / driver monotonicity
+    // 5) Executor / driver monotonicity
     const candDriver = cand.driver.trim();
     if (!baselineDrivers.has(candDriver)) {
       violations.push({
@@ -362,9 +541,27 @@ export function evaluateBlueprintRiskEnvelope(input: {
       });
     }
 
-    // 5) Trust zone & remote placement monotonicity
+    for (const driver of cand.fallbackDrivers ?? []) {
+      if (
+        baseNode ? !baseNode.fallbackDrivers?.includes(driver) : !baselineFallbackDrivers.has(driver)
+      ) {
+        violations.push({
+          code: 'EXECUTOR_ADDED',
+          nodeId: cand.id,
+          message: `节点 '${cand.id}' 引入未经确认的自动容灾执行器 '${driver}'。`,
+        });
+      }
+    }
+
+    // 6) Trust zone & remote placement monotonicity
     const p = cand.placement;
-    if (p && p.mode !== 'local') {
+    if (!baseNode && baselineOnlyLocal && p?.mode !== 'local') {
+      violations.push({
+        code: 'TRUST_ZONE_ADDED',
+        nodeId: cand.id,
+        message: `基线仅允许显式本机执行，新增节点 '${cand.id}' 也须指定 local。`,
+      });
+    } else if (p && p.mode !== 'local') {
       if (!baselineHasAnyRemote) {
         violations.push({
           code: 'TRUST_ZONE_ADDED',
@@ -398,7 +595,7 @@ export function evaluateBlueprintRiskEnvelope(input: {
     }
   }
 
-  // 6) Remaining Run budget & fan-out envelope
+  // 7) Remaining Run budget & fan-out envelope
   if (input.remainingBudget) {
     if (input.remainingBudget.stopped) {
       violations.push({

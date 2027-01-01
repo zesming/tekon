@@ -97,6 +97,8 @@ import {
   listHubProjects,
   listHubUsers,
   listHubWorkers,
+  getHubWorker,
+  type NodePlacement,
   cancelUnanchoredEngineWorkerJob,
   enqueueOrchestratorOutboxInTx,
   requeueUnstartedLeasedJobForQuestionInTx,
@@ -897,6 +899,9 @@ export async function createHubManager(
       routeWorker(req) {
         return routeToWorker(hubDb, req);
       },
+      getWorkerTrustZone(workerId) {
+        return getHubWorker(hubDb, workerId)?.trustZone ?? null;
+      },
       enqueueEngineJob(input) {
         return enqueueEngineWorkerJob(hubDb, {
           projectId: input.projectId,
@@ -981,6 +986,7 @@ export async function createHubManager(
       async flushOutboxForRun(pId, rId) {
         // Targeted unbounded flush for this exact (projectId, runId) (closes A-MF-19 / B-MF-15 / C-MF-14!)
         await flushPendingWorkerBudgetOutbox(hubDb, {
+          onSettled: onWorkerBudgetSettled,
           projectId: pId,
           runId: rId,
           limit: 10_000,
@@ -1985,6 +1991,7 @@ export async function createHubManager(
       }
       const res = await withProjectLifecycleLock(api.projectRoot, async () =>
         flushPendingWorkerBudgetOutbox(hubDb, {
+          onSettled: onWorkerBudgetSettled,
           limit,
           projectId: p.project_id,
           resolveProjectDb: async (projectId: string) => {
@@ -2014,7 +2021,8 @@ export async function createHubManager(
       totalFailed += res.failed;
     }
     if (pendingProjects.length === 0) {
-      return flushPendingWorkerBudgetOutbox(hubDb, {
+      const res = await flushPendingWorkerBudgetOutbox(hubDb, {
+        onSettled: onWorkerBudgetSettled,
         limit,
         resolveProjectDb: async (projectId: string) => {
           const api = await resolveInitializedProjectApi(projectId);
@@ -2037,6 +2045,7 @@ export async function createHubManager(
           };
         },
       });
+      return res;
     }
     return { processed: totalProcessed, settled: totalSettled, failed: totalFailed };
   }
@@ -2383,7 +2392,7 @@ export async function createHubManager(
         noProgressJobIds: [] as string[],
       };
     }
-    return sweepExpiredWorkerLeases(hubDb, Date.now(), {
+    const swept = sweepExpiredWorkerLeases(hubDb, Date.now(), {
       eligibleQueuedExpiryCutoffsByProjectId: preFlush.eligibleProjectCutoffs,
       skipQueuedExpiryProjectIds: preFlush.incompleteProjectIds,
       isUnstartedLeaseProtected: ({ projectId: jProjId, runId: jRunId }) => {
@@ -2408,10 +2417,25 @@ export async function createHubManager(
         }
       },
     });
+    const interrupted = [...swept.interruptedJobIds, ...swept.noProgressJobIds];
+    if (interrupted.length) await settleInterruptedRemoteBudgetsInternal(interrupted);
+    const seen = new Set<string>();
+    for (const jobId of [...interrupted, ...swept.expiredQueuedJobIds]) {
+      const job = getWorkerJob(hubDb, jobId);
+      if (job?.managedBy !== 'engine') continue;
+      const { projectId, runId } = job;
+      const key = `${projectId}:${runId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      await notifyRunWorkerJobEventInternal(projectId, runId);
+      orchestratorWakeup.notify({ projectId, runId, reason: 'worker_lease_expired' });
+    }
+    return swept;
   };
 
   const orchestratorWakeup = new OrchestratorWakeupCoordinator({
     resolveAuthorizedPrincipal(projectId) {
+      if (hubClosed) return { enabled: false, principal: null };
       const settings = getHubSettings(hubDb);
       if (!settings.autoOrchestratorEnabled) {
         return { enabled: false, principal: null };
@@ -2446,21 +2470,54 @@ export async function createHubManager(
         return null;
       }
     },
-    getLastFailedWorkerId(projectId, runId, nodeId) {
-      const api = projectApis.get(projectId);
-      if (!api || api.db.isClosed()) return null;
-      try {
-        const row = api.db
-          .prepare(
-            `select worker_id from execution_attempts
-             where run_id = ? and node_id = ? and worker_id is not null
-             order by started_at desc, rowid desc limit 1`,
+    hasEscalated(projectId, runId, key) {
+      const db = projectApis.get(projectId)?.db;
+      return Boolean(
+        db
+          ?.prepare(
+            `select 1 from orchestrator_command_ledger
+           where project_id = ? and run_id = ? and command_type = 'ask_human' and idempotency_key = ?`,
           )
-          .get(runId, nodeId) as { worker_id: string | null } | undefined;
-        return row?.worker_id ?? null;
-      } catch {
-        return null;
-      }
+          .get(projectId, runId, key),
+      );
+    },
+    findAlternateWorkerId({ projectId, runId, nodeId, attemptGeneration }) {
+      const db = projectApis.get(projectId)?.db;
+      if (!db || db.isClosed()) return null;
+      const node = db
+        .prepare(
+          `select n.resolved_driver, n.requires_capabilities, n.placement_json, n.workspace, e.worker_id, e.worker_job_id
+           from nodes n left join execution_attempts e
+             on e.run_id = n.run_id and e.node_id = n.id and e.attempt_generation = n.attempt_generation
+           where n.run_id = ? and n.id = ? and n.attempt_generation = ?
+           order by e.started_at desc, e.rowid desc limit 1`,
+        )
+        .get(runId, nodeId, attemptGeneration) as
+        | {
+            resolved_driver: string | null;
+            requires_capabilities: string | null;
+            placement_json: string;
+            workspace: string;
+            worker_id: string | null;
+            worker_job_id: string | null;
+          }
+        | undefined;
+      if (!node) return null;
+      const job = node.worker_job_id ? getWorkerJob(hubDb, node.worker_job_id) : null;
+      const placement = JSON.parse(node.placement_json) as NodePlacement;
+      const decision = routeToWorker(hubDb, {
+        projectId,
+        excludeWorkerId: node.worker_id ?? placement.workerId,
+        driver: job?.driver ?? node.resolved_driver ?? undefined,
+        requiresCapabilities: job?.requiresCapabilities ?? JSON.parse(node.requires_capabilities ?? '[]'),
+        targetOs: placement.targetOs,
+        preferredLabels: placement.preferredLabels,
+        requiredLabels: job?.requiredLabels,
+        requiresWrite: job?.requiresWrite ?? node.workspace !== 'none',
+        writebackRequired: job?.writebackRequired ?? node.workspace !== 'none',
+        noProgressTimeoutMs: placement.noProgressTimeoutMs,
+      });
+      return decision.placement === 'worker' ? decision.worker.id : null;
     },
     async reassignNode(req) {
       const api = projectApis.get(req.projectId);
@@ -2532,76 +2589,41 @@ export async function createHubManager(
   });
 
   function sweepUnhandledWakeupsForProject(projectId: string, api: ApiCaller): void {
-    if (hubClosed || api.db.isClosed()) return;
-    if (!getHubSettings(hubDb).autoOrchestratorEnabled) return;
-    try {
-      const rows = api.db
-        .prepare(
-          `select distinct run_id from nodes
-           where status in ('failed', 'interrupted')
-              or (status in ('paused', 'blocked') and pause_reason = 'worker_attention')
-           limit 50`,
-        )
-        .all() as Array<{ run_id: string }>;
-      for (const r of rows) {
-        orchestratorWakeup.notify({
-          projectId,
-          runId: r.run_id,
-          reason: 'startup_compensation_sweep',
-        });
-      }
-    } catch {
-      // ignore startup compensation query errors
+    if (hubClosed || !getHubSettings(hubDb).autoOrchestratorEnabled || api.db.isClosed()) return;
+    const rows = api.db
+      .prepare(
+        `select distinct run_id from nodes
+         where status in ('failed', 'interrupted')
+            or (status in ('paused', 'blocked') and pause_reason = 'worker_attention')`,
+      )
+      .all() as Array<{ run_id: string }>;
+    for (const { run_id: runId } of rows) {
+      orchestratorWakeup.notify({ projectId, runId, reason: 'startup_compensation_sweep' });
     }
   }
 
   let hubClosed = false;
+
+  function onWorkerBudgetSettled(projectId: string, runId: string): void {
+    orchestratorWakeup.notify({ projectId, runId, reason: 'worker_budget_settled' });
+  }
+
   let workerLeaseSweepInFlight = false;
   const workerLeaseSweeper = setInterval(() => {
     if (hubClosed || workerLeaseSweepInFlight) return;
     workerLeaseSweepInFlight = true;
     void (async () => {
       try {
-        const swept = await runLockedWorkerLeaseSweep();
+        await runLockedWorkerLeaseSweep();
         if (hubClosed) return;
-      const affectedIds = [
-        ...swept.interruptedJobIds,
-        ...swept.noProgressJobIds,
-        ...swept.expiredQueuedJobIds,
-      ];
-      if (affectedIds.length > 0) {
-        void settleInterruptedRemoteBudgetsInternal([
-          ...swept.interruptedJobIds,
-          ...swept.noProgressJobIds,
-        ])
-          .then(async () => {
-            const seenRuns = new Set<string>();
-            for (const jid of affectedIds) {
-              const j = getWorkerJob(hubDb, jid);
-              if (j && j.managedBy === 'engine') {
-                const k = `${j.projectId}:${j.runId}`;
-                if (!seenRuns.has(k)) {
-                  seenRuns.add(k);
-                  await notifyRunWorkerJobEventInternal(j.projectId, j.runId);
-                  orchestratorWakeup.notify({
-                    projectId: j.projectId,
-                    runId: j.runId,
-                    reason: 'worker_lease_expired',
-                  });
-                }
-              }
-            }
-          })
-          .catch(() => {});
-      }
-      void flushPendingBudgetOutboxInternal(30).catch(() => {});
-      void flushPendingProjectBudgetNotificationsStepInternal().catch(() => {});
-      void reconcileOrphanBudgetReservationsStepInternal().catch(() => {});
-      void reconcilePendingHandoffsStepInternal(10).catch(() => {});
-      void reconcileWritebackCrashStepInternal(10).catch(() => {});
-      void sweepOrphanedWritebackLocksStepInternal().catch(() => {});
-      void sweepCancelledRunWorkerJobsStepInternal().catch(() => {});
-      void sweepUnreconciledEngineRunsStepInternal().catch(() => {});
+        void flushPendingBudgetOutboxInternal(30).catch(() => {});
+        void flushPendingProjectBudgetNotificationsStepInternal().catch(() => {});
+        void reconcileOrphanBudgetReservationsStepInternal().catch(() => {});
+        void reconcilePendingHandoffsStepInternal(10).catch(() => {});
+        void reconcileWritebackCrashStepInternal(10).catch(() => {});
+        void sweepOrphanedWritebackLocksStepInternal().catch(() => {});
+        void sweepCancelledRunWorkerJobsStepInternal().catch(() => {});
+        void sweepUnreconciledEngineRunsStepInternal().catch(() => {});
         void sweepOrchestratorQuestionsAndOutboxStepInternal().catch(() => {});
       } catch {
         // ignore sweeper errors while closing
@@ -3144,6 +3166,8 @@ export async function createHubManager(
                   runId?: unknown;
                   pauseReason?: unknown;
                   deliveryManagedByHub?: unknown;
+                  questionId?: unknown;
+                  status?: unknown;
                 }
               | undefined;
             const runId = typeof payload?.runId === 'string' ? payload.runId : '';
@@ -3164,15 +3188,14 @@ export async function createHubManager(
               }
               void notifyTaskLifecycle(projectId, projName, runId, ev.type);
               // M4-G3: Event-driven orchestrator wakeup on node/run failure or worker_attention (zero polling)
-              const evStatus = typeof (payload as { status?: unknown })?.status === 'string'
-                ? (payload as { status: string }).status
-                : '';
+              const evStatus = typeof payload?.status === 'string' ? payload.status : '';
               const evPause = typeof payload?.pauseReason === 'string' ? payload.pauseReason : '';
+              // An answer can expose another failed node. The command ledger skips answered attempts.
+              const isAnswer = ev.type === 'workflow/status' && typeof payload?.questionId === 'string';
               if (
                 (ev.type === 'node/status' || ev.type === 'workflow/status') &&
                 (evStatus === 'failed' ||
-                  evStatus === 'interrupted' ||
-                  evPause === 'worker_attention')
+                  (!isAnswer && (evStatus === 'interrupted' || evPause === 'worker_attention')))
               ) {
                 orchestratorWakeup.notify({
                   projectId,
@@ -3489,7 +3512,10 @@ export async function createHubManager(
                     ? patch.autoOrchestratorPrincipalId.trim()
                     : null
                   : (curSettings.autoOrchestratorPrincipalId ?? null);
-              if (effectiveAutoEnabled) {
+              if (
+                effectiveAutoEnabled &&
+                ('autoOrchestratorEnabled' in patch || 'autoOrchestratorPrincipalId' in patch)
+              ) {
                 if (!effectiveAutoPid || !isPrincipalActive(hubDb, effectiveAutoPid)) {
                   throw new Error(
                     'AUTO_ORCHESTRATOR_PRINCIPAL_REQUIRED: 开启事件驱动自动主控重规划前，必须显式绑定一个有效且未吊销的 orchestrator 主体。',
@@ -5525,6 +5551,7 @@ export async function createHubManager(
                     resumeCommitted = true;
                     try {
                       await flushPendingWorkerBudgetOutbox(hubDb, {
+                        onSettled: onWorkerBudgetSettled,
                         projectId: existingJob!.projectId,
                         runId: reassignReservation.runId,
                         resolveProjectDb: async () => ({
@@ -5616,30 +5643,7 @@ export async function createHubManager(
             case 'worker.sweepLeases': {
               // R8-02 / R9-02 / R10-03 / R11-02 / R21-06: Reuse the unified locked sweep helper
               // (locked pre-flush cutoffs + live `isUnstartedLeaseProtected` outbox check)!
-              const swept = await runLockedWorkerLeaseSweep();
-              if (swept.interruptedJobIds.length > 0 || swept.noProgressJobIds.length > 0) {
-                await settleInterruptedRemoteBudgetsInternal([
-                  ...swept.interruptedJobIds,
-                  ...swept.noProgressJobIds,
-                ]);
-                const seenSweepRuns = new Set<string>();
-                for (const jid of [...swept.interruptedJobIds, ...swept.noProgressJobIds]) {
-                  const j = getWorkerJob(hubDb, jid);
-                  if (j && j.managedBy === 'engine') {
-                    const k = `${j.projectId}:${j.runId}`;
-                    if (!seenSweepRuns.has(k)) {
-                      seenSweepRuns.add(k);
-                      await notifyRunWorkerJobEventInternal(j.projectId, j.runId);
-                      orchestratorWakeup.notify({
-                        projectId: j.projectId,
-                        runId: j.runId,
-                        reason: 'worker_lease_expired',
-                      });
-                    }
-                  }
-                }
-              }
-              return swept;
+              return runLockedWorkerLeaseSweep();
             }
 
             // ── M3: Open Ecosystem (ACP), Container Sandbox, Multi-User RBAC, Project Memory, Eval, Export & Retention ──
@@ -7129,6 +7133,7 @@ export async function createHubManager(
           // ignore
         }
       }
+      await orchestratorWakeup.waitForAllIdle();
       await runLarkOp(async () => {
         activeLarkHandlers = null;
         await larkAdapter?.stop().catch(() => {});

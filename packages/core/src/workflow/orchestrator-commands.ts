@@ -74,21 +74,22 @@ export function readAuthoritativeNodeDiagnosticSync(
 ): {
   diagnosticCode: string | null;
   placementKind: string | null;
+  workerJobId: string | null;
   hasAttempt: boolean;
 } {
   const row = projDb
     .prepare(
-      `select diagnostic_code, placement_kind
+      `select diagnostic_code, placement_kind, worker_job_id
        from execution_attempts
        where run_id = ? and node_id = ? and attempt_generation = ?
        order by started_at desc, rowid desc
        limit 1`,
     )
     .get(runId, nodeId, attemptGeneration) as
-    | { diagnostic_code: string | null; placement_kind: string | null }
+    | { diagnostic_code: string | null; placement_kind: string | null; worker_job_id: string | null }
     | undefined;
   if (!row) {
-    return { diagnosticCode: null, placementKind: null, hasAttempt: false };
+    return { diagnosticCode: null, placementKind: null, workerJobId: null, hasAttempt: false };
   }
   const code = row.diagnostic_code && row.diagnostic_code.trim().length > 0
     ? row.diagnostic_code.trim()
@@ -96,6 +97,7 @@ export function readAuthoritativeNodeDiagnosticSync(
   return {
     diagnosticCode: code,
     placementKind: row.placement_kind ?? null,
+    workerJobId: row.worker_job_id,
     hasAttempt: true,
   };
 }

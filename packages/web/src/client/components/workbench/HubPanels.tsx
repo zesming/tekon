@@ -1198,8 +1198,7 @@ export function TokensSettingsPanel({
                 disabled={savingAutoOrch}
                 onChange={async (e) => {
                   const nextEnabled = e.target.checked;
-                  const targetPid = autoOrchPrincipalId || orchPrincipals[0]?.id || '';
-                  if (nextEnabled && !targetPid) {
+                  if (nextEnabled && !autoOrchPrincipalId) {
                     onNotify('请先签发并选择一个有效的主控主体令牌');
                     return;
                   }
@@ -1207,7 +1206,7 @@ export function TokensSettingsPanel({
                   try {
                     const res = await rpc.call('hub.updateSettings', {
                       autoOrchestratorEnabled: nextEnabled,
-                      autoOrchestratorPrincipalId: nextEnabled ? targetPid : autoOrchPrincipalId || null,
+                      autoOrchestratorPrincipalId: autoOrchPrincipalId || null,
                     });
                     const st = res.settings as {
                       autoOrchestratorEnabled?: boolean;
@@ -1235,31 +1234,42 @@ export function TokensSettingsPanel({
                 disabled={savingAutoOrch}
                 onChange={async (e) => {
                   const pid = e.target.value;
-                  setAutoOrchPrincipalId(pid);
-                  if (autoOrchEnabled && pid) {
+                  if (autoOrchEnabled) {
                     setSavingAutoOrch(true);
                     try {
                       await rpc.call('hub.updateSettings', {
                         autoOrchestratorEnabled: true,
                         autoOrchestratorPrincipalId: pid,
                       });
+                      setAutoOrchPrincipalId(pid);
                       onNotify(`已切换自动主控主体至 ${pid}`);
                     } catch (err) {
                       onNotify(err instanceof Error ? err.message : '切换自动主控主体失败');
                     } finally {
                       setSavingAutoOrch(false);
                     }
+                  } else {
+                    setAutoOrchPrincipalId(pid);
                   }
                 }}
                 style={{ fontSize: 12, padding: '4px 8px', borderRadius: 6 }}
               >
-                <option value="">-- 选择主控主体 --</option>
+                <option disabled={autoOrchEnabled} value="">-- 选择主控主体 --</option>
                 {orchPrincipals.map((op) => (
                   <option key={op.id} value={op.id}>
                     {op.label} ({op.id})
                   </option>
                 ))}
               </select>
+            </div>
+          ) : null}
+          {autoOrchEnabled &&
+          (!autoOrchPrincipalId || !orchPrincipals.some((op) => op.id === autoOrchPrincipalId)) ? (
+            <div
+              data-testid="auto-orchestrator-invalid-principal-hint"
+              style={{ fontSize: 11.5, color: 'var(--text-t)', marginTop: 7 }}
+            >
+              当前绑定主体已失效，自动重规划已停用。
             </div>
           ) : null}
         </div>

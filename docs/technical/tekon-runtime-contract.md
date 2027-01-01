@@ -1,6 +1,6 @@
 # Tekon 运行时与 Harness 集成合同
 
-2027-01-01 · 适用 `v0.51.0`（当前版本以根 `package.json` 为准）· 状态：现行维护合同（§13 中 G0/G4/G2 已落地，G3/G1 为演进规划）；验证结果见[正式审阅入口](../reviews/current.md) · [文档总索引](../README.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)
+2027-01-01 · 适用 `v0.52.0`（当前版本以根 `package.json` 为准）· 状态：现行维护合同（§13 中 G0/G4/G2 已验收，G3 为实现候选且待复验，G1 为演进规划）；验证结果见[正式审阅入口](../reviews/current.md) · [文档总索引](../README.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)
 
 本文归并已落地的计划受理、Session/Job、运行控制和 Provider 边界。产品范围见[产品说明](../product/tekon-current-product-scope.md)，操作见[手册](../manual/tekon-user-manual.md)。规范描述预期不变式，不以本文代替发布验收。
 
@@ -155,9 +155,9 @@ DSH 要求 Node `^22.19.0 || >=24.0.0`，Tekon 主合同为 `^20.19.0 || >=22.12
 
 1. **双表回溯与审计链覆盖**：保持历史 `role_runs` 外键与恢复约束不变，Schema v9 增量引入 `execution_attempts`（`kind = node | planning | followup | repair | external`，允许 `node_id = null`）、`provider_invocations`、`blueprint_versions`、`external_tasks` 与 `evidence_items`。每次执行落盘 `.tekon/runs/<runId>/attempts/<attemptId>/prompt.redacted.md` 与 `context-manifest.json`（位于 4 段 `outputDir` 之外，保住 Codex 路径合同）。工作台关键决策经 `audit_events` 哈希链留档，`audit.verifyDetailed(runId)` 区分链完整但零覆盖（`coverageStatus: 'empty'`）与有效覆盖（`'present'`）。
 2. **上下文效率与增量复用**：同角色默认无状态（`auto` 走稳定前缀以命中 Provider Prompt Cache）；仅 `contextMode: 'reuse'` 且同时满足匹配键（driver/model/effort/systemPromptHash/workspaceMode）一致、非 `worktree`、5 分钟 TTL 与无中途压缩/返工四条件时走 Delta Prompt。Claude 与 Codex 的缓存命中率统一归一至 `[0, 100]`，并保留 `cacheWriteTokens` 与 `costUsd`；适配器 `--resume` 回退收窄至显式 `session_not_found` 失败。
-3. **只读沙箱、源码快照与确认点 CAS**：`workspace: 'none'` 节点由适配器强制只读沙箱（Codex `--sandbox read-only`，Claude 禁用 `Edit`/`Write`/`NotebookEdit` 且 Bash 白名单收敛至 `git status/diff/log`，AGY `--sandbox --mode plan`）；上游 `worktree` 节点提升提交后记录 `workflow_instances.source_commit`，下游只读节点自动挂载该提交的 detached 只读工作树并在 `finally` 释放。`approveCheckpoint` 按 `decision_version` / `expectedNodeId` / `expectedAttemptGeneration` 做 CAS 校验，过期拒绝为 `CHECKPOINT_STALE`（HTTP 409）。
+3. **只读沙箱、源码快照与确认点 CAS**：`workspace: 'none'` 节点由适配器强制只读沙箱（Codex `--sandbox read-only`，Claude 禁用 `Edit`/`Write`/`NotebookEdit` 且 Bash 白名单收敛至 `git status/diff/log`，AGY `--sandbox` 配合会话级只读规则）；上游 `worktree` 节点提升提交后记录 `workflow_instances.source_commit`，下游只读节点自动挂载该提交的 detached 只读工作树并在 `finally` 释放。`approveCheckpoint` 按 `decision_version` / `expectedNodeId` / `expectedAttemptGeneration` 做 CAS 校验，过期拒绝为 `CHECKPOINT_STALE`（HTTP 409）。
 4. **跨 Agent 外部任务交接（P1-A）**：沿用封闭 `workflow_instances.status = 'paused'`，扩展 `pause_reason = 'awaiting_external'`。能力路由遵循「本机确定性模拟器 CLI（`xcrun`/`idb`/`adb`/`hdc`） > 本机 Agent 能力 > 外部交接」。`external_tasks` 经 `offered → submitted → verified → completed`（或 `rejected`/`expired`/`cancelled`）流转，回传强制验证 `handoffToken` 的 SHA-256 恒时比对、有效期、输入指纹/提交绑定、幂等键与凭据扫描；二进制证据经 `EvidenceStore` 落盘 `.tekon/runs/<runId>/evidence/<sha256>.<ext>`（拒软链/越界，单文件 ≤20MB、单次 ≤50MB）。
-5. **原生 Antigravity（`agy`）适配器与只读输出契约（v0.43.0）**：`agy` 注册为内置 Provider，默认采用 `--input-format stream-json --output-format stream-json` 经 stdin 传入 prompt 以避免大上下文触发 argv `E2BIG`（历史 `arg-append` 快照路径按完整 `-p=<prompt>`+NUL 强制 96 KiB 跨平台 UTF-8 字节上限预检，超限报 `AGY_PROMPT_TOO_LARGE` 且不静默截断），支持 6 档 `--effort`、`--model`、`--resume` 与基于结构化错误/stderr 的 `session_not_found` 全量回退（严格限定缺失主语为 `session`/`thread`/`conversation`，排除权限/认证/429/API key/token 错误并覆盖 exit-0 协议错误）。`agy` 适配器按 Provider 身份拒绝任意未受控自定义 `args`（不依赖命令名 basename），合并 `permissionProfile.sandbox === 'read-only'` 与 `readOnlyWorkspace` 取最严只读姿态（`--sandbox --mode plan`）；可写工作区仅支持 `approval !== 'on-request'`（`--mode accept-edits`），当可写节点声明 `approval === 'on-request'` 时按 fail-closed 拒绝（`AGY_APPROVAL_UNSUPPORTED`，因 `agy --mode` 仅支持 `plan`/`accept-edits`/`auto` 而无独立逐项审批标志，不留继承外部自动编辑配置的窗口）；可写 `--add-dir` 统一 `realpathSync` 祖先规范化并按平台路径分隔符逐段校验无 `..` 穿越与软链逃逸。需明确：`agy` CLI 自身未提供细粒度工具拒绝列表与独立网络出口阻断参数，相关策略属于提示与上层网关边界而非 OS 沙箱。所有 Provider 探测与 preflight 均按 Provider 精确隔离环境变量并通过 `passthroughEnvSchema` 拦截 `NODE_OPTIONS` 等保留变量（AGY 仅放行基础变量、`GOOGLE_API_KEY` 及 `AGY_*`/`ANTIGRAVITY_*`/`GEMINI_*`）。`workspace: none` 只读节点统一采用严格 stdout-only 纯 Markdown + 末尾专用 ```` ```tekon-handoff ```` 围栏契约（不读取输出目录残留文件，绝不触碰正文普通 ```` ```json ```` 块；纯交接块无正文或缺失必选产物时返回失败诊断，合法短正文按非空正常固化）；Web 管理端以纯 React 虚拟 DOM 安全渲染 Markdown（禁止原始 HTML 与 `javascript:`/`data:` 协议链接）。
+5. **原生 Antigravity（`agy`）适配器与只读输出契约（v0.43.0）**：`agy` 注册为内置 Provider，默认采用 `--input-format stream-json --output-format stream-json` 经 stdin 传入 prompt 以避免大上下文触发 argv `E2BIG`（历史 `arg-append` 快照路径按完整 `-p=<prompt>`+NUL 强制 96 KiB 跨平台 UTF-8 字节上限预检，超限报 `AGY_PROMPT_TOO_LARGE` 且不静默截断），支持 6 档 `--effort`、`--model`、`--resume` 与基于结构化错误/stderr 的 `session_not_found` 全量回退（严格限定缺失主语为 `session`/`thread`/`conversation`，排除权限/认证/429/API key/token 错误并覆盖 exit-0 协议错误）。`agy` 适配器按 Provider 身份拒绝任意未受控自定义 `args`（不依赖命令名 basename），合并 `permissionProfile.sandbox === 'read-only'` 与 `readOnlyWorkspace` 取最严只读姿态（`--sandbox`、会话设置 `agentMode: ""`、拒绝 `write_file(*)`、仅列出只读检查命令，不传 `--add-dir`）；可写工作区仅支持 `approval !== 'on-request'`（`--mode auto --sandbox`，由终端沙箱和 AGY 决定命令能否自动运行），当可写节点声明 `approval === 'on-request'` 时按 fail-closed 拒绝（`AGY_APPROVAL_UNSUPPORTED`，因 `agy --mode` 仅支持 `plan`/`accept-edits`/`auto` 而无独立逐项审批标志，不留继承外部自动编辑配置的窗口）；可写 `--add-dir` 统一 `realpathSync` 祖先规范化并按平台路径分隔符逐段校验无 `..` 穿越与软链逃逸。[AGY 执行模式](https://antigravity.google/docs/cli/modes/)受平台和账号策略限制，自动模式不可用时可能退回默认审批模式。[无头执行](https://antigravity.google/docs/cli/headless/)无法取得交互批准时工具仍可能被拒绝。Tekon 不使用全局跳过权限选项，CLI 的[工具规则](https://antigravity.google/docs/permissions/?tab=cli)不等同于操作系统级只读挂载。所有 Provider 探测与 preflight 均按 Provider 精确隔离环境变量并通过 `passthroughEnvSchema` 拦截 `NODE_OPTIONS` 等保留变量（AGY 仅放行基础变量、`GOOGLE_API_KEY` 及 `AGY_*`/`ANTIGRAVITY_*`/`GEMINI_*`）。`workspace: none` 只读节点统一采用严格 stdout-only 纯 Markdown + 末尾专用 ```` ```tekon-handoff ```` 围栏契约（不读取输出目录残留文件，绝不触碰正文普通 ```` ```json ```` 块；纯交接块无正文或缺失必选产物时返回失败诊断，合法短正文按非空正常固化）；Web 管理端以纯 React 虚拟 DOM 安全渲染 Markdown（禁止原始 HTML 与 `javascript:`/`data:` 协议链接）。
 
 ## 11. M1a ADE 核心闭环合同（v0.44.0 / Schema v10）
 
@@ -178,9 +178,9 @@ DSH 要求 Node `^22.19.0 || >=24.0.0`，Tekon 主合同为 `^20.19.0 || >=22.12
 5. **Run 级硬熔断（Project Schema v12 / Hub Schema v5）**：每个 Run 按 token、估算费用（USD）、attempt 次数、改派次数与并行扇出数实施硬上限，覆盖本地节点、容灾链、返工循环及远端 Worker Outbox 核算。触顶自动将 Run 转入 `paused`（`pause_reason = 'budget_exceeded'`）并通知人工，永不自动放宽，仅人工显式提高预算或授权后恢复。
 6. **强容器模式与现行限制**：`sandboxMode: container` 在没有可用运行时时拒绝执行，不降级到宿主进程；容器挂载严格屏蔽宿主敏感目录与 `~/.tekon`，仅放行精确单任务代码叶子目录 `tekon-wexec-.../workspace`。默认 `--network=none`；`allowContainerNetwork: true` 时 Docker/Podman 使用 `bridge`、Apple container 使用 `default`，即不受限出网，不是端点白名单。容器内不注入任何模型凭据并拦截 `OPENAI_`、`ANTHROPIC_`、`GEMINI_`、`GOOGLE_`、`GH_` 等前缀的环境变量，因此当前只适合不调用模型 API 的执行器。宿主进程模式下，Agent 子进程与 Worker 同一用户，可以读取该用户的 `gh` 登录态（`~/.config/gh`），Tekon 不能阻止其自行推送。
 
-## 13. 双层主控与 Worker 协同合同（G0 / G4 / G2 已落地，G3 / G1 规划中）
+## 13. 双层主控与 Worker 协同合同（G0 / G4 / G2 已验收，G3 实现候选，G1 规划中）
 
-本节记录双层主控协同架构合同：其中 `G0`（v0.49.0）、`G4`（v0.50.0）与 `G2`（v0.51.0，受限 `orchestrator` 主体、8 条受控命令、权威失败分类与正交人工提问）已落地；`G3`（事件驱动自动重规划与单调风险包络自动应用）与 `G1`（常驻主控薄会话与三视图工作台）为后续演进规划，产品方案与分期见 [ADE 产品蓝图 §9](../product/tekon-ade-product-blueprint.md)。
+本节记录双层主控协同架构合同：其中 `G0`（v0.49.0）、`G4`（v0.50.0）、`G2`（v0.51.0）与 `G3`（v0.52.0，事件驱动单 Owner 唤醒与单调风险包络重规划）实现候选已完成；`G1`（常驻主控薄会话与三视图工作台）为后续演进规划，产品方案与分期见 [ADE 产品蓝图 §9](../product/tekon-ade-product-blueprint.md)。
 
 ### 13.1 主控命令契约
 
@@ -214,3 +214,26 @@ DSH 要求 Node `^22.19.0 || >=24.0.0`，Tekon 主合同为 `^20.19.0 || >=22.12
 3. 主控 Agent 只经 13.1 的命令访问状态机。
 
 签名公钥支持轮换，但只有一个签发者；不做多主、选主或 Worker 间点对点通信。
+
+### 13.6 M4-G3 事件驱动重规划合同（v0.52.0 候选）
+
+1. **事件触发与单 Owner**：Hub 通过节点状态、Run 状态和 Worker 租约/作业事件触发唤醒，并在每个 `(projectId, runId)` 上串行处理。每次决策从持久化投影重建，不依赖常驻主控会话或全域事件日志。项目挂载时做一次补偿扫描；无周期主控轮询。
+2. **显式授权与吊销**：自动重规划默认关闭。Owner 必须绑定作用域有效的 `orchestrator` 主体才能开启。每次唤醒重新检查主体有效期、吊销状态和项目范围。主体失效即停止自动操作，且不妨碍用户保存其他 Hub 设置。
+3. **已确认基线与节点事实**：人工确认通过 `workbench.blueprint.confirmed` 审计载荷保存解析后的 `envelopeNodes`，运行时修订以最近一条确认载荷作为能力包络基线。对已通过、活跃、运行中或等待人工门禁的节点，自动修订和人工确认均核对当前持久化执行定义，包括合并行为、上下文模式 `contextMode`、产物键 `docKey` 与产物声明 `expectedDoc`。已执行节点不允许通过重新确认改写。缺少可验证基线或受保护节点定义时转人工审阅。
+4. **单调风险约束**：自动修订不得扩大写权限或写域，不得新增执行器或信任域，不得放宽 Worker 固定绑定、本机限制、目标 OS、执行目标或容灾策略。删除显式 `local` 需要审阅。若基线全部显式限定本机，新增或换名的节点也须显式保留 `local`。省略位置或指定远端均记录 `TRUST_ZONE_ADDED`。确认快照按有效容灾策略保存允许自动切换的备用驱动集合，修订时只允许保留或收窄。尚未通过的 `confirmAfter` 门禁及其对现有下游节点的依赖必须保留。新增或换名的可写节点必须直接或间接依赖每个未通过的基线确认点，否则记录 `GATE_DOWNGRADED`。风险越界或无法证明时暂停至 `blueprint_review`，将结构化违规原因关联当前蓝图版本；人工确认后保留受保护节点并刷新确认基线。
+5. **执行与预算约束**：确定性或无法证明可重试的失败不得通过蓝图修订重新调度。自动改派与重试沿用命令控制面的权威诊断、退出证明和预算准入，包括已结算与已预留额度。若同一修订移除有权威失败记录的节点并新增远端节点，控制面无法确认两项工作相互独立，记录 `REASSIGNMENT_REVIEW_REQUIRED` 并转人工审阅，待审期间不派发也不扣改派额度。替换节点按现有节点和执行历史中的最高代次递增。调度器在读取节点时记录蓝图版本，在本机领取、远端入队、锚定及放置失败写回时核对锁定状态、蓝图版本和节点代次。旧波次的阻断结果不能改写待审状态或发布阻断事件。即使没有执行历史的待执行节点被删除后同名重建，旧波次也会失效并按新依赖重算。
+6. **Worker 失败分流**：仅当前代次的权威诊断可以触发自动重调度。旧远端任务尚未启动或已有退出证明，且账务结清后才允许改派。主控复用 Worker 路由器检查项目范围、执行器、认证、能力、系统和写回要求，排除刚失败的设备。
+7. **人工权限保持**：自动主控不确认扩大风险包络、不批准检查点、跨信任域或合并冲突，也不修改预算，不执行 push、创建 PR、合入或上线。自动应用、风险审阅及人工答复均通过现有蓝图版本、审计和提问记录留痕。M4-G3 不新增 Project 或 Hub 数据库表与列。
+
+### 13.7 M4-G3 故障分流
+
+| 当前事实或错误码 | 控制面动作 |
+| --- | --- |
+| `rate-limited`、`provider-unavailable`、`network-unreachable`、`server-timeout`、`lease_expired` | 软偏好且有合格备机时调用 `reassignNode`，否则调用 `retryNode`，沿用原放置约束。Worker 自报故障不能授予可重试资格。 |
+| `WORKER_BUDGET_SETTLEMENT_PENDING`、`WORKER_BUDGET_RESERVATION_ACTIVE`、`WORKER_ADJUSTMENT_SETTLEMENT_PENDING`、`WORKER_REASSIGN_INTENT_PENDING` | 等待账务收敛。预算出箱完成会通知对应的项目和 Run，唤醒命令独立取得生命周期锁。 |
+| `REMOTE_STOP_IN_FLIGHT`、`NODE_REMOTE_JOB_ACTIVE`、`NODE_OWNERSHIP_ACTIVE`、`WRITEBACK_COMMIT_PENDING` | 在途任务保留原所有权，等待后续事件。版本或代次竞争时放弃旧决策。 |
+| `WORKER_PROCESS_EXIT_UNVERIFIED`、`NODE_REMOTE_JOB_UNVERIFIED`、`NODE_PROCESS_EXIT_UNVERIFIED`、永久账务异常 | 不释放所有权，不改派。通过 `askHuman` 请求核查。远端节点仍在 `worker_attention` 时，该阻塞优先于问题状态。 |
+| `not-authenticated`、`policy_denied` 等确定性故障或未知诊断 | 直接提问，保持代次。答复后若 Run 仍为 `failed`，Hub 重新评估其他故障。存在开放问题时暂缓提问，命令账本按节点和代次避免答复后或重新挂载时重复提问。 |
+| `RUN_BUDGET_EXCEEDED` | 未熔断的准入拒绝转人工提问。已经或刚刚触发硬熔断的 Run 保持 `budget_exceeded`，由预算通知处理。 |
+
+同一 Hub 进程内以项目和 Run 为单位串行评估。域事件可合并，挂载时补扫失败和中断节点。该机制不提供跨进程选主或全域事件重放。
