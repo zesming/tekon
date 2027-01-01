@@ -50,6 +50,16 @@ import {
 } from '../runtime/provider-diagnostics.js';
 import { classifyLocalFailureDiagnosticCode } from './orchestrator-failure-policy.js';
 import {
+  automaticFallbackDrivers,
+  isPersistedNodeProtected,
+  protectedNodeViolations,
+  toLogicalBlueprintNodeId,
+  type EnvelopeNodeSpec,
+  type RiskEnvelopeViolation,
+} from './risk-envelope.js';
+import {
+  readRevisionNodes,
+  billOrchestratorReassignment,
   executeAnswerRunQuestion,
   executeOrchestratorAskHuman,
   executeOrchestratorCancelRun,
@@ -414,7 +424,8 @@ export interface BlueprintVersionRecord {
     | 'replan'
     | 'confirmed'
     | 'orchestrator_propose'
-    | 'orchestrator_revise';
+    | 'orchestrator_revise'
+    | 'orchestrator_auto_revise';
   blueprint: DynamicBlueprint;
   summary: string | null;
   note: string | null;
@@ -504,6 +515,7 @@ export interface TaskDetailView {
   blueprintStatus: BlueprintStatus | null;
   blueprintOriginPrincipalId?: string | null;
   blueprintOriginSource?: string | null;
+  blueprintEnvelopeViolations?: RiskEnvelopeViolation[];
   blueprint: DynamicBlueprint | null;
   questions?: RunQuestionView[];
   currentNodeId: string | null;
@@ -2319,6 +2331,36 @@ export function createWorkbenchRuntime(
       nodes,
     );
 
+    let blueprintEnvelopeViolations: RiskEnvelopeViolation[] = [];
+    if (row.blueprint_status === 'review') {
+      const latestBpVerRow = db
+        .prepare('select version from blueprint_versions where run_id = ? order by version desc limit 1')
+        .get(runId) as { version: number } | undefined;
+      const latestReviewAudit = db
+        .prepare(
+          `select payload from audit_events
+           where run_id = ? and type = 'orchestrator.blueprint.review_required'
+           order by rowid desc limit 1`,
+        )
+        .get(runId) as { payload: string } | undefined;
+      if (latestBpVerRow && latestReviewAudit?.payload) {
+        try {
+          const parsed = JSON.parse(latestReviewAudit.payload) as {
+            blueprintVersion?: number;
+            violations?: RiskEnvelopeViolation[];
+          };
+          if (
+            parsed.blueprintVersion === latestBpVerRow.version &&
+            Array.isArray(parsed.violations)
+          ) {
+            blueprintEnvelopeViolations = parsed.violations;
+          }
+        } catch {
+          // ignore malformed audit payload
+        }
+      }
+    }
+
     return {
       runId: row.run_id,
       sessionId: getSessionIdForRun(runId),
@@ -2342,6 +2384,7 @@ export function createWorkbenchRuntime(
       blueprintStatus: row.blueprint_status,
       blueprintOriginPrincipalId: row.blueprint_origin_principal_id ?? null,
       blueprintOriginSource: row.blueprint_origin_source ?? null,
+      blueprintEnvelopeViolations,
       blueprint,
       questions: listRunQuestionsSync(db, runId, { nowIso: new Date().toISOString(), limit: 50 }).items,
       currentNodeId: row.current_node_id,
@@ -2535,6 +2578,7 @@ export function createWorkbenchRuntime(
   }
 
   type ExecutableNodeRow = {
+    blueprint_version: number | null;
     id: string;
     name: string | null;
     role: Role;
@@ -3246,12 +3290,13 @@ export function createWorkbenchRuntime(
                   placement_json, ephemeral_placement_override_json, is_parallel_writable, write_scope_sha256,
                   active_owner_kind, active_worker_job_id, active_worker_attempt,
                   resolved_worker_id, pause_reason, attention_message,
-                  input_source_commit, effective_output_commit
+                  input_source_commit, effective_output_commit,
+                  (select max(version) from blueprint_versions where run_id = ?) as blueprint_version
            from nodes
            where run_id = ?
            order by node_order asc, id asc`,
         )
-        .all(runId) as ExecutableNodeRow[];
+        .all(runId, runId) as ExecutableNodeRow[];
 
     const parseDeps = (raw: string | null): string[] => {
       if (!raw) return [];
@@ -4004,8 +4049,8 @@ export function createWorkbenchRuntime(
         ).run(waveStartRecomputeSeq, runId);
       });
 
-      if (outcomes.some((o) => o.outcome === 'remote_dispatched')) {
-        // Check if a remote sibling completed while local siblings in this wave were running (closes B-MF-10!)
+      if (outcomes.some(o => o.outcome === 'remote_dispatched' || o.outcome === 'superseded')) {
+        // Re-read the wave after a remote completion or a blueprint revision before claim.
         const latestSeqRow = db
           .prepare('select recompute_requested_seq from workflow_instances where id = ?')
           .get(runId) as { recompute_requested_seq: number | null } | undefined;
@@ -4014,10 +4059,7 @@ export function createWorkbenchRuntime(
         }
         return;
       }
-
-      if (outcomes.some((o) => o.outcome !== 'passed')) {
-        return;
-      }
+      if (outcomes.some(o => o.outcome !== 'passed')) return;
     }
 
     // MF-15: Before marking run passed, verify every committed node branch is in delivery ref history (3-state Git probe! B5-MF-06)
@@ -4661,6 +4703,7 @@ export function createWorkbenchRuntime(
     | 'failed'
     | 'cancelled'
     | 'remote_dispatched'
+    | 'superseded'
   > {
     const nowIso = () => new Date().toISOString();
     {
@@ -4688,6 +4731,16 @@ export function createWorkbenchRuntime(
       const model = node.resolved_model ?? frozenRole.model;
       const effort = node.resolved_effort ?? frozenRole.effort;
       const attemptGen = node.attempt_generation ?? 1;
+      // An unclaimed node deleted and re-added across revisions can reuse its generation.
+      const blueprintChanged = () =>
+        node.blueprint_version !== null &&
+        !db
+          .prepare(
+            `select 1 from workflow_instances
+             where id = ? and blueprint_status = 'locked'
+               and (select max(version) from blueprint_versions where run_id = ?) = ?`,
+          )
+          .get(runId, runId, node.blueprint_version);
       const attemptId = `att_${randomUUID()}`;
       const isReadOnlyWorkspace = node.workspace === 'none';
 
@@ -5203,9 +5256,10 @@ export function createWorkbenchRuntime(
         // Zero external_tasks and zero Hub Jobs! Persist PLACEMENT_BLOCKED + durable freeze outbox (closes B-MF-14 / R12-02!)
         const blockedAt = nowIso();
         let blockedFreezeInfo: { freezeEpoch: number; outboxDedupKey: string } | null = null;
-        await writeQueue.enqueue(() => {
+        const applied = await writeQueue.enqueue(() => {
           const tx = db.transaction(() => {
-            db.prepare(
+            if (blueprintChanged()) return false;
+            const blocked = db.prepare(
               `update nodes
                set status = 'blocked',
                    pause_reason = 'worker_attention',
@@ -5215,8 +5269,9 @@ export function createWorkbenchRuntime(
                    active_worker_attempt = null,
                    attention_message = ?,
                    updated_at = ?
-               where id = ?`,
-            ).run(placementDecision.attentionMessage, blockedAt, node.id);
+               where id = ? and attempt_generation = ?`,
+            ).run(placementDecision.attentionMessage, blockedAt, node.id, attemptGen);
+            if (!blocked.changes) return false;
             db.prepare(
               `update workflow_instances
                set status = 'paused',
@@ -5234,9 +5289,11 @@ export function createWorkbenchRuntime(
               `placement_blocked_${node.id}_g${attemptGen}`,
               blockedAt,
             );
+            return true;
           });
-          tx.immediate();
+          return tx.immediate();
         });
+        if (!applied) return 'superseded';
         if (placementHubBridge && blockedFreezeInfo !== null) {
           const bfi = blockedFreezeInfo as { freezeEpoch: number; outboxDedupKey: string };
           await deliverLockedFreezeForRun(runId, bfi.freezeEpoch, {
@@ -5269,23 +5326,25 @@ export function createWorkbenchRuntime(
           code: string,
           reason: string,
           reprobableMode?: 'local' | 'pin' | 'prefer',
-        ) => {
+        ): Promise<'paused' | 'superseded'> => {
           const failAt = nowIso();
           const msg = reprobableMode
             ? formatPlacementBlockedMessage(reprobableMode, 'GIT_PROBE_FAILED', `${code}: ${reason}`)
             : `${code}: ${reason}`;
           let admissionFreezeInfo: { freezeEpoch: number; outboxDedupKey: string } | null = null;
-          await writeQueue.enqueue(() => {
+          const applied = await writeQueue.enqueue(() => {
             const tx = db.transaction(() => {
-              db.prepare(
+              if (blueprintChanged()) return false;
+              const blocked = db.prepare(
                 `update nodes
                  set status = 'blocked',
                      pause_reason = 'worker_attention',
                      attention_message = ?,
                      updated_at = ?
                  where id = ? and run_id = ?
-                   and active_owner_kind is null and active_worker_job_id is null`,
-              ).run(msg, failAt, node.id, runId);
+                   and active_owner_kind is null and active_worker_job_id is null and attempt_generation = ?`,
+              ).run(msg, failAt, node.id, runId, attemptGen);
+              if (!blocked.changes) return false;
               const derivedAdm = deriveRunDecisionFactsInTx(runId);
               db.prepare(
                 `update workflow_instances
@@ -5305,9 +5364,11 @@ export function createWorkbenchRuntime(
                   failAt,
                 );
               }
+              return true;
             });
-            tx.immediate();
+            return tx.immediate();
           });
+          if (!applied) return 'superseded';
           if (admissionFreezeInfo !== null) {
             const afi = admissionFreezeInfo as { freezeEpoch: number; outboxDedupKey: string };
             await deliverLockedFreezeForRun(runId, afi.freezeEpoch, {
@@ -5330,22 +5391,21 @@ export function createWorkbenchRuntime(
             status: 'paused',
             pauseReason: 'worker_attention',
           });
+          return 'paused';
         };
         if (!isReadOnlyWorkspace && (!isGitRepo || !effectiveSourceCommit)) {
-          await persistRemoteAdmissionFailure(
+          return persistRemoteAdmissionFailure(
             'WRITEBACK_SOURCE_COMMIT_MISSING',
             '可写远端节点必须在有效 Git 仓库且具备基线提交后才可派发。',
             effectivePlacement.mode,
           );
-          return 'paused';
         }
         const requiredLocalMcps = (frozenRole.mcps ?? []).filter((m) => m.required);
         if (requiredLocalMcps.length > 0) {
-          await persistRemoteAdmissionFailure(
+          return persistRemoteAdmissionFailure(
             'REMOTE_REQUIRED_MCP_UNSUPPORTED',
             `角色 '${node.role}' 依赖必需本地 MCP (${requiredLocalMcps.map((m) => m.id).join(', ')})，暂不支持派发到远端 Worker。`,
           );
-          return 'paused';
         }
         // M4-G4 First-Class Remote Worker Dispatch (Attach-First: zero external_tasks!)
         const rawPkgRemote = contextManager.inspectNodeContext({ runId, nodeId: node.id });
@@ -5372,18 +5432,16 @@ export function createWorkbenchRuntime(
           try {
             parsedWs = JSON.parse(node.write_scope_json);
           } catch {
-            await persistRemoteAdmissionFailure(
+            return persistRemoteAdmissionFailure(
               'WRITEBACK_SCOPE_CORRUPTED',
               '节点冻结 write_scope_json 损坏，拒绝降级为无限制远端写回。',
             );
-            return 'paused';
           }
           if (!Array.isArray(parsedWs) || !parsedWs.every((x): x is string => typeof x === 'string')) {
-            await persistRemoteAdmissionFailure(
+            return persistRemoteAdmissionFailure(
               'WRITEBACK_SCOPE_CORRUPTED',
               '节点冻结 write_scope_json 格式非法，拒绝派发。',
             );
-            return 'paused';
           }
           writeScopeList = parsedWs;
           if (node.write_scope_sha256) {
@@ -5391,20 +5449,18 @@ export function createWorkbenchRuntime(
               .update(JSON.stringify([...writeScopeList].sort()))
               .digest('hex');
             if (actualSha !== node.write_scope_sha256) {
-              await persistRemoteAdmissionFailure(
+              return persistRemoteAdmissionFailure(
                 'WRITEBACK_SCOPE_CORRUPTED',
                 '节点写域摘要与冻结值不匹配，拒绝派发。',
               );
-              return 'paused';
             }
           }
         }
         if (Number(node.is_parallel_writable ?? 0) === 1 && writeScopeList.length === 0) {
-          await persistRemoteAdmissionFailure(
+          return persistRemoteAdmissionFailure(
             'PARALLEL_WRITE_SCOPE_MISSING',
             '并行可写远端节点缺少非空 writeScope，拒绝派发。',
           );
-          return 'paused';
         }
 
         const writebackReq = !isReadOnlyWorkspace && isGitRepo;
@@ -5425,7 +5481,7 @@ export function createWorkbenchRuntime(
         let anchorCommittedInProject = false;
         let engineJob: WorkerJobRecord | null = null;
         let needsApproval = false;
-        let preDispatchAbortStatus: 'cancelled' | 'paused' | null = null;
+        let preDispatchAbortStatus: 'cancelled' | 'paused' | 'superseded' | null = null;
         let dispatchFreezeInfo: { freezeEpoch: number; outboxDedupKey: string } | null = null;
         await withProjectLifecycleLock(repoPath, async () => {
           if (signal.aborted) {
@@ -5471,6 +5527,15 @@ export function createWorkbenchRuntime(
             return;
           }
 
+          if (
+            blueprintChanged() ||
+            !db
+              .prepare('select 1 from nodes where id = ? and run_id = ? and attempt_generation = ?')
+              .get(node.id, runId, attemptGen)
+          ) {
+            preDispatchAbortStatus = 'superseded';
+            return;
+          }
           // Attach-First Step 1: Enqueue engine job in Hub with `anchor_committed = 0` (Poll cannot claim yet!)
           const enq = await placementHubBridge.enqueueEngineJob({
             projectId: placementHubBridge.projectId,
@@ -5568,6 +5633,10 @@ export function createWorkbenchRuntime(
                 wfAnchorCheck.pause_reason === 'confirm_checkpoint' ||
                 wfAnchorCheck.pause_reason === 'user_pause'
               ) {
+                return;
+              }
+              if (blueprintChanged()) {
+                preDispatchAbortStatus = 'superseded';
                 return;
               }
               const anchorUpd = db
@@ -5730,6 +5799,7 @@ export function createWorkbenchRuntime(
       const preClaimNodeStatus: NodeStatus =
         node.status === 'needs-revision' ? 'needs-revision' : 'pending';
       let localClaimed = false;
+      let claimSuperseded = false;
       await writeQueue.enqueue(() => {
         const tx = db.transaction(() => {
           const wfCheck = db
@@ -5784,6 +5854,10 @@ export function createWorkbenchRuntime(
             ).run(derivedQ.status, derivedQ.pauseReason, startedAt, startedAt, runId);
             return;
           }
+          if (blueprintChanged()) {
+            claimSuperseded = true;
+            return;
+          }
           const nClaim = db
             .prepare(
               `update nodes
@@ -5797,7 +5871,10 @@ export function createWorkbenchRuntime(
                  and status in ('pending', 'ready', 'interrupted', 'paused', 'needs-revision')`,
             )
             .run(attemptId, effectiveSourceCommit, startedAt, node.id, runId, attemptGen);
-          if (nClaim.changes !== 1) return;
+          if (nClaim.changes !== 1) {
+            claimSuperseded = true;
+            return;
+          }
           localClaimed = true;
           // Only update workflow_instances.status to running if no other decision pause is active!
           db.prepare(
@@ -5813,7 +5890,7 @@ export function createWorkbenchRuntime(
         tx.immediate();
       });
       if (!localClaimed) {
-        return 'paused';
+        return claimSuperseded ? 'superseded' : 'paused';
       }
 
       // R7-03 / R7-05 / R8-03 / R8-04: Shared atomic local-ownership release helper for ALL early-exit,
@@ -9837,6 +9914,7 @@ export function createWorkbenchRuntime(
     dependsOn?: string[];
     writeScope?: string[];
     merge?: boolean;
+    placement?: NodePlacement;
     fallbackPolicy?: FallbackPolicy;
     recommendation?: NodeRecommendation;
   };
@@ -9889,7 +9967,7 @@ export function createWorkbenchRuntime(
         workspace: n.workspace,
         fallbackPolicy: n.fallbackPolicy,
         recommendation: n.recommendation,
-        placement: (n as { placement?: NodePlacement }).placement,
+        placement: n.placement,
         requires: n.requires,
       });
       if (!res.ok) {
@@ -9906,46 +9984,112 @@ export function createWorkbenchRuntime(
     return { blockers, prepared };
   }
 
-  function insertPreparedNodesSync(
+  async function prepareBlueprint(runId: string, nodes: DynamicBlueprintNode[]) {
+    const { blockers, prepared } = await resolveNodesForRun(
+      nodes.map((n, index) => ({
+        ...n,
+        id: `${runId}_${n.id || `n${index + 1}`}`,
+        dependsOn: n.dependsOn?.map((dep) => `${runId}_${dep}`),
+      })),
+    );
+    const envelopeNodes = prepared.map(({ node, frozen }, index): EnvelopeNodeSpec => {
+      const placement = node.placement ?? frozen.placement;
+      const fallbackPolicy = node.fallbackPolicy ?? frozen.fallbackPolicy;
+      const dependencies = node.dependsOn ?? (index ? [prepared[index - 1]!.node.id] : []);
+      return {
+        id: toLogicalBlueprintNodeId(runId, node.id),
+        roleId: node.roleId,
+        workspace: node.workspace ?? (node.roleId === 'coder' ? 'worktree' : 'none'),
+        driver: frozen.driver,
+        model: frozen.model,
+        effort: frozen.effort,
+        requires: node.requires,
+        merge: node.merge,
+        writeScope: node.writeScope,
+        placement,
+        workerTrustZone: placement?.workerId
+          ? (placementHubBridge?.getWorkerTrustZone?.(placement.workerId) ?? null)
+          : undefined,
+        dependsOn: dependencies.map((d) => toLogicalBlueprintNodeId(runId, d)),
+        confirmAfter: Boolean(node.confirmAfter),
+        executionTarget: node.executionTarget ?? frozen.executionTarget ?? 'local',
+        fallbackPolicy,
+        fallbackDrivers: automaticFallbackDrivers(frozen.driver, fallbackPolicy, frozen.fallbacks),
+        contextMode: node.contextMode ?? (frozen.isolated ? 'isolated' : 'auto'),
+        docKey: node.docKey,
+        expectedDoc: node.expectedDoc,
+      };
+    });
+    // Check cleared remote anchors too. Bind the proof to the job read again in the write transaction.
+    const verifiedWorkerJobs = new Set<string>();
+    if (placementHubBridge?.verifyJobAttemptsBudgetSettled) {
+      const failed = db
+        .prepare(
+          `select id from nodes where run_id = ? and active_worker_job_id is null
+           and (status in ('failed', 'interrupted') or pause_reason = 'worker_attention')`,
+        )
+        .all(runId) as Array<{ id: string }>;
+      if (failed.length) {
+        const jobs = await placementHubBridge.listWorkerJobsForRun(placementHubBridge.projectId, runId);
+        for (const job of jobs) {
+          if (job.payload.standaloneManual || !failed.some((n) => n.id === job.nodeId)) continue;
+          const proof = await placementHubBridge.verifyJobAttemptsBudgetSettled(job.id, {
+            requirePhysicalExitVerified: true,
+          });
+          if (proof.ok) verifiedWorkerJobs.add(job.id);
+        }
+      }
+    }
+    return { blockers, prepared, envelopeNodes, verifiedWorkerJobs };
+  }
+
+  function materializePreparedNodesInTx(
     runId: string,
-    phaseId: string,
     prepared: PreparedNodeSpec[],
     now: string,
-  ): void {
-    db.prepare(`delete from nodes where run_id = ?`).run(runId);
-    const stmt = db.prepare(
-      `insert into nodes (
-         id, run_id, phase_id, role, status, prompt, workspace, inputs, outputs,
-         gates, dependencies, node_order, name, resolved_driver, resolved_model,
-         resolved_effort, frozen_role_json, context_mode, doc_key, expected_doc,
-         confirm_after, attempt_generation, rework_count,
-         execution_target, requires_capabilities,
-         write_scope_json, is_merge_node, override_driver, fallback_policy,
-         placement_json, is_parallel_writable, write_scope_sha256,
-         created_at, updated_at
-       ) values (
-         ?, ?, ?, ?, 'pending', ?, ?, '[]', '[]',
-         '[]', ?, ?, ?, ?, ?,
-         ?, ?, ?, ?, ?,
-         ?, 1, 0,
-         ?, ?,
-         ?, ?, ?, ?,
-         ?, ?, ?,
-         ?, ?
-       )`,
-    );
-    // Compute true DAG concurrency for `is_parallel_writable` via reachability (only writable nodes
-    // that have at least one non-ancestor/non-descendant writable sibling! Closes B-MF-19!)
+    existing: ReturnType<typeof readRevisionNodes>,
+  ) {
+    const phase = db
+      .prepare('select id from phases where run_id = ? order by phase_order, id limit 1')
+      .get(runId) as { id: string } | undefined;
+    const phaseId = phase?.id ?? `phase_${runId}_main`;
+    const history = db
+      .prepare(
+        `select node_id, max(attempt_generation) as gen from execution_attempts
+         where run_id = ? and node_id is not null group by node_id`,
+      )
+      .all(runId) as Array<{ node_id: string; gen: number }>;
+    const maxGeneration = new Map(history.map((r) => [r.node_id, r.gen]));
+    const protectedNodeIds = new Set<string>();
+    const deleteNode = db.prepare('delete from nodes where run_id = ? and id = ?');
+    for (const row of existing) {
+      if (isPersistedNodeProtected(row)) {
+        protectedNodeIds.add(row.id);
+        continue;
+      }
+      // A pending node may already be in a scheduler wave. Invalidate its claim too.
+      const gen = Math.max(row.attemptGeneration, maxGeneration.get(row.id) ?? 0);
+      maxGeneration.set(row.id, gen);
+      if (row.unverifiedRemote) {
+        throw new TekonDomainError(
+          'NODE_REMOTE_JOB_UNVERIFIED',
+          'NODE_REMOTE_JOB_UNVERIFIED: 请先确认远端进程已退出并结清账务。',
+          409,
+        );
+      }
+      if (row.reassignment) {
+        const charge = billOrchestratorReassignment(db, runId, row.id, gen + 1, now);
+        if (!charge.allowed) throw new TekonDomainError('RUN_BUDGET_EXCEEDED', '改派预算不足。', 409);
+      }
+      deleteNode.run(runId, row.id);
+      liveNodeErrors.delete(`${runId}:${row.id}`);
+    }
+
     const resolvedDepsMap = new Map<string, string[]>();
     const nodeWsMap = new Map<string, NodeWorkspace>();
     for (let i = 0; i < prepared.length; i += 1) {
       const { node } = prepared[i]!;
-      const deps =
-        node.dependsOn !== undefined
-          ? node.dependsOn
-          : i > 0
-            ? [prepared[i - 1]!.node.id]
-            : [];
+      const deps = node.dependsOn !== undefined ? node.dependsOn : i > 0 ? [prepared[i - 1]!.node.id] : [];
       resolvedDepsMap.set(node.id, deps);
       nodeWsMap.set(node.id, node.workspace ?? (node.roleId === 'coder' ? 'worktree' : 'none'));
     }
@@ -9974,20 +10118,54 @@ export function createWorkbenchRuntime(
         }
       }
     }
+
+    const insertStmt = db.prepare(
+      `insert into nodes (
+           id, run_id, phase_id, role, status, prompt, workspace, inputs, outputs,
+           gates, dependencies, node_order, name, resolved_driver, resolved_model,
+           resolved_effort, frozen_role_json, context_mode, doc_key, expected_doc,
+           confirm_after, attempt_generation, rework_count,
+           execution_target, requires_capabilities,
+           write_scope_json, is_merge_node, override_driver, fallback_policy,
+           placement_json, is_parallel_writable, write_scope_sha256,
+           created_at, updated_at
+         ) values (
+           ?, ?, ?, ?, 'pending', ?, ?, '[]', '[]',
+           '[]', ?, ?, ?, ?, ?,
+           ?, ?, ?, ?, ?,
+           ?, ?, 0,
+           ?, ?,
+           ?, ?, ?, ?,
+           ?, ?, ?,
+           ?, ?
+         )`,
+    );
+    const updateOrderStmt = db.prepare(
+      `update nodes set node_order = ?, updated_at = ? where run_id = ? and id = ?`,
+    );
+
+    const preservedIds: string[] = [];
+    const replacedIds: string[] = [];
     for (let i = 0; i < prepared.length; i += 1) {
       const { node, frozen } = prepared[i]!;
+      if (protectedNodeIds.has(node.id)) {
+        updateOrderStmt.run(i, now, runId, node.id);
+        preservedIds.push(node.id);
+        continue;
+      }
       const deps = resolvedDepsMap.get(node.id) ?? [];
       const ws: NodeWorkspace = nodeWsMap.get(node.id) ?? 'none';
-      const execTarget: NodeExecutionTarget =
-        node.executionTarget ?? frozen.executionTarget ?? 'local';
-      const nodePlacement = (node as { placement?: NodePlacement }).placement ?? frozen.placement ?? null;
+      const execTarget: NodeExecutionTarget = node.executionTarget ?? frozen.executionTarget ?? 'local';
+      const nodePlacement = node.placement ?? frozen.placement ?? null;
       const writeScopeArr = node.writeScope ?? [];
       const isParallelWritable = parallelWritableSet.has(node.id) ? 1 : 0;
       const writeScopeSha256 =
         writeScopeArr.length > 0
-          ? createHash('sha256').update(JSON.stringify([...writeScopeArr].sort())).digest('hex')
+          ? createHash('sha256')
+              .update(JSON.stringify([...writeScopeArr].sort()))
+              .digest('hex')
           : null;
-      stmt.run(
+      insertStmt.run(
         node.id,
         runId,
         phaseId,
@@ -10005,6 +10183,7 @@ export function createWorkbenchRuntime(
         node.docKey ?? null,
         node.expectedDoc ?? null,
         node.confirmAfter ? 1 : 0,
+        (maxGeneration.get(node.id) ?? 0) + 1,
         execTarget,
         JSON.stringify(node.requires ?? []),
         JSON.stringify(writeScopeArr),
@@ -10017,17 +10196,20 @@ export function createWorkbenchRuntime(
         now,
         now,
       );
+      replacedIds.push(node.id);
     }
+    const nextIds = new Set(prepared.map((p) => p.node.id));
+    const removedIds = existing.filter((n) => !nextIds.has(n.id)).map((n) => n.id);
+    return { preservedIds, replacedIds, removedIds };
   }
 
   async function materializePreparedNodes(
     runId: string,
-    phaseId: string,
     prepared: PreparedNodeSpec[],
   ): Promise<void> {
     const now = new Date().toISOString();
     await writeQueue.enqueue(() => {
-      insertPreparedNodesSync(runId, phaseId, prepared, now);
+      db.transaction(() => materializePreparedNodesInTx(runId, prepared, now, [])).immediate();
     });
   }
 
@@ -10516,6 +10698,10 @@ export function createWorkbenchRuntime(
           })),
         };
       },
+      resolveBlueprintNodesForEnvelope: (runId, bp) =>
+        prepareBlueprint(runId, bp.nodes as DynamicBlueprintNode[]),
+      applyPreparedNodesPreservingProtectedSync: (runId, prepared, now, existing) =>
+        materializePreparedNodesInTx(runId, prepared as PreparedNodeSpec[], now, existing),
       isRunActiveInProcess: (runId) => activeRuns.has(runId),
       abortPlanningForProposal: async (runId) => {
         const active = activeRuns.get(runId);
@@ -11215,7 +11401,7 @@ export function createWorkbenchRuntime(
           await contextManager.addTaskAttachments(runId, input.attachments);
         }
 
-        await materializePreparedNodes(runId, phaseId, prepared);
+        await materializePreparedNodes(runId, prepared);
 
         await recordAudit(runId, 'workbench.task.created', {
           mode: 'static',
@@ -13239,6 +13425,7 @@ export function createWorkbenchRuntime(
             const ts = nowIso();
             const failedAttemptId = `att_wjob_${job.id}_a${job.attempt}`;
             let wfFailedTransitioned = false;
+            let nodeFailed = false;
             let failFreezeInfo: { freezeEpoch: number; outboxDedupKey: string } | null = null;
             await writeQueue.enqueue(() => {
               const tx = db.transaction(() => {
@@ -13270,6 +13457,7 @@ export function createWorkbenchRuntime(
                     job.attempt,
                   );
                 if (nUpd.changes !== 1) return;
+                nodeFailed = true;
                 // Record failed remote execution_attempts row with canonical `placement_kind = 'worker'` and Hub-authoritative diagnostic_code!
                 db.prepare(
                   `insert or ignore into execution_attempts (
@@ -13353,6 +13541,9 @@ export function createWorkbenchRuntime(
                 alreadyLocked: true,
                 outboxDedupKey: ffi.outboxDedupKey,
               });
+            }
+            if (nodeFailed) {
+              await emitEvent(sessionId, 'node/status', { runId, nodeId: nodeRow.id, status: 'failed' });
             }
             if (wfFailedTransitioned) {
               await emitEvent(sessionId, 'workflow/status', { runId, status: 'failed' });
@@ -14898,7 +15089,6 @@ export function createWorkbenchRuntime(
           `CHECKPOINT_STALE: 蓝图版本已过期（预期 v${options.expectedDecisionVersion}，当前 v${task.decisionVersion}），请刷新后重试。`,
         );
       }
-      const phaseId = `phase_${runId}_main`;
       // R3-03: Validate node ID uniqueness BEFORE touching SQLite!
       const seenBpIds = new Set<string>();
       for (let idx = 0; idx < task.blueprint.nodes.length; idx++) {
@@ -14908,40 +15098,7 @@ export function createWorkbenchRuntime(
         }
         seenBpIds.add(nid);
       }
-      const bpIdMap = new Map(
-        task.blueprint.nodes.map((n, idx) => [
-          n.id || `n${idx + 1}`,
-          `${runId}_${n.id || `n${idx + 1}`}`,
-        ]),
-      );
-      const { blockers, prepared } = await resolveNodesForRun(
-        task.blueprint.nodes.map((n, idx) => ({
-          id: `${runId}_${n.id || `n${idx + 1}`}`,
-          name: n.name,
-          roleId: n.roleId,
-          contextMode: n.contextMode,
-          docKey: n.docKey,
-          expectedDoc: n.expectedDoc,
-          confirmAfter: n.confirmAfter,
-          overrideDriver: n.overrideDriver,
-          overrideModel: n.overrideModel,
-          overrideEffort: n.overrideEffort,
-          executionTarget: n.executionTarget,
-          requires: n.requires,
-          ...(n.dependsOn !== undefined
-            ? {
-                dependsOn: n.dependsOn.map(
-                  (d) => bpIdMap.get(d) ?? `${runId}_${d}`,
-                ),
-              }
-            : {}),
-          ...(n.writeScope?.length ? { writeScope: n.writeScope } : {}),
-          ...(n.merge !== undefined ? { merge: n.merge } : {}),
-          ...(n.fallbackPolicy ? { fallbackPolicy: n.fallbackPolicy } : {}),
-          ...(n.placement ? { placement: n.placement } : {}),
-          ...(n.recommendation ? { recommendation: n.recommendation } : {}),
-        })),
-      );
+      const { blockers, prepared, envelopeNodes, verifiedWorkerJobs } = await prepareBlueprint(runId, task.blueprint.nodes);
       if (blockers.length > 0) {
         const err = new Error(
           `PREFLIGHT_BLOCKED: ${blockers.map((b) => b.message).join('；')}`,
@@ -14961,7 +15118,7 @@ export function createWorkbenchRuntime(
           const info = db
             .prepare(
               `update workflow_instances
-               set status = 'running', pause_reason = null, blueprint_status = 'locked',
+               set status = 'running', pause_reason = null, paused_at = null, blueprint_status = 'locked',
                    decision_version = decision_version + 1, updated_at = ?
                where id = ? and status = 'paused' and pause_reason = 'blueprint_review'
                  and blueprint_status = 'review' and decision_version = ?`,
@@ -14969,12 +15126,21 @@ export function createWorkbenchRuntime(
             .run(now, runId, expectedVersion);
           updatedRows = info.changes;
           if (updatedRows === 1) {
-            db.prepare('delete from nodes where run_id = ?').run(runId);
-            insertPreparedNodesSync(runId, phaseId, prepared, now);
+            const existing = readRevisionNodes(db, runId, envelopeNodes, verifiedWorkerJobs);
+            const [mutation] = protectedNodeViolations(existing, envelopeNodes);
+            if (mutation) {
+              throw new TekonDomainError(mutation.code, `${mutation.code}: ${mutation.message}`, 409);
+            }
+            materializePreparedNodesInTx(runId, prepared, now, existing);
             confirmVer = recordBlueprintVersionSync({
               runId,
               source: 'confirmed',
               blueprint: task.blueprint!,
+            });
+            appendAuditEventTxn(db, {
+              runId,
+              type: 'workbench.blueprint.confirmed',
+              payload: { version: confirmVer, nodeCount: prepared.length, envelopeNodes },
             });
             const derivedConfirm = deriveRunDecisionFactsInTx(runId);
             derivedAfterConfirmStatus = derivedConfirm.status;
@@ -14998,10 +15164,7 @@ export function createWorkbenchRuntime(
         throw new Error('CHECKPOINT_STALE: 蓝图内容或任务状态已被并发修改，请刷新后重新确认。');
       }
       await deliverUnfreezeAfterCommit(runId, unfreezeAfterConfirm);
-      await recordAudit(runId, 'workbench.blueprint.confirmed', {
-        version: confirmVer,
-        nodeCount: prepared.length,
-      });
+
 
       if (derivedAfterConfirmStatus === 'running') {
         launchBackground(runId, (sig) => executeSequentialNodes(runId, sig));

@@ -5,6 +5,8 @@ export interface WorkerRouteRequest {
   projectId: string;
   /** Level 1: Explicit target worker ID pin. */
   targetWorkerId?: string;
+  /** Excludes a failed worker when choosing an automatic failover target. */
+  excludeWorkerId?: string;
   /** Level 2: Required capabilities/tools (e.g. `['xcrun']`, `['adb']`, `['computer_use']`). */
   requiresCapabilities?: string[];
   /** Optional OS preference (`darwin`, `linux`, `win32`). */
@@ -288,7 +290,9 @@ export function routeToWorker(
   }
 
   // Level 2: Dynamic capability match scored by preferred labels + load ratio
-  const eligible = workers.filter((w) => workerSatisfiesRequest(db, w, req, nowMs).ok);
+  const eligible = workers.filter(
+    (w) => w.id !== req.excludeWorkerId && workerSatisfiesRequest(db, w, req, nowMs).ok,
+  );
   if (eligible.length === 0) {
     const reqDesc = (req.requiresCapabilities ?? []).join(', ') || req.targetOs || 'any';
     return {

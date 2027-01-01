@@ -55,7 +55,12 @@ describe('agy-adapter', () => {
     expect(roCmd.args).toContain('low');
     expect(roCmd.args).toContain('--sandbox');
     expect(roCmd.args).toContain('--settings');
-    expect(roCmd.args).not.toContain('accept-edits');
+    expect(roCmd.args).not.toContain('--mode');
+    const readOnly = JSON.parse(roCmd.args[roCmd.args.indexOf('--settings') + 1]!);
+    expect(readOnly.agentMode).toBe('');
+    expect(readOnly.permissions.deny).toContain('write_file(*)');
+    expect(readOnly.permissions.allow).toContain('command(git status)');
+    expect(readOnly.permissions.allow).not.toContain('command(node *)');
     expect(roCmd.args).not.toContain('--add-dir');
     expect(roCmd.args.some((a) => a.startsWith('-p='))).toBe(false);
     expect(JSON.parse(roCmd.stdin!)).toEqual({
@@ -63,7 +68,6 @@ describe('agy-adapter', () => {
       message: { content: '--leading-dash-prompt' },
     });
 
-    // on-failure writable node uses --mode accept-edits
     const rwCmd = buildAgyCommand(
       cfg,
       {
@@ -76,8 +80,9 @@ describe('agy-adapter', () => {
     );
     expect(rwCmd.args).toContain('--resume');
     expect(rwCmd.args).toContain('conv-123');
-    expect(rwCmd.args).toContain('--mode');
-    expect(rwCmd.args).toContain('accept-edits');
+    expect(rwCmd.args[rwCmd.args.indexOf('--mode') + 1]).toBe('auto');
+    expect(rwCmd.args).toContain('--sandbox');
+    expect(rwCmd.args).not.toContain('--dangerously-skip-permissions');
     expect(rwCmd.args).toContain('--add-dir');
     expect(rwCmd.args).toContain('/repo/.tekon/runs/r1/n2');
 
@@ -94,7 +99,7 @@ describe('agy-adapter', () => {
       }),
     ).toThrow(/AGY_APPROVAL_UNSUPPORTED/);
 
-    // MF-02: sandbox='read-only' snapshot enforces read-only plan mode even when readOnlyWorkspace is omitted
+    // A read-only snapshot takes precedence over a writable request.
     const roSnapshotCfg = {
       ...onRequestCfg,
       permissionProfile: {
@@ -105,10 +110,12 @@ describe('agy-adapter', () => {
     const roSnapshotCmd = buildAgyCommand(roSnapshotCfg, {
       prompt: 'inspect',
       addDir: '/repo/.tekon/runs/r1/n4',
+      readOnlyWorkspace: false,
     });
     expect(roSnapshotCmd.args).toContain('--sandbox');
     expect(roSnapshotCmd.args).toContain('--settings');
-    expect(roSnapshotCmd.args).not.toContain('accept-edits');
+    expect(roSnapshotCmd.args).not.toContain('--mode');
+    expect(roSnapshotCmd.args[roSnapshotCmd.args.indexOf('--settings') + 1]).toBe(JSON.stringify(readOnly));
     expect(roSnapshotCmd.args).not.toContain('--add-dir');
   });
 

@@ -6,6 +6,8 @@
 
 ## 当前结论
 
+**[v0.52.0 M4-G3 候选实现](2027-01-01-v0.52.0-m4-g3-acceptance.md)尚未通过正式验收。** 本轮三包构建、类型检查、71 项 Core 和 25 项进程内 HTTP 定向测试通过。第二轮评审提出的四处行为缺陷已修复，待独立复查。上轮全仓回归未通过，本轮沙箱仍不允许回环 TCP 监听。宿主或 CI 需完成最终全量回归，另需在支持终端沙箱的环境实测 AGY 无头命令执行与只读保护。最近一次正式通过记录为 v0.51.0 M4-G2。
+
 v0.51.0（**M4-G2 主控命令接口与 `orchestrator` 主体**：Hub Schema v7 / Project Schema v14 受限 `orchestrator` 令牌签发与立即吊销、默认拒绝 HTTP/Worker/SSE 隔离与双层哈希审计链、8 条带幂等键与版本 CAS 的 `orchestrator.*` 受控命令及 `tekon orchestrator` CLI 子命令、跨适配器流式完整 stderr 确定性优先失败分类、`askHuman`/`answerQuestion` 正交人工提问与未启动租约可恢复退租、以及 Web 设置页主控令牌管理与工作台主控蓝图来源徽章/提问卡片）已完成 **Neon × Opus 架构设计协作、Codex `gpt-6.3-astra` 独立方案审阅通过（`APPROVE / Must Fix: 0`）与代码审阅关键缺陷收敛**、全仓构建/类型检查与全量回归测试（315 个测试文件，3,164+ passed），以及**隔离本地 Hub + 编译 CLI + 内置浏览器全链路实机闭环验收**（`run_m4g2_live_01` / `prn_orch_7affbf3eb689` / `403 ORCHESTRATOR_RPC_FORBIDDEN` / `401 TOKEN_REVOKED` / 审计链 `valid: true` / 0 控制台报错，结论 `PASS`），完整证据与已知限制见[v0.51.0 M4-G2 验收归档](2027-01-01-v0.51.0-m4-g2-acceptance.md)。
 
 v0.50.0（**M4-G4 Worker 一等执行位置**：统一本机/远端 `placement` 调度抽象、引擎节点按 `pin`/`prefer`/`any-remote` 自动派发至远端 Worker 且不再借道外部交接、工作台直达跨边界三元组审批与分维度预算恢复卡片、串行 `tekon-gen` 增量回写提升与并行混合 Fan-in 汇合 Run Diff、Project Schema v13 / Hub Schema v6 `execution_token_v1` 停止回执与跨库账务核销、快照锁句柄复用与 `project relocate-lock`、以及 v12 遗留预占自动恢复）已完成 **Codex `gpt-6.3-astra` 多轮独立对抗方案与代码审阅最终清零（`APPROVE / Must Fix: 0`）**、全仓自动化回归（310/310 文件，3,119 passed / 1 skipped）以及**内置浏览器操作本地 Hub + 远端 Linux `dbc`（`wkr_4c9ce58b-6d5`）跨设备串行闭环（`run_fb4483ab-5b5`）与并行隔离分支 Fan-in 汇合 Run Diff 实测（`run_6f2e18b1-1bf` / `83d363cd7a3e9a1ca968b38c6c9bd1351d0097b0`，浏览器 0 控制台报错与 0 HTTP >= 400 错误，结论 `PASS`）**，完整证据与已知限制见[v0.50.0 M4-G4 验收归档](2026-12-31-v0.50.0-m4-g4-acceptance.md)。
@@ -42,6 +44,7 @@ v0.26.0 的 PR #35 已合并。遗留问题的发布影响及 v0.26.1 产物诊�
 
 | 记录 | 保留原因与证明范围 |
 | --- | --- |
+| [2027-01-01 v0.52.0 M4-G3 实现与验收状态记录（MD）](2027-01-01-v0.52.0-m4-g3-acceptance.md) · [HTML](2027-01-01-v0.52.0-m4-g3-acceptance.html) | 实现候选记录：覆盖风险包络、事件唤醒、权限边界和 §9.7 退出口径；构建和类型检查通过，全量测试未通过，待 TCP 监听级复验和独立评审。 |
 | [2027-01-01 v0.51.0 M4-G2 主控命令接口与 orchestrator 主体验收（MD）](2027-01-01-v0.51.0-m4-g2-acceptance.md) · [HTML](2027-01-01-v0.51.0-m4-g2-acceptance.html) | 当前 v0.51.0 正式验收归档：记录 M4-G2 受限 `orchestrator` 主体、8 条受控主控命令、权威失败分类与正交人工提问交付、全仓 315 个测试文件回归，以及隔离本地 Hub + 编译 CLI + 内置浏览器端到端实测（`run_m4g2_live_01` / `prn_orch_7affbf3eb689` / `403` 越权拦截 / `401 TOKEN_REVOKED`）与已知限制说明。 |
 | [2026-12-31 v0.50.0 M4-G4 Worker 一等执行位置验收（MD）](2026-12-31-v0.50.0-m4-g4-acceptance.md) · [HTML](2026-12-31-v0.50.0-m4-g4-acceptance.html) | v0.50.0 正式验收归档：记录 M4-G4 全量交付、Codex `gpt-6.3-astra` 独立方案与代码审阅清零（`APPROVE / Must Fix: 0`）、全仓 310/310 回归测试，以及内置浏览器 + 远端 Linux `dbc` 跨设备串行闭环（`run_fb4483ab-5b5`）与并行 Fan-in 汇合 Run Diff 实测（`run_6f2e18b1-1bf` / `83d363cd7a3e9a1ca968b38c6c9bd1351d0097b0`）与已知限制说明。 |
 | [2026-12-30 v0.49.0 M4-G0 Worker 增量回写与 Run 级硬熔断验收（MD）](2026-12-30-v0.49.0-m4-g0-acceptance.md) · [HTML](2026-12-30-v0.49.0-m4-g0-acceptance.html) | v0.49.0 正式验收归档：记录 M4-G0 全量交付、Codex `gpt-6.3-astra` 多轮独立对抗复审清零（`APPROVE / Must Fix: 0`）、全仓 304/304 回归测试，以及 macOS Hub + 内置浏览器审批 + 远端 Linux `dbc`（`dbc-traex` / `traex` ACP v1 + `DeepSeek-V4.1-Flash-1214`）真实跨设备增量 Git Bundle 回写落盘实测（`wjob_c6ead817-a28` / `12ea764f16b14ab836e11803dc695f945dd8943e`）与剩余边界说明。 |

@@ -627,6 +627,7 @@ const orphanPendingBaseCursorByScope = new Map<string, { jobId: string; attempt:
 export async function flushPendingWorkerBudgetOutbox(
   hubDb: TekonDatabase,
   options: {
+    onSettled?: (projectId: string, runId: string) => void;
     limit?: number;
     projectId?: string;
     runId?: string;
@@ -1262,6 +1263,7 @@ export async function flushPendingWorkerBudgetOutbox(
           )
           .run(nowIso, nowIso, idempotencyKey);
         settledCount += 1;
+        options.onSettled?.(projectId, runId);
         continue;
       }
 
@@ -1377,6 +1379,7 @@ export async function flushPendingWorkerBudgetOutbox(
           )
           .run(nowIso, notifId, notifPendingNext, nowIso, idempotencyKey);
         settledCount += 1;
+        options.onSettled?.(projectId, runId);
         continue;
       }
 
@@ -1488,6 +1491,7 @@ export async function flushPendingWorkerBudgetOutbox(
         })
         .immediate();
       settledCount += 1;
+      options.onSettled?.(projectId, runId);
 
       if (needsNotif && handle.onTripped) {
         const notifState = await deliverRunNotificationSingleLayer(res.tripped);
@@ -1646,6 +1650,7 @@ export async function flushPendingWorkerBudgetOutbox(
         })
         .immediate();
       settledCount += 1;
+      options.onSettled?.(op.project_id, op.run_id);
     } catch {
       // retry next flush
     } finally {

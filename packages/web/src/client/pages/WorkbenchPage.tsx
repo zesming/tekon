@@ -2172,29 +2172,57 @@ export function WorkbenchPage() {
                     {/* User goal bubble */}
                     <div className="wb-user-bubble">{currentTask.prompt}</div>
 
-                    {/* M4-G2: Persistent Blueprint Orchestrator Attribution (visible both before AND after blueprint confirmation!) */}
+                    {/* M4-G2 / M4-G3: Persistent Blueprint Orchestrator Attribution & Risk Envelope Banner */}
                     {currentTask.executor === 'workbench' &&
                     currentTask.mode === 'dynamic' &&
                     (currentTask.blueprintOriginSource === 'orchestrator_propose' ||
-                      currentTask.blueprintOriginSource === 'orchestrator_revise') ? (
+                      currentTask.blueprintOriginSource === 'orchestrator_revise' ||
+                      currentTask.blueprintOriginSource === 'orchestrator_auto_revise') ? (
                       <div
-                        style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}
+                        style={{ display: 'flex', flexDirection: 'column', gap: 6, marginBottom: 8 }}
                         data-testid="blueprint-orchestrator-origin-summary"
                       >
-                        <span
-                          className="wb-pill"
-                          data-testid="blueprint-orchestrator-origin-badge"
-                          style={{ fontSize: 11, background: 'var(--indigo-bg, rgba(99,102,241,0.12))', color: 'var(--indigo-t, #6366f1)' }}
-                        >
-                          {currentTask.blueprintOriginSource === 'orchestrator_revise'
-                            ? '主控修订蓝图'
-                            : '主控提议蓝图'}
-                          {currentTask.blueprintOriginPrincipalId
-                            ? ` · ${currentTask.blueprintOriginPrincipalId}`
-                            : ''}
-                        </span>
-                        {currentTask.blueprintStatus === 'locked' ? (
-                          <span style={{ fontSize: 11.5, color: 'var(--text-t)' }}>已确认锁定</span>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span
+                            className="wb-pill"
+                            data-testid="blueprint-orchestrator-origin-badge"
+                            style={{ fontSize: 11, background: 'var(--indigo-bg, rgba(99,102,241,0.12))', color: 'var(--indigo-t, #6366f1)' }}
+                          >
+                            {currentTask.blueprintOriginSource === 'orchestrator_auto_revise'
+                              ? '单调修订 · 已自动应用'
+                              : currentTask.blueprintOriginSource === 'orchestrator_revise'
+                                ? '主控修订蓝图'
+                                : '主控提议蓝图'}
+                            {currentTask.blueprintOriginPrincipalId
+                              ? ` · ${currentTask.blueprintOriginPrincipalId}`
+                              : ''}
+                          </span>
+                          {currentTask.blueprintStatus === 'locked' ? (
+                            <span style={{ fontSize: 11.5, color: 'var(--text-t)' }}>已确认锁定</span>
+                          ) : null}
+                        </div>
+                        {currentTask.blueprintStatus === 'review' &&
+                        (currentTask.blueprintEnvelopeViolations?.length ?? 0) > 0 ? (
+                          <div
+                            className="wb-card"
+                            data-testid="blueprint-envelope-violations-banner"
+                            style={{
+                              padding: '8px 12px',
+                              borderColor: 'var(--amber-b, #f59e0b)',
+                              background: 'var(--amber-bg, rgba(245,158,11,0.08))',
+                            }}
+                          >
+                            <div style={{ fontSize: 12.5, fontWeight: 600, marginBottom: 4 }}>
+                              风险包络扩大 · 需人工确认（{currentTask.blueprintEnvelopeViolations!.length} 项）
+                            </div>
+                            <ul style={{ margin: 0, paddingLeft: 18, fontSize: 12, color: 'var(--text-s)' }}>
+                              {currentTask.blueprintEnvelopeViolations!.map((v, idx) => (
+                                <li key={`${v.code}-${v.nodeId ?? idx}`}>
+                                  <span className="wb-mono">[{v.code}]</span> {v.message}
+                                </li>
+                              ))}
+                            </ul>
+                          </div>
                         ) : null}
                       </div>
                     ) : null}

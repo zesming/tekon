@@ -17,6 +17,10 @@ export interface HubSettings {
   /** Non-persisted read diagnostic when stored `larkProfile` is corrupted/invalid (fail-closed!). */
   larkProfileError?: string;
   larkAutoStart: boolean;
+  /** M4-G3: Enable Hub in-process event-driven orchestrator wakeup for transient failover / deterministic escalation. */
+  autoOrchestratorEnabled?: boolean;
+  /** M4-G3: Explicitly Owner-bound active `orchestrator` principal ID used by event-driven wakeup (revoking stops auto actions). */
+  autoOrchestratorPrincipalId?: string | null;
 }
 
 export const DEFAULT_HUB_SETTINGS: HubSettings = {
@@ -25,6 +29,8 @@ export const DEFAULT_HUB_SETTINGS: HubSettings = {
   maxHubConcurrency: 4,
   maxDriverConcurrency: 2,
   larkAutoStart: false,
+  autoOrchestratorEnabled: false,
+  autoOrchestratorPrincipalId: null,
 };
 
 const SETTINGS_KEY = 'hub.preferences';
@@ -131,6 +137,13 @@ export function getHubSettings(db: TekonDatabase): HubSettings {
     larkProfile: hasCorruptField ? undefined : safeLarkProfile,
     ...(larkProfileError ? { larkProfileError } : {}),
     larkAutoStart: !larkProfileError && parsed.larkAutoStart === true,
+    autoOrchestratorEnabled: !larkProfileError && parsed.autoOrchestratorEnabled === true,
+    autoOrchestratorPrincipalId:
+      !larkProfileError &&
+      typeof parsed.autoOrchestratorPrincipalId === 'string' &&
+      parsed.autoOrchestratorPrincipalId.trim().length > 0
+        ? parsed.autoOrchestratorPrincipalId.trim()
+        : null,
     maxHubConcurrency: safeClampedInt(
       parsed.maxHubConcurrency,
       DEFAULT_HUB_SETTINGS.maxHubConcurrency,
@@ -184,6 +197,24 @@ export function updateHubSettings(
     ) {
       throw new Error('LARK_INVALID_CONFIG: larkAutoStart 必须为布尔值。');
     }
+    if (
+      'autoOrchestratorEnabled' in patch &&
+      patch.autoOrchestratorEnabled !== undefined &&
+      typeof patch.autoOrchestratorEnabled !== 'boolean'
+    ) {
+      throw new Error('HUB_SETTINGS_INVALID: autoOrchestratorEnabled 必须为布尔值。');
+    }
+    let nextAutoOrchPrincipalId = current.autoOrchestratorPrincipalId ?? null;
+    if ('autoOrchestratorPrincipalId' in patch) {
+      if (patch.autoOrchestratorPrincipalId === null || patch.autoOrchestratorPrincipalId === undefined) {
+        nextAutoOrchPrincipalId = null;
+      } else if (typeof patch.autoOrchestratorPrincipalId !== 'string') {
+        throw new Error('HUB_SETTINGS_INVALID: autoOrchestratorPrincipalId 必须为字符串或 null。');
+      } else {
+        const trimmed = patch.autoOrchestratorPrincipalId.trim();
+        nextAutoOrchPrincipalId = trimmed.length > 0 ? trimmed : null;
+      }
+    }
     let nextLarkProfile = current.larkProfile;
     let preserveCorruptError = current.larkProfileError;
     if ('larkProfile' in patch) {
@@ -205,6 +236,11 @@ export function updateHubSettings(
       larkProfile: nextLarkProfile,
       larkAutoStart:
         patch.larkAutoStart !== undefined ? patch.larkAutoStart : current.larkAutoStart,
+      autoOrchestratorEnabled:
+        patch.autoOrchestratorEnabled !== undefined
+          ? patch.autoOrchestratorEnabled
+          : Boolean(current.autoOrchestratorEnabled),
+      autoOrchestratorPrincipalId: nextAutoOrchPrincipalId,
       maxHubConcurrency: safeClampedInt(
         patch.maxHubConcurrency ?? current.maxHubConcurrency,
         current.maxHubConcurrency,
@@ -250,6 +286,8 @@ export function updateHubSettings(
         maxDriverConcurrency: next.maxDriverConcurrency,
         larkProfile: next.larkProfile ?? null,
         larkAutoStart: next.larkAutoStart,
+        autoOrchestratorEnabled: Boolean(next.autoOrchestratorEnabled),
+        autoOrchestratorPrincipalId: next.autoOrchestratorPrincipalId ?? null,
       },
     });
     return preserveCorruptError ? { ...next, larkProfileError: preserveCorruptError } : next;

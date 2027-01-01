@@ -16,7 +16,16 @@ import {
   verifyAllJobAttemptsBudgetSettledReadOnly,
 } from '../worker/worker-budget-accounting.js';
 import { listAllWorkerJobsForRun } from '../worker/worker-jobs.js';
+import { listHubWorkers } from '../worker/worker-registry.js';
 import { TekonDomainError } from './errors.js';
+import {
+  automaticFallbackDrivers,
+  evaluateBlueprintRiskEnvelope,
+  toLogicalBlueprintNodeId,
+  type EnvelopeNodeSpec,
+  type PersistedNodeProtectionInfo,
+  type RiskEnvelopeViolation,
+} from './risk-envelope.js';
 import {
   assertOrchestratorAuthorizedForOpenHandleSync,
   assertValidOrchestratorIdempotencyKey,
@@ -91,17 +100,35 @@ export interface OrchestratorRuntimeHooks {
   repoPath: string;
   placementHubBridge?: PlacementHubBridge;
   getMaxHubConcurrency: () => number;
-  deriveRunDecisionFactsInTx: (runId: string) => {
+  deriveRunDecisionFactsInTx: (
+    runId: string,
+    options?: { allowRecoverFromFailedForHumanGate?: boolean },
+  ) => {
     status: WorkflowStatus;
     pauseReason: WorkflowPauseReason | null;
     focusNodeId: string | null;
   };
   recordBlueprintVersionSync: (input: {
     runId: string;
-    source: 'orchestrator_propose' | 'orchestrator_revise';
+    source: 'orchestrator_propose' | 'orchestrator_revise' | 'orchestrator_auto_revise';
     blueprint: { summary?: string; nodes: Array<Record<string, unknown>> };
     note?: string;
   }) => number;
+  resolveBlueprintNodesForEnvelope: (
+    runId: string,
+    blueprint: { summary?: string; nodes: Array<Record<string, unknown> & { id: string; roleId: string }> },
+  ) => Promise<{
+    blockers: Array<{ message: string }>;
+    envelopeNodes: EnvelopeNodeSpec[];
+    verifiedWorkerJobs: Set<string>;
+    prepared: unknown[];
+  }>;
+  applyPreparedNodesPreservingProtectedSync: (
+    runId: string,
+    prepared: unknown[],
+    now: string,
+    existing: RevisionNode[],
+  ) => { preservedIds: string[]; replacedIds: string[]; removedIds: string[] };
   listAvailableRoleIds: () => Set<string>;
   validateBlueprintInput: (raw: unknown) => {
     summary?: string;
@@ -919,6 +946,135 @@ export async function executeOrchestratorProposeBlueprint(
   });
 }
 
+interface RevisionNode extends PersistedNodeProtectionInfo {
+  attemptGeneration: number;
+  failure?: ReturnType<typeof classifyDiagnosticCodeForOrchestrator>;
+  reassignment: boolean;
+  unverifiedRemote: boolean;
+}
+
+export function readRevisionNodes(
+  db: TekonDatabase,
+  runId: string,
+  candidates: EnvelopeNodeSpec[],
+  verifiedWorkerJobs: Set<string>,
+): RevisionNode[] {
+  const rows = db
+    .prepare(
+      `select id, role, status, pause_reason, workspace, resolved_driver, write_scope_json,
+            resolved_model, resolved_effort, requires_capabilities, is_merge_node,
+            context_mode, doc_key, expected_doc, frozen_role_json,
+            placement_json, dependencies, confirm_after, execution_target, fallback_policy,
+            attempt_generation, active_owner_kind, active_worker_job_id, pending_writeback_job_id,
+            manual_exit_isolation, exists (
+              select 1 from local_invocation_leases l where l.run_id = nodes.run_id and l.node_id = nodes.id
+              and l.exit_status in ('active','abort_signaled','unverified_isolated')
+            ) as live_lease
+     from nodes where run_id = ?`,
+    )
+    .all(runId) as Array<{
+    id: string;
+    role: string;
+    status: string;
+    pause_reason: string | null;
+    workspace: EnvelopeNodeSpec['workspace'];
+    resolved_driver: string | null;
+    resolved_model: string | null;
+    resolved_effort: string | null;
+    requires_capabilities: string | null;
+    context_mode: EnvelopeNodeSpec['contextMode'] | null;
+    doc_key: string | null;
+    expected_doc: string | null;
+    frozen_role_json: string | null;
+    is_merge_node: number;
+    write_scope_json: string | null;
+    placement_json: string | null;
+    dependencies: string;
+    confirm_after: number;
+    execution_target: EnvelopeNodeSpec['executionTarget'];
+    fallback_policy: EnvelopeNodeSpec['fallbackPolicy'] | null;
+    attempt_generation: number;
+    active_owner_kind: string | null;
+    active_worker_job_id: string | null;
+    pending_writeback_job_id: string | null;
+    manual_exit_isolation: number;
+    live_lease: number;
+  }>;
+  return rows.map((r) => {
+    const logicalId = toLogicalBlueprintNodeId(runId, r.id);
+    const active = Boolean(
+      r.active_owner_kind ||
+      r.active_worker_job_id ||
+      r.pending_writeback_job_id ||
+      r.manual_exit_isolation ||
+      r.live_lease,
+    );
+    const failed =
+      r.status === 'failed' || r.status === 'interrupted' || r.pause_reason === 'worker_attention';
+    const diag =
+      failed && !active ? readAuthoritativeNodeDiagnosticSync(db, runId, r.id, r.attempt_generation) : null;
+    const candidate = candidates.find((n) => n.id === logicalId);
+    const remoteTarget = candidate?.placement && candidate.placement.mode !== 'local';
+    return {
+      id: r.id,
+      blueprintNodeId: logicalId,
+      status: r.status,
+      pauseReason: r.pause_reason,
+      active,
+      attemptGeneration: r.attempt_generation,
+      failure: diag ? classifyDiagnosticCodeForOrchestrator(diag.diagnosticCode) : undefined,
+      unverifiedRemote:
+        diag?.placementKind === 'worker' &&
+        (!diag.workerJobId || !verifiedWorkerJobs.has(diag.workerJobId)),
+      reassignment: Boolean(diag && candidate && (diag.placementKind === 'worker' || remoteTarget)),
+      persistedSpec: {
+        roleId: r.role,
+        workspace: r.workspace,
+        driver: r.resolved_driver ?? '',
+        model: r.resolved_model ?? undefined,
+        effort: r.resolved_effort ?? undefined,
+        requires: parseStringArray(r.requires_capabilities),
+        contextMode: r.context_mode ?? undefined,
+        docKey: r.doc_key ?? undefined,
+        expectedDoc: r.expected_doc ?? undefined,
+        fallbackDrivers: automaticFallbackDrivers(
+          r.resolved_driver ?? '',
+          r.fallback_policy ?? undefined,
+          r.frozen_role_json ? JSON.parse(r.frozen_role_json).fallbacks : undefined,
+        ),
+        merge: Boolean(r.is_merge_node),
+        writeScope: parseStringArray(r.write_scope_json),
+        placement: r.placement_json ? JSON.parse(r.placement_json) : undefined,
+        dependsOn: parseStringArray(r.dependencies).map((dep) => toLogicalBlueprintNodeId(runId, dep)),
+        confirmAfter: Boolean(r.confirm_after),
+        executionTarget: r.execution_target,
+        fallbackPolicy: r.fallback_policy ?? undefined,
+      },
+    };
+  });
+}
+
+export function billOrchestratorReassignment(
+  db: TekonDatabase,
+  runId: string,
+  nodeId: string,
+  nextGen: number,
+  nowIso: string,
+  commandId: string = randomUUID(),
+) {
+  const reservationId = `ores:${commandId}`;
+  const units = { runId, reservationId, attemptUnits: 0, reassignmentUnits: 1, nowIso };
+  const reserved = reserveRunBudgetSlot(db, { ...units, kind: 'orchestrator_reassign' });
+  if (reserved.allowed) {
+    settleRunBudgetEvent(db, {
+      ...units,
+      source: 'orchestrator_reassign',
+      idempotencyKey: `orch_reassign:${runId}:${nodeId}:g${nextGen}`,
+    });
+  }
+  return reserved;
+}
+
 export async function executeOrchestratorReviseBlueprint(
   hooks: OrchestratorRuntimeHooks,
   ctx: OrchestratorCommandExecContext,
@@ -943,7 +1099,23 @@ export async function executeOrchestratorReviseBlueprint(
     seenIds.add(n.id);
   }
 
-  return runAdjudicatedOrchestratorCommand(hooks, ctx, {
+  type RevisePrecheck = Awaited<
+    ReturnType<OrchestratorRuntimeHooks['resolveBlueprintNodesForEnvelope']>
+  > | null;
+
+  return runAdjudicatedOrchestratorCommand<
+    RevisePrecheck,
+    {
+      status: string;
+      pauseReason: string | null;
+      blueprintStatus: string;
+      blueprintVersion: number;
+      nodeCount: number;
+      appliedMode: 'auto_applied' | 'review_required';
+      monotonic: boolean;
+      envelopeViolations: RiskEnvelopeViolation[];
+    }
+  >(hooks, ctx, {
     commandType: 'revise_blueprint',
     runId: input.runId,
     idempotencyKey: input.idempotencyKey,
@@ -956,7 +1128,18 @@ export async function executeOrchestratorReviseBlueprint(
       blueprint: validatedBp,
       note: input.note ?? null,
     },
-    adjudicateInTx: ({ commandId, nowIso }) => {
+    precheck: async () => {
+      const runtimeRevision = hooks.db
+        .prepare(
+          `select 1 from workflow_instances where id = ? and mode = 'dynamic' and
+         (blueprint_status = 'locked' or exists (
+           select 1 from blueprint_versions where run_id = ? and source = 'confirmed'
+         ))`,
+        )
+        .get(input.runId, input.runId);
+      return runtimeRevision ? hooks.resolveBlueprintNodesForEnvelope(input.runId, validatedBp) : null;
+    },
+    adjudicateInTx: ({ commandId, nowIso, precheck }) => {
       const availableRoles = hooks.listAvailableRoleIds();
       for (const n of validatedBp.nodes) {
         if (!availableRoles.has(n.roleId)) {
@@ -971,7 +1154,8 @@ export async function executeOrchestratorReviseBlueprint(
       const wf = hooks.db
         .prepare(
           `select mode, status, pause_reason, blueprint_status, decision_version,
-                  budget_stop_active, quarantine_reason
+                  user_pause_active, budget_stop_active, quarantine_reason,
+                  freeze_epoch, queue_freeze_since_at, merge_conflict_json
            from workflow_instances where id = ?`,
         )
         .get(input.runId) as
@@ -981,8 +1165,12 @@ export async function executeOrchestratorReviseBlueprint(
             pause_reason: WorkflowPauseReason | null;
             blueprint_status: string | null;
             decision_version: number;
+            user_pause_active: number | null;
             budget_stop_active: number | null;
             quarantine_reason: string | null;
+            merge_conflict_json: string | null;
+            freeze_epoch: number | null;
+            queue_freeze_since_at: string | null;
           }
         | undefined;
       if (!wf) {
@@ -996,12 +1184,12 @@ export async function executeOrchestratorReviseBlueprint(
           message: 'BLUEPRINT_NOT_DYNAMIC: 仅动态规划模式支持修订蓝图。',
         };
       }
-      if (wf.blueprint_status === 'locked') {
+      if (wf.status === 'passed' || wf.status === 'cancelled') {
         return {
           kind: 'rejected',
-          code: 'BLUEPRINT_ALREADY_LOCKED',
+          code: 'TASK_TERMINAL',
           status: 409,
-          message: 'BLUEPRINT_ALREADY_LOCKED: 蓝图已确认锁定，禁止修订。',
+          message: `TASK_TERMINAL: 任务处于终态 '${wf.status}'，禁止修订蓝图。`,
         };
       }
       if (Number(wf.budget_stop_active ?? 0) === 1 || wf.pause_reason === 'budget_exceeded') {
@@ -1020,18 +1208,6 @@ export async function executeOrchestratorReviseBlueprint(
           message: 'RUN_QUARANTINED: 任务处于隔离状态，禁止修订蓝图。',
         };
       }
-      if (
-        wf.status !== 'paused' ||
-        wf.pause_reason !== 'blueprint_review' ||
-        wf.blueprint_status !== 'review'
-      ) {
-        return {
-          kind: 'rejected',
-          code: 'BLUEPRINT_NOT_IN_REVIEW',
-          status: 409,
-          message: 'BLUEPRINT_NOT_IN_REVIEW: 仅在 paused/blueprint_review 审阅态允许修订蓝图。',
-        };
-      }
       if (wf.decision_version !== input.expectedDecisionVersion) {
         return {
           kind: 'rejected',
@@ -1041,7 +1217,304 @@ export async function executeOrchestratorReviseBlueprint(
         };
       }
 
+      const reviewing =
+        wf.status === 'paused' &&
+        wf.pause_reason === 'blueprint_review' &&
+        wf.blueprint_status === 'review';
+      // Initial proposals have no approved envelope yet.
+      if (reviewing && !precheck) {
+        const nextVersion = wf.decision_version + 1;
+        const bpVersion = hooks.recordBlueprintVersionSync({
+          runId: input.runId,
+          source: 'orchestrator_revise',
+          blueprint: validatedBp,
+          note: input.note,
+        });
+        hooks.db
+          .prepare(
+            `update workflow_instances
+             set blueprint_json = ?,
+                 blueprint_origin_principal_id = ?,
+                 blueprint_origin_source = 'orchestrator_revise',
+                 decision_version = ?,
+                 updated_at = ?
+             where id = ? and decision_version = ?`,
+          )
+          .run(
+            JSON.stringify(validatedBp),
+            ctx.principal.id,
+            nextVersion,
+            nowIso,
+            input.runId,
+            wf.decision_version,
+          );
+
+        return {
+          kind: 'accepted',
+          commandId,
+          decisionVersion: nextVersion,
+          responseBody: {
+            status: 'paused',
+            pauseReason: 'blueprint_review',
+            blueprintStatus: 'review',
+            blueprintVersion: bpVersion,
+            nodeCount: validatedBp.nodes.length,
+            appliedMode: 'review_required',
+            monotonic: false,
+            envelopeViolations: [],
+          },
+          auditPayload: {
+            blueprintVersion: bpVersion,
+            nodeCount: validatedBp.nodes.length,
+            note: input.note ?? null,
+            appliedMode: 'review_required',
+          },
+          postCommit: async () => {
+            await hooks.emitSessionStatus(input.runId, {
+              runId: input.runId,
+              status: 'paused',
+              pauseReason: 'blueprint_review',
+              blueprintStatus: 'review',
+            });
+          },
+        };
+      }
+
+      // Path B: M4-G3 Runtime replanning on an already-confirmed (`locked`) Run via Monotonic Risk Envelope
+      if (!reviewing && wf.blueprint_status !== 'locked') {
+        return {
+          kind: 'rejected',
+          code: 'BLUEPRINT_NOT_IN_REVIEW',
+          status: 409,
+          message:
+            'BLUEPRINT_NOT_IN_REVIEW: 仅在 blueprint_review 审阅态或已确认 locked 动态任务上允许修订蓝图。',
+        };
+      }
+      if (Number(wf.user_pause_active ?? 0) === 1 || wf.pause_reason === 'user_pause') {
+        return {
+          kind: 'rejected',
+          code: 'RUN_USER_PAUSED',
+          status: 409,
+          message: 'RUN_USER_PAUSED: 任务处于人工暂停状态，禁止主控运行时重规划。',
+        };
+      }
+      if (
+        wf.pause_reason === 'merge_conflict' ||
+        wf.merge_conflict_json !== null ||
+        wf.pause_reason === 'awaiting_human_answer'
+      ) {
+        return {
+          kind: 'rejected',
+          code: 'RUN_BLOCKED_BY_HUMAN_GATE',
+          status: 409,
+          message: 'RUN_BLOCKED_BY_HUMAN_GATE: 请先解决合并冲突或回答待处理的问题。',
+        };
+      }
+      if (!precheck) {
+        return {
+          kind: 'rejected',
+          code: 'CHECKPOINT_STALE',
+          status: 409,
+          message: 'CHECKPOINT_STALE: 任务状态已变化，请刷新后重试修订蓝图。',
+        };
+      }
+      if (precheck.blockers.length > 0) {
+        return {
+          kind: 'rejected',
+          code: 'PREFLIGHT_BLOCKED',
+          status: 400,
+          message: `PREFLIGHT_BLOCKED: ${precheck.blockers.map((b) => b.message).join('；')}`,
+        };
+      }
+
+      const { runId } = input;
+      const existing = readRevisionNodes(
+        hooks.db,
+        runId,
+        precheck.envelopeNodes,
+        precheck.verifiedWorkerJobs,
+      );
+      // The effective capabilities were frozen when the human confirmed this exact version.
+      const baseline = hooks.db
+        .prepare(
+          `select json_extract(payload, '$.envelopeNodes') as nodes from audit_events
+         where run_id = ? and type = 'workbench.blueprint.confirmed'
+           and json_extract(payload, '$.version') = (
+             select max(version) from blueprint_versions where run_id = ? and source = 'confirmed'
+           ) order by rowid desc limit 1`,
+        )
+        .get(runId, runId) as { nodes: string | null } | undefined;
+      const { usage, limits, budgetStopActive } = getRunBudgetSnapshot(hooks.db, runId)!;
+      const zones = new Map(listHubWorkers(ctx.hubDb).map((w) => [w.id, w.trustZone]));
+      const { violations } = evaluateBlueprintRiskEnvelope({
+        runId,
+        baselineNodes: baseline?.nodes ? JSON.parse(baseline.nodes) : null,
+        candidateNodes: precheck.envelopeNodes,
+        persistedNodes: existing,
+        resolveWorkerTrustZone: (id) => zones.get(id) ?? null,
+        remainingBudget: {
+          stopped: Boolean(budgetStopActive),
+          remainingAttempts:
+            limits?.maxAttempts === undefined
+              ? null
+              : Math.max(0, limits.maxAttempts - usage.attempts - usage.reservedAttempts),
+          maxFanOut: limits?.maxParallelFanout,
+        },
+      });
+      for (const n of existing) {
+        if (n.unverifiedRemote) {
+          violations.push({
+            code: 'NODE_REMOTE_JOB_UNVERIFIED',
+            nodeId: n.blueprintNodeId,
+            message: '远端执行尚未证明已退出并结清账务，暂不可重调度。',
+          });
+        }
+        if (n.failure && !n.failure.allowed) {
+          violations.push({
+            code: 'DIAGNOSTIC_NOT_RETRYABLE',
+            nodeId: n.blueprintNodeId,
+            message: n.failure.reason,
+          });
+        }
+      }
+      // A new ID cannot prove that remote work is independent of a removed failure.
+      const candidateIds = new Set(precheck.envelopeNodes.map((c) => c.id));
+      if (existing.some((n) => n.failure && !candidateIds.has(n.blueprintNodeId))) {
+        const existingIds = new Set(existing.map((n) => n.blueprintNodeId));
+        const addedRemote = precheck.envelopeNodes.find(
+          (c) => c.placement && c.placement.mode !== 'local' && !existingIds.has(c.id),
+        );
+        if (addedRemote) {
+          violations.push({
+            code: 'REASSIGNMENT_REVIEW_REQUIRED',
+            nodeId: addedRemote.id,
+            message: '修订同时移除失败节点并新增远端节点，请人工核实是否涉及改派。',
+          });
+        }
+      }
+      const reassignments = existing.filter((n) => n.reassignment).length;
+      if (
+        (limits?.maxTokens !== undefined && usage.tokens + usage.reservedTokens >= limits.maxTokens) ||
+        (limits?.maxCostUsd !== undefined && usage.costUsd + usage.reservedCostUsd >= limits.maxCostUsd) ||
+        (limits?.maxReassignments !== undefined &&
+          usage.reassignments + usage.reservedReassignments + reassignments > limits.maxReassignments)
+      ) {
+        violations.push({ code: 'BUDGET_EXCEEDED', message: '剩余 Token、费用或改派预算不足。' });
+      }
+
       const nextVersion = wf.decision_version + 1;
+      if (!reviewing && violations.length === 0) {
+        const applyRes = hooks.applyPreparedNodesPreservingProtectedSync(
+          runId,
+          precheck.prepared,
+          nowIso,
+          existing,
+        );
+        const bpVersion = hooks.recordBlueprintVersionSync({
+          runId: input.runId,
+          source: 'orchestrator_auto_revise',
+          blueprint: validatedBp,
+          note: input.note,
+        });
+        const derived = hooks.deriveRunDecisionFactsInTx(input.runId, {
+          allowRecoverFromFailedForHumanGate: true,
+        });
+        const unfreeze = derived.status === 'running' && Boolean(wf.queue_freeze_since_at);
+        hooks.db
+          .prepare(
+            `update workflow_instances
+             set status = ?,
+                 paused_at = case when ? = 'running' then null else paused_at end,
+                 queue_freeze_since_at = case when ? then null else queue_freeze_since_at end,
+                 recompute_requested_seq = coalesce(recompute_requested_seq, 0) + 1,
+                 pause_reason = ?,
+                 blueprint_json = ?,
+                 blueprint_origin_principal_id = ?,
+                 blueprint_origin_source = 'orchestrator_auto_revise',
+                 decision_version = ?,
+                 updated_at = ?
+             where id = ? and decision_version = ?`,
+          )
+          .run(
+            derived.status,
+            derived.status,
+            Number(unfreeze),
+            derived.pauseReason,
+            JSON.stringify(validatedBp),
+            ctx.principal.id,
+            nextVersion,
+            nowIso,
+            input.runId,
+            wf.decision_version,
+          );
+        appendAuditEventTxn(hooks.db, {
+          runId: input.runId,
+          type: 'orchestrator.blueprint.auto_applied',
+          principalId: ctx.principal.id,
+          principalKind: ctx.principal.kind,
+          payload: {
+            commandId,
+            blueprintVersion: bpVersion,
+            monotonic: true,
+            preservedNodeIds: applyRes.preservedIds,
+            replacedNodeIds: applyRes.replacedIds,
+            removedNodeIds: applyRes.removedIds,
+            note: input.note ?? null,
+          },
+        });
+        return {
+          kind: 'accepted',
+          commandId,
+          decisionVersion: nextVersion,
+          responseBody: {
+            status: derived.status,
+            pauseReason: derived.pauseReason,
+            blueprintStatus: 'locked',
+            blueprintVersion: bpVersion,
+            nodeCount: validatedBp.nodes.length,
+            appliedMode: 'auto_applied',
+            monotonic: true,
+            envelopeViolations: [],
+          },
+          auditPayload: {
+            blueprintVersion: bpVersion,
+            nodeCount: validatedBp.nodes.length,
+            appliedMode: 'auto_applied',
+            monotonic: true,
+            preservedNodeIds: applyRes.preservedIds,
+            replacedNodeIds: applyRes.replacedIds,
+            removedNodeIds: applyRes.removedIds,
+          },
+          extraOutbox: unfreeze
+            ? [
+                {
+                  dedupKey: `unfreeze:orch_revise_auto:${commandId}:ep${wf.freeze_epoch}`,
+                  actionKind: 'unfreeze_queued_jobs',
+                  payload: { expectedFreezeEpoch: wf.freeze_epoch, frozenAtIso: wf.queue_freeze_since_at },
+                },
+              ]
+            : [],
+          postCommit: async () => {
+            await hooks.emitSessionStatus(input.runId, {
+              runId: input.runId,
+              status: derived.status,
+              pauseReason: derived.pauseReason,
+              blueprintStatus: 'locked',
+              blueprintAutoApplied: true,
+            });
+            if (derived.status === 'running' && !hooks.isRunActiveInProcess(input.runId)) {
+              hooks.wakeRunExecution(input.runId);
+            }
+          },
+        };
+      }
+
+      // Risk envelope expanded -> deterministically pause in `blueprint_review` awaiting human confirmation!
+      const alreadyFrozen = Boolean(wf.queue_freeze_since_at);
+      const effectiveFreezeEpoch = alreadyFrozen
+        ? Number(wf.freeze_epoch ?? 0)
+        : Number(wf.freeze_epoch ?? 0) + 1;
+      const effectiveFreezeSince = alreadyFrozen ? wf.queue_freeze_since_at : nowIso;
       const bpVersion = hooks.recordBlueprintVersionSync({
         runId: input.runId,
         source: 'orchestrator_revise',
@@ -1051,22 +1524,43 @@ export async function executeOrchestratorReviseBlueprint(
       hooks.db
         .prepare(
           `update workflow_instances
-           set blueprint_json = ?,
+           set status = 'paused',
+               pause_reason = 'blueprint_review',
+               paused_at = coalesce(paused_at, ?),
+               blueprint_status = 'review',
+               blueprint_json = ?,
                blueprint_origin_principal_id = ?,
                blueprint_origin_source = 'orchestrator_revise',
+               freeze_epoch = ?,
+               queue_freeze_since_at = ?,
                decision_version = ?,
                updated_at = ?
            where id = ? and decision_version = ?`,
         )
         .run(
+          nowIso,
           JSON.stringify(validatedBp),
           ctx.principal.id,
+          effectiveFreezeEpoch,
+          effectiveFreezeSince,
           nextVersion,
           nowIso,
           input.runId,
           wf.decision_version,
         );
-
+      appendAuditEventTxn(hooks.db, {
+        runId: input.runId,
+        type: 'orchestrator.blueprint.review_required',
+        principalId: ctx.principal.id,
+        principalKind: ctx.principal.kind,
+        payload: {
+          commandId,
+          blueprintVersion: bpVersion,
+          monotonic: false,
+          violations,
+          note: input.note ?? null,
+        },
+      });
       return {
         kind: 'accepted',
         commandId,
@@ -1077,18 +1571,36 @@ export async function executeOrchestratorReviseBlueprint(
           blueprintStatus: 'review',
           blueprintVersion: bpVersion,
           nodeCount: validatedBp.nodes.length,
+          appliedMode: 'review_required',
+          monotonic: false,
+          envelopeViolations: violations,
         },
         auditPayload: {
           blueprintVersion: bpVersion,
           nodeCount: validatedBp.nodes.length,
-          note: input.note ?? null,
+          appliedMode: 'review_required',
+          monotonic: false,
+          violations,
         },
+        extraOutbox: [
+          {
+            dedupKey: `orch_freeze_rev:${commandId}`,
+            actionKind: 'freeze_queued_jobs',
+            payload: {
+              freezeEpoch: effectiveFreezeEpoch,
+              frozenAtIso: effectiveFreezeSince,
+              reblockAtIso: nowIso,
+            },
+          },
+        ],
         postCommit: async () => {
+          // Let acquired siblings settle. The persisted review gate blocks new claims.
           await hooks.emitSessionStatus(input.runId, {
             runId: input.runId,
             status: 'paused',
             pauseReason: 'blueprint_review',
             blueprintStatus: 'review',
+            envelopeViolations: violations,
           });
         },
       };
@@ -1446,33 +1958,25 @@ async function executeRetryOrReassignNode(
         'manual_worker',
         'handoff_claim',
         'deferred_promotion',
-        'local_unverified_exit',
       ]);
-      if (
-        (target.active_owner_kind && forbiddenOwners.has(target.active_owner_kind)) ||
-        Number(target.manual_exit_isolation ?? 0) === 1
-      ) {
+      const activeLocalLease = hooks.db.prepare(
+        `select exit_status from local_invocation_leases where run_id = ? and node_id = ?
+         and exit_status in ('active', 'abort_signaled', 'unverified_isolated')
+         order by exit_status = 'unverified_isolated' desc limit 1`,
+      ).get(input.runId, input.nodeId) as {exit_status: string} | undefined;
+      if (target.active_owner_kind === 'local_unverified_exit' || target.manual_exit_isolation ||
+          activeLocalLease?.exit_status === 'unverified_isolated') {
+        return {
+          kind: 'rejected', code: 'NODE_PROCESS_EXIT_UNVERIFIED', status: 409,
+          message: 'NODE_PROCESS_EXIT_UNVERIFIED: 请人工确认隔离进程已退出。',
+        };
+      }
+      if (activeLocalLease || (target.active_owner_kind && forbiddenOwners.has(target.active_owner_kind))) {
         return {
           kind: 'rejected',
           code: 'NODE_OWNERSHIP_ACTIVE',
           status: 409,
           message: `NODE_OWNERSHIP_ACTIVE: 节点当前仍被 '${target.active_owner_kind ?? 'manual_exit_isolation'}' 占用或处于未确认退出隔离。`,
-        };
-      }
-      const activeLocalLease = hooks.db
-        .prepare(
-          `select reservation_id from local_invocation_leases
-           where run_id = ? and node_id = ?
-             and exit_status in ('active', 'abort_signaled', 'unverified_isolated')
-           limit 1`,
-        )
-        .get(input.runId, input.nodeId);
-      if (activeLocalLease) {
-        return {
-          kind: 'rejected',
-          code: 'NODE_OWNERSHIP_ACTIVE',
-          status: 409,
-          message: 'NODE_OWNERSHIP_ACTIVE: 节点仍存在活跃或未确认退出的本机进程租约。',
         };
       }
       if (precheck.activeRemoteJobId) {
@@ -1713,16 +2217,7 @@ async function executeRetryOrReassignNode(
         target.active_owner_kind === 'remote_engine';
 
       if (isReassignment) {
-        const resId = `ores:${commandId}`;
-        const reserveRes = reserveRunBudgetSlot(hooks.db, {
-          runId: input.runId,
-          kind: 'orchestrator_reassign',
-          reservationId: resId,
-          attemptUnits: 0,
-          reassignmentUnits: 1,
-          fanoutSlots: 0,
-          nowIso,
-        });
+        const reserveRes = billOrchestratorReassignment(hooks.db, input.runId, input.nodeId, nextGen, nowIso, commandId);
         if (!reserveRes.allowed) {
           return {
             kind: 'rejected',
@@ -1732,15 +2227,6 @@ async function executeRetryOrReassignNode(
             auditPayload: { nodeId: input.nodeId, trip: reserveRes.trip ?? null },
           };
         }
-        settleRunBudgetEvent(hooks.db, {
-          runId: input.runId,
-          source: 'orchestrator_reassign',
-          idempotencyKey: `orch_reassign:${input.runId}:${input.nodeId}:g${nextGen}`,
-          reservationId: resId,
-          attemptUnits: 0,
-          reassignmentUnits: 1,
-          nowIso,
-        });
       }
 
       // Atomic state transition: clear stale diagnostic cache when advancing attempt_generation!
@@ -2330,13 +2816,29 @@ export async function executeOrchestratorAskHuman(
       if (!wf) {
         return { kind: 'rejected', code: 'TASK_NOT_FOUND', status: 404, message: 'TASK_NOT_FOUND' };
       }
-      if (wf.status === 'passed' || wf.status === 'cancelled' || wf.status === 'failed') {
+      if (wf.status === 'passed' || wf.status === 'cancelled') {
         return {
           kind: 'rejected',
           code: 'TASK_TERMINAL',
           status: 409,
           message: `TASK_TERMINAL: 任务处于终态 '${wf.status}'，不允许发起人工提问。`,
         };
+      }
+      if (wf.status === 'failed') {
+        // M4-G3: Allow escalating a failed run with an actionable failed node into paused/awaiting_human_answer
+        const hasFailedNode = Boolean(
+          hooks.db
+            .prepare(`select 1 from nodes where run_id = ? and status = 'failed' limit 1`)
+            .get(input.runId),
+        );
+        if (!hasFailedNode) {
+          return {
+            kind: 'rejected',
+            code: 'TASK_TERMINAL',
+            status: 409,
+            message: `TASK_TERMINAL: 任务处于终态 '${wf.status}'，不允许发起人工提问。`,
+          };
+        }
       }
       if (wf.decision_version !== input.expectedDecisionVersion) {
         return {
@@ -2391,7 +2893,9 @@ export async function executeOrchestratorAskHuman(
         ? Number(wf.freeze_epoch ?? 0)
         : Number(wf.freeze_epoch ?? 0) + 1;
       const effectiveFreezeSince = alreadyFrozen ? wf.queue_freeze_since_at : nowIso;
-      const derived = hooks.deriveRunDecisionFactsInTx(input.runId);
+      const derived = hooks.deriveRunDecisionFactsInTx(input.runId, {
+        allowRecoverFromFailedForHumanGate: wf.status === 'failed',
+      });
       const nextVersion = wf.decision_version + 1;
       hooks.db
         .prepare(

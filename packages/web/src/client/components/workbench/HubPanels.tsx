@@ -811,6 +811,9 @@ export function TokensSettingsPanel({
   const [orchProjectId, setOrchProjectId] = useState<string>(projects[0]?.id ?? '');
   const [orchTtlDays, setOrchTtlDays] = useState(7);
   const [newOrchToken, setNewOrchToken] = useState<string | null>(null);
+  const [autoOrchEnabled, setAutoOrchEnabled] = useState(false);
+  const [autoOrchPrincipalId, setAutoOrchPrincipalId] = useState<string>('');
+  const [savingAutoOrch, setSavingAutoOrch] = useState(false);
 
   useEffect(() => {
     if (!orchProjectId && projects[0]?.id) {
@@ -838,6 +841,20 @@ export function TokensSettingsPanel({
       if (seq === tokSeqRef.current) {
         setOrchPrincipals([]);
       }
+    }
+    try {
+      const sRes = await rpc.call('hub.getSettings');
+      if (seq !== tokSeqRef.current) return;
+      const st = sRes.settings as {
+        autoOrchestratorEnabled?: boolean;
+        autoOrchestratorPrincipalId?: string | null;
+      };
+      setAutoOrchEnabled(Boolean(st.autoOrchestratorEnabled));
+      setAutoOrchPrincipalId(
+        typeof st.autoOrchestratorPrincipalId === 'string' ? st.autoOrchestratorPrincipalId : '',
+      );
+    } catch {
+      // ignore if viewer lacks admin settings access
     }
   }, [onNotify]);
 
@@ -1153,6 +1170,108 @@ export function TokensSettingsPanel({
               ))}
             </div>
           )}
+        </div>
+
+        {/* M4-G3: Event-driven Auto-Orchestrator explicit binding & toggle */}
+        <div
+          data-testid="auto-orchestrator-config"
+          style={{
+            marginTop: 12,
+            padding: '10px 12px',
+            borderRadius: 8,
+            border: '1px solid var(--border-s)',
+            background: 'var(--bg-subtle, rgba(127,127,127,0.04))',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+            <div>
+              <strong style={{ fontSize: 12.5 }}>事件驱动自动主控重规划（M4-G3）</strong>
+              <div style={{ fontSize: 11.5, color: 'var(--text-t)', marginTop: 2 }}>
+                仅使用下方显式绑定的主控主体响应失败事件：瞬时故障自动改派/重试，确定性故障转人工提问；吊销主体后立即停用。
+              </div>
+            </div>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12.5, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                data-testid="auto-orchestrator-toggle"
+                checked={autoOrchEnabled}
+                disabled={savingAutoOrch}
+                onChange={async (e) => {
+                  const nextEnabled = e.target.checked;
+                  if (nextEnabled && !autoOrchPrincipalId) {
+                    onNotify('请先签发并选择一个有效的主控主体令牌');
+                    return;
+                  }
+                  setSavingAutoOrch(true);
+                  try {
+                    const res = await rpc.call('hub.updateSettings', {
+                      autoOrchestratorEnabled: nextEnabled,
+                      autoOrchestratorPrincipalId: autoOrchPrincipalId || null,
+                    });
+                    const st = res.settings as {
+                      autoOrchestratorEnabled?: boolean;
+                      autoOrchestratorPrincipalId?: string | null;
+                    };
+                    setAutoOrchEnabled(Boolean(st.autoOrchestratorEnabled));
+                    setAutoOrchPrincipalId(st.autoOrchestratorPrincipalId ?? '');
+                    onNotify(nextEnabled ? '已开启事件驱动自动主控重规划' : '已关闭事件驱动自动主控重规划');
+                  } catch (err) {
+                    onNotify(err instanceof Error ? err.message : '更新自动重规划配置失败');
+                  } finally {
+                    setSavingAutoOrch(false);
+                  }
+                }}
+              />
+              <span>{autoOrchEnabled ? '已开启' : '已关闭'}</span>
+            </label>
+          </div>
+          {orchPrincipals.length > 0 ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' }}>
+              <span style={{ fontSize: 12, color: 'var(--text-s)' }}>绑定主体：</span>
+              <select
+                data-testid="auto-orchestrator-principal-select"
+                value={autoOrchPrincipalId}
+                disabled={savingAutoOrch}
+                onChange={async (e) => {
+                  const pid = e.target.value;
+                  if (autoOrchEnabled) {
+                    setSavingAutoOrch(true);
+                    try {
+                      await rpc.call('hub.updateSettings', {
+                        autoOrchestratorEnabled: true,
+                        autoOrchestratorPrincipalId: pid,
+                      });
+                      setAutoOrchPrincipalId(pid);
+                      onNotify(`已切换自动主控主体至 ${pid}`);
+                    } catch (err) {
+                      onNotify(err instanceof Error ? err.message : '切换自动主控主体失败');
+                    } finally {
+                      setSavingAutoOrch(false);
+                    }
+                  } else {
+                    setAutoOrchPrincipalId(pid);
+                  }
+                }}
+                style={{ fontSize: 12, padding: '4px 8px', borderRadius: 6 }}
+              >
+                <option disabled={autoOrchEnabled} value="">-- 选择主控主体 --</option>
+                {orchPrincipals.map((op) => (
+                  <option key={op.id} value={op.id}>
+                    {op.label} ({op.id})
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : null}
+          {autoOrchEnabled &&
+          (!autoOrchPrincipalId || !orchPrincipals.some((op) => op.id === autoOrchPrincipalId)) ? (
+            <div
+              data-testid="auto-orchestrator-invalid-principal-hint"
+              style={{ fontSize: 11.5, color: 'var(--text-t)', marginTop: 7 }}
+            >
+              当前绑定主体已失效，自动重规划已停用。
+            </div>
+          ) : null}
         </div>
       </div>
     </div>

@@ -1,6 +1,6 @@
 # 天工（Tekon）用户使用手册
 
-适用版本：**v0.43.0**（当前版本以根 `package.json` 为准）。固定入口：[文档总索引](../README.md) · [产品范围](../product/tekon-current-product-scope.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [部署指南](#13-多-agent-工作台与部署指南)。在目标项目根目录执行示例命令；跨仓库操作时追加 `--repo /path/to/project`。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。
+适用版本：**v0.52.0**（当前版本以根 `package.json` 为准）。固定入口：[文档总索引](../README.md) · [产品范围](../product/tekon-current-product-scope.md) · [运行时合同](../technical/tekon-runtime-contract.md) · [运行控制设计](../design/tekon-run-control-design.md) · [部署指南](#13-多-agent-工作台与部署指南)。在目标项目根目录执行示例命令；跨仓库操作时追加 `--repo /path/to/project`。HTML 人审版支持章节目录与连续阅读，仅 §7.1 提供 English 对照。
 
 ## 1. 天工是什么
 
@@ -317,6 +317,8 @@ delivery:
 约束：声明的门禁类型必须在模板节点中实际配置，`tekon workflow validate` 与运行时归一化两条路径都会拒绝不存在的门；数组内类型不可重复；`deliverable: false` 不允许携带 `requirements`。三个布尔标志同样做静态交叉校验：`qaReleaseSignoff: true` 要求节点存在 `qa-signoff` 门、`securityScan: true` 要求存在 `security-scan` 门、`acceptanceEvidence: true` 要求存在 `ac-evidence` 门，否则 validate 期即以 `INVALID_WORKFLOW_TEMPLATE` 拒绝（避免写出校验通过但 readiness 永红的不可满足声明）。裁决只读取运行受理时冻结的快照，改 YAML 不影响在途运行。内置模板的声明示例可参考 `workflows/` 下五个产代码模板。
 
 **未来条目**：自动化的 git 回送命令（把交付分支改动送回主工作区，需覆盖脏工作区、in-place、非 Git 目录等场景）尚在 backlog，当前本地合入仅支持手动 `git merge tekon-delivery/<runId>`；任何指引都不会承诺尚不存在的命令。
+
+**AGY 无头执行**。允许自动执行的可写节点使用 `--mode auto --sandbox`。出现 `AGY_ACTION_DENIED` 时，检查 [CLI 自动模式](https://antigravity.google/docs/cli/modes/)是否受账号或终端沙箱限制，再查看具体命令是否需要批准。可写节点配置 `approval: on-request` 会被拒绝。节点或配置快照任一指定只读时，Tekon 保留只读检查命令、拒绝写文件且不添加可写目录。
 
 ### 5.5 Role
 
@@ -1475,4 +1477,16 @@ WantedBy=default.target
      tekon orchestrator cmd ask <runId> --expected-version <n> --text "<问题>" --options "选项A,选项B" --key <k> --hub-url <url> --project <id> --token <tko_...> --json
      tekon orchestrator answer <runId> <questionId> --answer "<答复>" [--option "<选项>"] --hub-url <url> --token <ownerToken> --project <id> --json
      ```
-   - 剩余边界：事件驱动主控重规划（M4-G3）、常驻主控会话与三视图工作台（M4-G1）及容器模式真实 Agent 凭据注入尚未开放，详见[现行产品范围](../product/tekon-current-product-scope.md#尚未开放与独立工作项)。
+   - 剩余边界：常驻主控会话与三视图工作台（M4-G1）及容器模式真实 Agent 凭据注入尚未开放，详见[现行产品范围](../product/tekon-current-product-scope.md#尚未开放与独立工作项)。
+
+### 13.13 M4-G3 事件驱动主控重规划与单调风险包络（v0.52.0 候选）
+
+自动主控默认关闭。开启后，Hub 会在收到故障事件时重新读取任务状态，按绑定主体的权限重试、改派或提问。主控提交的动态蓝图修订另按风险包络判断，关闭自动唤醒不影响人工调用已授权的主控命令。
+
+1. **选择主体**。Owner 在 Web「设置 → 远程与 IM → 访问令牌」中找到「事件驱动自动主控重规划」，选择有目标项目权限的主控主体，再打开开关。列表为空时先签发主控令牌。令牌过期或吊销后，后续事件不再触发该主体的操作。看到绑定失效提示时，可关闭开关或改选有效主体，其他 Hub 设置仍可保存。
+2. **核对修订**。在任务详情查看蓝图来源和自动应用徽章。包络内修订保留已通过和正在执行的节点，替换的节点使用新一代次，已排入调度波次但尚未领取的旧定义随之失效。
+3. **处理越界**。任务暂停在 `blueprint_review` 时，逐项核对告警中的节点和权限变化。若候选修改已通过或活跃节点的上下文、产物或执行定义，请先还原这些字段。新增可写节点要排在所有待确认节点之后。若原计划只允许本机执行，新增和换名的节点也要明确指定 `local`。删除失败节点并新增远端节点时，请核实是否涉及改派及剩余额度。放宽本机限制或新增自动容灾执行器也会触发审阅。确认其他扩大项符合预期后，由有权的人在工作台确认新版本。确认不会重跑已通过节点。
+4. **处理故障**。限流或租约过期时，主控优先选择可执行任务的其他健康 Worker，无合格备机或存在固定绑定时按原路由重试。未登录、策略拒绝或未知故障需要人工处理。先修复登录或配置问题，再答复并手动重试。若多个节点同时失败，答复后请查看下一个节点的问题。主控不会重复询问同一节点的同一次失败。
+5. **核实远端退出与预算**。结算未完成时等待系统继续处理。若无法证明旧进程退出，先在原设备核查，确认退出后再重调度。此时提问卡片与 `worker_attention` 可同时存在。自动操作因余额不足被拒绝时查看提问卡片，已触发 `budget_exceeded` 时按预算通知核对用量并由人工调整后恢复。
+
+主控不能批准人工检查点、跨信任域派发、合并冲突或扩大的风险包络，也不能执行 push、创建 PR 或放宽预算。测试范围和待复验项见 [v0.52.0 验收记录](../reviews/2027-01-01-v0.52.0-m4-g3-acceptance.md)。

@@ -52,6 +52,7 @@ export interface PlacementHubBridge {
   readonly projectId: string;
   readonly workspaceDbId: string;
   readonly hubTrustZone?: string;
+  getWorkerTrustZone?(workerId: string): string | null;
   routeWorker(req: WorkerRouteRequest): WorkerRouteDecision | Promise<WorkerRouteDecision>;
   enqueueEngineJob(input: {
     projectId: string;
