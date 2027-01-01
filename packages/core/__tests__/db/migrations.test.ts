@@ -96,6 +96,8 @@ describe('database migrations', () => {
       'local_budget_releases',
       'local_invocation_leases',
       'nodes',
+      'orchestrator_command_ledger',
+      'orchestrator_post_commit_outbox',
       'phases',
       'project_instance_meta',
       'project_memory_entries',
@@ -115,6 +117,7 @@ describe('database migrations', () => {
       'run_document_version_ledger',
       'run_locks',
       'run_provider_configs',
+      'run_questions',
       'schema_migrations',
       'session_events',
       'sessions',
@@ -171,7 +174,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(13);
+    expect(versions[0].version).toBe(14);
 
     db.close();
   });
@@ -203,7 +206,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(13);
+    expect(versions[0].version).toBe(14);
 
     db.close();
   });
@@ -341,7 +344,7 @@ describe('database migrations', () => {
       .prepare('select version from schema_migrations')
       .all() as Array<{ version: number }>;
     expect(versions).toHaveLength(1);
-    expect(versions[0].version).toBe(13);
+    expect(versions[0].version).toBe(14);
 
     db.close();
   });

@@ -75,6 +75,15 @@ export const nodePlacementRpcSchema = z
   })
   .strict();
 
+export const orchestratorSoftPlacementRpcSchema = z
+  .object({
+    mode: z.literal('prefer'),
+    workerId: z.string().trim().min(1).max(128).optional(),
+    targetOs: z.enum(['darwin', 'linux', 'win32']).optional(),
+    preferredLabels: z.array(z.string().trim().min(1).max(64)).max(32).optional(),
+  })
+  .strict();
+
 export const roleRecordSchema = z.object({
   id: z.string(),
   name: z.string(),
@@ -175,6 +184,7 @@ export const contextGeneralEntrySchema = z.object({
     'rework_feedback',
     'compaction_summary',
     'followup',
+    'human_answer',
   ]),
   nodeId: z.string().nullable(),
   content: z.string(),
@@ -425,6 +435,27 @@ export const taskNodeViewSchema = z.object({
   resolvedWorkerId: z.string().nullable().optional(),
   pauseReason: z.string().nullable().optional(),
   attentionMessage: z.string().nullable().optional(),
+  lastDiagnosticCode: z.string().nullable().optional(),
+  lastDiagnosticSource: z.string().nullable().optional(),
+});
+
+export const runQuestionViewSchema = z.object({
+  id: z.string(),
+  runId: z.string(),
+  nodeId: z.string().nullable(),
+  askedByPrincipalId: z.string(),
+  askedByPrincipalKind: z.string(),
+  questionText: z.string(),
+  options: z.array(z.string()),
+  status: z.enum(['open', 'answered', 'expired', 'cancelled']),
+  expiresAt: z.string().nullable(),
+  answerText: z.string().nullable(),
+  selectedOption: z.string().nullable(),
+  answeredByPrincipalId: z.string().nullable(),
+  answeredByPrincipalKind: z.string().nullable(),
+  answeredAt: z.string().nullable(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
 });
 
 export const persistedMergeStateSchema = z.object({
@@ -499,6 +530,7 @@ export const runBudgetSnapshotRpcSchema = z.object({
   acknowledgedUnknownCostMaxRowid: z.number().int().min(0).optional(),
   unresolvedUnknownTokensMaxRowid: z.number().int().min(0).optional(),
   unresolvedUnknownCostMaxRowid: z.number().int().min(0).optional(),
+  budgetStopActive: z.boolean().optional(),
   trip: z
     .object({
       dimension: z.string(),
@@ -533,6 +565,9 @@ export const taskDetailViewSchema = z.object({
   mergeConflict: persistedMergeStateSchema.nullable().optional(),
   activeWorktreePath: z.string().nullable().optional(),
   blueprintStatus: z.string().nullable(),
+  runAttentionMessage: z.string().nullable().optional(),
+  blueprintOriginPrincipalId: z.string().nullable().optional(),
+  blueprintOriginSource: z.string().nullable().optional(),
   blueprint: z
     .object({
       summary: z.string().optional(),
@@ -540,6 +575,7 @@ export const taskDetailViewSchema = z.object({
       error: z.string().optional(),
     })
     .nullable(),
+  questions: z.array(runQuestionViewSchema).optional(),
   currentNodeId: z.string().nullable(),
   lastRoleId: z.string().nullable(),
   nodes: z.array(taskNodeViewSchema),
@@ -1839,6 +1875,8 @@ export const workbenchProcedureSpecs = {
     output: z.object({
       offlineWorkers: z.array(z.string()),
       interruptedJobIds: z.array(z.string()),
+      expiredQueuedJobIds: z.array(z.string()).optional(),
+      noProgressJobIds: z.array(z.string()).optional(),
     }),
   },
   'tool.listCli': {
@@ -2035,5 +2073,228 @@ export const workbenchProcedureSpecs = {
       apply: z.boolean().default(false),
     }),
     output: z.object({ result: z.record(z.string(), z.unknown()) }),
+  },
+
+  // M4-G2: Human answer to orchestrator question (Project RPC, human operate+ only)
+  'task.answerQuestion': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        runId: z.string().min(1),
+        questionId: z.string().min(1),
+        answerText: z.string().trim().min(1).max(4000),
+        selectedOption: z.string().trim().min(1).max(200).optional(),
+        expectedDecisionVersion: z.number().int().min(0).optional(),
+      })
+      .strict(),
+    output: z.object({
+      decisionVersion: z.number().int().min(0),
+      status: z.string(),
+      pauseReason: z.string().nullable(),
+      resumed: z.boolean(),
+      task: taskDetailViewSchema,
+    }),
+  },
+
+  // M4-G2: Hub-level Owner administration for orchestrator principals & audit (`orchestratorAdmin.*`)
+  'orchestratorAdmin.issueToken': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        label: z.string().trim().min(1).max(120),
+        projectIds: z.array(z.string().trim().min(1)).min(1).max(50),
+        ttlDays: z.number().int().min(1).max(90).optional(),
+      })
+      .strict(),
+    output: z.object({
+      principal: z.record(z.string(), z.unknown()),
+      token: z.string(),
+    }),
+  },
+  'orchestratorAdmin.listTokens': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        includeRevoked: z.boolean().optional(),
+      })
+      .strict()
+      .optional(),
+    output: z.object({
+      principals: z.array(z.record(z.string(), z.unknown())),
+    }),
+  },
+  'orchestratorAdmin.revokeToken': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        principalId: z.string().trim().min(1),
+      })
+      .strict(),
+    output: z.object({
+      revoked: z.boolean(),
+      principalId: z.string(),
+    }),
+  },
+  'orchestratorAdmin.listAudit': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        projectId: z.string().min(1).optional(),
+        principalId: z.string().min(1).optional(),
+        principalKind: z.string().min(1).optional(),
+        type: z.string().min(1).optional(),
+        targetPath: z.string().min(1).optional(),
+        cursor: z
+          .object({
+            createdAt: z.string().min(1),
+            id: z.string().min(1),
+          })
+          .strict()
+          .optional(),
+        limit: z.number().int().min(1).max(200).optional(),
+      })
+      .strict()
+      .optional(),
+    output: z.object({
+      events: z.array(z.record(z.string(), z.unknown())),
+      nextCursor: z
+        .object({
+          createdAt: z.string(),
+          id: z.string(),
+        })
+        .nullable(),
+    }),
+  },
+  'orchestratorAdmin.verifyAudit': {
+    auth: 'session' as const,
+    input: z.object({}).strict().optional(),
+    output: z.object({
+      valid: z.boolean(),
+      eventCount: z.number().int().min(0),
+      brokenEventId: z.string().optional(),
+      headHash: z.string().nullable().optional(),
+    }),
+  },
+
+  // M4-G2: Project-level typed orchestrator command interface (`orchestrator.*`, orchestrator principal ONLY)
+  'orchestrator.queryStatus': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        runId: z.string().min(1),
+        idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/u),
+        expectedDecisionVersion: z.number().int().min(0).nullable(),
+      })
+      .strict(),
+    output: z.object({
+      commandId: z.string(),
+      replayed: z.boolean(),
+      projection: z.record(z.string(), z.unknown()),
+    }),
+  },
+  'orchestrator.proposeBlueprint': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        runId: z.string().min(1),
+        idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/u),
+        expectedDecisionVersion: z.number().int().min(0),
+        blueprint: z
+          .object({
+            summary: z.string().max(500).optional(),
+            nodes: z.array(dynamicBlueprintNodeRpcSchema).min(1).max(12),
+          })
+          .strict(),
+        note: z.string().max(1000).optional(),
+      })
+      .strict(),
+    output: z.record(z.string(), z.unknown()),
+  },
+  'orchestrator.reviseBlueprint': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        runId: z.string().min(1),
+        idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/u),
+        expectedDecisionVersion: z.number().int().min(0),
+        blueprint: z
+          .object({
+            summary: z.string().max(500).optional(),
+            nodes: z.array(dynamicBlueprintNodeRpcSchema).min(1).max(12),
+          })
+          .strict(),
+        note: z.string().max(1000).optional(),
+      })
+      .strict(),
+    output: z.record(z.string(), z.unknown()),
+  },
+  'orchestrator.retryNode': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        runId: z.string().min(1),
+        nodeId: z.string().min(1),
+        idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/u),
+        expectedDecisionVersion: z.number().int().min(0),
+        expectedAttemptGeneration: z.number().int().min(1),
+        preferPlacement: orchestratorSoftPlacementRpcSchema.optional(),
+        reason: z.string().max(500).optional(),
+      })
+      .strict(),
+    output: z.record(z.string(), z.unknown()),
+  },
+  'orchestrator.reassignNode': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        runId: z.string().min(1),
+        nodeId: z.string().min(1),
+        idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/u),
+        expectedDecisionVersion: z.number().int().min(0),
+        expectedAttemptGeneration: z.number().int().min(1),
+        placement: orchestratorSoftPlacementRpcSchema,
+        reason: z.string().max(500).optional(),
+      })
+      .strict(),
+    output: z.record(z.string(), z.unknown()),
+  },
+  'orchestrator.pauseRun': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        runId: z.string().min(1),
+        idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/u),
+        expectedDecisionVersion: z.number().int().min(0),
+        reason: z.string().max(500).optional(),
+      })
+      .strict(),
+    output: z.record(z.string(), z.unknown()),
+  },
+  'orchestrator.cancelRun': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        runId: z.string().min(1),
+        idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/u),
+        expectedDecisionVersion: z.number().int().min(0),
+        reason: z.string().max(500).optional(),
+      })
+      .strict(),
+    output: z.record(z.string(), z.unknown()),
+  },
+  'orchestrator.askHuman': {
+    auth: 'session' as const,
+    input: z
+      .object({
+        runId: z.string().min(1),
+        idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{8,128}$/u),
+        expectedDecisionVersion: z.number().int().min(0),
+        questionText: z.string().trim().min(1).max(2000),
+        options: z.array(z.string().trim().min(1).max(200)).max(10).optional(),
+        nodeId: z.string().min(1).optional(),
+        expiresInMs: z.number().int().min(60_000).max(604_800_000).optional(),
+      })
+      .strict(),
+    output: z.record(z.string(), z.unknown()),
   },
 } as const;

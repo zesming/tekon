@@ -220,12 +220,12 @@ describe('Slice 2: DB locks, SQL classification, strict JSON, Project v13 & Hub 
             `INSERT INTO workspaces (id, root, created_at) VALUES ('ws-legacy', '/tmp/l', '2026-12-31T00:00:00.000Z')`,
           )
           .run(),
-      ).toThrow(/tekon_project_writer_protocol_version|PROJECT_SCHEMA_V13_WRITER_REQUIRED/);
+      ).toThrow(/tekon_project_writer_protocol_version|PROJECT_SCHEMA_V14_WRITER_REQUIRED/);
       rawDb.close();
 
-      // Forward-version downgrade guard (simulate v14 database)
+      // Forward-version downgrade guard (simulate v15 database)
       const db2 = openTekonDatabase(dbPath);
-      db2.prepare(`INSERT INTO schema_migrations (version, applied_at) VALUES (14, '2026-12-31T00:00:00.000Z')`).run();
+      db2.prepare(`INSERT INTO schema_migrations (version, applied_at) VALUES (15, '2026-12-31T00:00:00.000Z')`).run();
       expect(() => migrateDatabase(db2)).toThrow(/SCHEMA_TOO_NEW_DOWNGRADE_FORBIDDEN/);
       db2.close();
     });
@@ -234,7 +234,7 @@ describe('Slice 2: DB locks, SQL classification, strict JSON, Project v13 & Hub 
       const dir = makeTempDir();
       const db = openTekonDatabase(join(dir, 'tekon.sqlite'));
       migrateDatabase(db);
-      expect(PROJECT_SCHEMA_VERSION).toBe(13);
+      expect(PROJECT_SCHEMA_VERSION).toBe(14);
 
       db.exec(`
         INSERT INTO projects (id, name, repo_path, created_at) VALUES ('p1', 'P1', '/tmp/p1', '2026-12-31T00:00:00.000Z');
@@ -438,7 +438,7 @@ describe('Slice 2: DB locks, SQL classification, strict JSON, Project v13 & Hub 
       const dir = makeTempDir();
       const hubPath = join(dir, 'hub.sqlite');
       const hubDb = openHubDatabase({ dbPath: hubPath });
-      expect(HUB_SCHEMA_VERSION).toBe(6);
+      expect(HUB_SCHEMA_VERSION).toBe(7);
 
       // NULL idempotency_key insert blocked by trg_outbox_no_null_key_insert
       expect(() =>
@@ -553,7 +553,7 @@ describe('Slice 2: DB locks, SQL classification, strict JSON, Project v13 & Hub 
             `INSERT INTO hub_audit_events (id, stream_id, type, payload, hash, created_at) VALUES ('a1', 'hub', 'test', '{}', 'h1', '2026-12-31T00:00:00.000Z')`,
           )
           .run(),
-      ).toThrow(/tekon_hub_writer_protocol_version|HUB_SCHEMA_V6_WRITER_REQUIRED/);
+      ).toThrow(/tekon_hub_writer_protocol_version|HUB_SCHEMA_V7_WRITER_REQUIRED/);
       rawHub.close();
     });
 
@@ -662,10 +662,10 @@ describe('Slice 2: DB locks, SQL classification, strict JSON, Project v13 & Hub 
         ]),
       );
 
-      // Forward-version guard (v7)
+      // Forward-version guard (v8)
       hubDb
         .prepare(
-          `INSERT INTO hub_schema_migrations (version, applied_at) VALUES (7, '2026-12-31T00:00:00.000Z')`,
+          `INSERT INTO hub_schema_migrations (version, applied_at) VALUES (8, '2026-12-31T00:00:00.000Z')`,
         )
         .run();
       expect(() => migrateHubDatabase(hubDb)).toThrow(/SCHEMA_TOO_NEW_DOWNGRADE_FORBIDDEN/);

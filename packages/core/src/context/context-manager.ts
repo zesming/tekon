@@ -85,6 +85,9 @@ export interface ContextManager {
     content: string;
     status?: ContextGeneralEntry['status'];
     attemptGeneration?: number;
+    originKind?: 'local' | 'remote_worker' | 'external_handoff' | 'unknown_legacy';
+    originWorkerId?: string | null;
+    originJobId?: string | null;
   }): Promise<ContextGeneralEntry>;
   activateQueuedConstraints(runId: string): Promise<number>;
   supersedeEntriesForNodes(runId: string, nodeIds: string[]): Promise<number>;
@@ -624,10 +627,22 @@ export function createContextManager(
         attemptGeneration: input.attemptGeneration ?? 1,
         createdAt: new Date().toISOString(),
       };
+      const normOriginId = (v?: string | null): string | null =>
+        typeof v === 'string' && v.trim().length > 0 ? v.trim() : null;
+      const rawOriginKind = input.originKind ?? 'local';
+      const normW = normOriginId(input.originWorkerId);
+      const normJ = normOriginId(input.originJobId);
+      // R6-07: Never persist incomplete `remote_worker` provenance — conservatively downgrade to `unknown_legacy` with null refs!
+      const safeOriginKind =
+        rawOriginKind === 'remote_worker' && (!normW || !normJ) ? 'unknown_legacy' : rawOriginKind;
+      const safeWorkerId = safeOriginKind === 'unknown_legacy' ? null : normW;
+      const safeJobId = safeOriginKind === 'unknown_legacy' ? null : normJ;
       await writeQueue.enqueue(() => {
         db.prepare(
-          `insert into task_context_entries (id, run_id, node_id, kind, content, status, attempt_generation, created_at)
-           values (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `insert into task_context_entries (
+             id, run_id, node_id, kind, content, status, attempt_generation,
+             origin_kind, origin_worker_id, origin_job_id, created_at
+           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         ).run(
           entry.id,
           input.runId,
@@ -636,6 +651,9 @@ export function createContextManager(
           entry.content,
           entry.status,
           entry.attemptGeneration ?? 1,
+          safeOriginKind,
+          safeWorkerId,
+          safeJobId,
           entry.createdAt,
         );
       });
@@ -943,6 +961,7 @@ export function createContextManager(
         rework_feedback: '打回修改意见',
         compaction_summary: '历史摘要',
         followup: '追问记录',
+        human_answer: '人类答复',
       };
       // Separate handoff entries from non-handoff entries during compaction so isolated reviewers
       // NEVER inherit compacted upstream handoff summaries (B3-MF-21)!
@@ -971,6 +990,90 @@ export function createContextManager(
             ].join('\n')
           : null;
 
+      // Read original provenance of all entries being compacted so derived summaries NEVER launder untrusted data into 'local'!
+      const provById = new Map<
+        string,
+        { originKind: string; originWorkerId: string | null; originJobId: string | null }
+      >();
+      if (toCompact.length > 0) {
+        const placeholders = toCompact.map(() => '?').join(', ');
+        const provRows = db
+          .prepare(
+            `select id, coalesce(origin_kind, 'unknown_legacy') as origin_kind,
+                    origin_worker_id, origin_job_id
+             from task_context_entries where id in (${placeholders})`,
+          )
+          .all(...toCompact.map((x) => x.id)) as Array<{
+          id: string;
+          origin_kind: string;
+          origin_worker_id: string | null;
+          origin_job_id: string | null;
+        }>;
+        for (const r of provRows) {
+          provById.set(r.id, {
+            originKind: r.origin_kind,
+            originWorkerId: r.origin_worker_id ?? null,
+            originJobId: r.origin_job_id ?? null,
+          });
+        }
+      }
+      const deriveCompactedProvenance = (
+        items: typeof toCompact,
+      ): { originKind: string; originWorkerId: string | null; originJobId: string | null } => {
+        if (items.length === 0) {
+          return { originKind: 'local', originWorkerId: null, originJobId: null };
+        }
+        // R3-09: Evaluate across ALL participating entries (including `local` and missing worker/job refs!)
+        // so mixed local+remote or partially-attributed entries NEVER launder or misattribute to a single worker/job!
+        const allProvs = items.map(
+          (item) =>
+            provById.get(item.id) ?? {
+              originKind: 'unknown_legacy',
+              originWorkerId: null,
+              originJobId: null,
+            },
+        );
+        const allKinds = new Set(allProvs.map((p) => p.originKind));
+        if (allKinds.size === 1 && allKinds.has('local')) {
+          return { originKind: 'local', originWorkerId: null, originJobId: null };
+        }
+        if (allKinds.size !== 1) {
+          return { originKind: 'unknown_legacy', originWorkerId: null, originJobId: null };
+        }
+        const singleKind = [...allKinds][0]!;
+        if (singleKind === 'external_handoff') {
+          return { originKind: 'external_handoff', originWorkerId: null, originJobId: null };
+        }
+        const normalizeOriginRef = (raw: string | null | undefined): string | null =>
+          typeof raw === 'string' && raw.trim().length > 0 ? raw.trim() : null;
+        const firstWorker = normalizeOriginRef(allProvs[0]!.originWorkerId);
+        const uniformWorker =
+          firstWorker !== null && allProvs.every((p) => normalizeOriginRef(p.originWorkerId) === firstWorker)
+            ? firstWorker
+            : null;
+        const firstJob = normalizeOriginRef(allProvs[0]!.originJobId);
+        const uniformJob =
+          firstJob !== null && allProvs.every((p) => normalizeOriginRef(p.originJobId) === firstJob)
+            ? firstJob
+            : null;
+        // R4-08 / R5-07: Conservatively downgrade to `unknown_legacy` whenever non-empty remote worker/job
+        // attribution cannot be completely and uniformly proved across ALL participating entries!
+        if (singleKind === 'remote_worker' && (uniformWorker === null || uniformJob === null)) {
+          return {
+            originKind: 'unknown_legacy',
+            originWorkerId: null,
+            originJobId: null,
+          };
+        }
+        return {
+          originKind: singleKind,
+          originWorkerId: uniformWorker,
+          originJobId: uniformJob,
+        };
+      };
+      const summaryProv = deriveCompactedProvenance(nonHandoffCompact);
+      const handoffProv = deriveCompactedProvenance(handoffCompact);
+
       const now = new Date().toISOString();
       await writeQueue.enqueue(() => {
         for (const item of toCompact) {
@@ -979,15 +1082,35 @@ export function createContextManager(
           ).run(item.id);
         }
         db.prepare(
-          `insert into task_context_entries (id, run_id, node_id, kind, content, status, attempt_generation, created_at)
-           values (?, ?, null, 'compaction_summary', ?, 'active', 1, ?)`,
-        ).run(`ctx_${randomUUID()}`, runId, anchoredSummary, now);
+          `insert into task_context_entries (
+             id, run_id, node_id, kind, content, status, attempt_generation,
+             origin_kind, origin_worker_id, origin_job_id, created_at
+           ) values (?, ?, null, 'compaction_summary', ?, 'active', 1, ?, ?, ?, ?)`,
+        ).run(
+          `ctx_${randomUUID()}`,
+          runId,
+          anchoredSummary,
+          summaryProv.originKind,
+          summaryProv.originWorkerId,
+          summaryProv.originJobId,
+          now,
+        );
         if (handoffSummary) {
           // Keep compacted handoff summaries under kind='handoff' so isolated reviewers cleanly filter them out!
           db.prepare(
-            `insert into task_context_entries (id, run_id, node_id, kind, content, status, attempt_generation, created_at)
-             values (?, ?, null, 'handoff', ?, 'active', 1, ?)`,
-          ).run(`ctx_${randomUUID()}`, runId, handoffSummary, now);
+            `insert into task_context_entries (
+               id, run_id, node_id, kind, content, status, attempt_generation,
+               origin_kind, origin_worker_id, origin_job_id, created_at
+             ) values (?, ?, null, 'handoff', ?, 'active', 1, ?, ?, ?, ?)`,
+          ).run(
+            `ctx_${randomUUID()}`,
+            runId,
+            handoffSummary,
+            handoffProv.originKind,
+            handoffProv.originWorkerId,
+            handoffProv.originJobId,
+            now,
+          );
         }
       });
 
@@ -1184,12 +1307,36 @@ export function createContextManager(
       const sizeBytes = statSync(abs).size;
       const sha256 = createHash('sha256').update(content).digest('hex');
       const title = input.title?.trim() || `节点结论 (${input.nodeId})`;
+      const handoffOrigin = db
+        .prepare(
+          `select origin_kind, origin_worker_id, origin_job_id
+           from task_context_entries where id = ?`,
+        )
+        .get(handoff.id) as
+        | {
+            origin_kind: string | null;
+            origin_worker_id: string | null;
+            origin_job_id: string | null;
+          }
+        | undefined;
+      const rawHoKind = handoffOrigin?.origin_kind ?? 'local';
+      const normHoW =
+        typeof handoffOrigin?.origin_worker_id === 'string' && handoffOrigin.origin_worker_id.trim().length > 0
+          ? handoffOrigin.origin_worker_id.trim()
+          : null;
+      const normHoJ =
+        typeof handoffOrigin?.origin_job_id === 'string' && handoffOrigin.origin_job_id.trim().length > 0
+          ? handoffOrigin.origin_job_id.trim()
+          : null;
+      const safeHoKind =
+        rawHoKind === 'remote_worker' && (!normHoW || !normHoJ) ? 'unknown_legacy' : rawHoKind;
       await writeQueue.enqueue(() => {
         db.prepare(
           `insert into artifacts (
              id, run_id, node_id, type, version, path, sha256, size_bytes, summary,
-             doc_key, title, pinned, archived, created_at
-           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)`,
+             doc_key, title, pinned, archived,
+             origin_kind, origin_worker_id, origin_job_id, created_at
+           ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?, ?, ?)`,
         ).run(
           id,
           input.runId,
@@ -1202,6 +1349,9 @@ export function createContextManager(
           handoff.content.slice(0, 200),
           docKey,
           title,
+          safeHoKind,
+          safeHoKind === 'unknown_legacy' ? null : normHoW,
+          safeHoKind === 'unknown_legacy' ? null : normHoJ,
           createdAt,
         );
       });

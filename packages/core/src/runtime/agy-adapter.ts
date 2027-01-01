@@ -418,29 +418,45 @@ export function createAgyAdapter(
           },
           input.providerOverrides,
         );
-        const result = await gateway.run({
-          command,
-          cwd: input.worktreeLease.worktreePath,
-          policy: input.commandPolicy,
-          outputDir: input.outputDir,
-          timeoutMs: config.timeoutMs,
-          progressIntervalMs: config.progressHeartbeatMs,
-          noProgressTimeoutMs: config.noProgressTimeoutMs,
-          envMode: 'exact',
-          env: {
-            ...buildAgyProviderEnv(process.env, config.passthroughEnv),
-            TEKON_OUTPUT_DIR: input.outputDir,
-            TEKON_ARTIFACT_MANIFEST: manifestPath,
-            TEKON_RUN_ID: input.runContext.runId,
-            TEKON_NODE_ID: input.runContext.nodeId,
-          },
-          stdin: command.stdin,
-          signal: input.signal,
-          runId: input.runContext.runId,
-          nodeId: input.runContext.nodeId,
-          onOutputLine: input.onOutputLine,
-          onOutputActivity: input.onOutputActivity,
-        });
+        const launchGateway = () =>
+          gateway.run({
+            command,
+            cwd: input.worktreeLease.worktreePath,
+            policy: input.commandPolicy,
+            outputDir: input.outputDir,
+            timeoutMs: config.timeoutMs,
+            progressIntervalMs: config.progressHeartbeatMs,
+            noProgressTimeoutMs: config.noProgressTimeoutMs,
+            envMode: 'exact',
+            env: {
+              ...buildAgyProviderEnv(process.env, config.passthroughEnv),
+              TEKON_OUTPUT_DIR: input.outputDir,
+              TEKON_ARTIFACT_MANIFEST: manifestPath,
+              TEKON_RUN_ID: input.runContext.runId,
+              TEKON_NODE_ID: input.runContext.nodeId,
+            },
+            stdin: command.stdin,
+            signal: input.signal,
+            runId: input.runContext.runId,
+            nodeId: input.runContext.nodeId,
+            onOutputLine: input.onOutputLine,
+            onOutputActivity: input.onOutputActivity,
+          });
+        let result: Awaited<ReturnType<typeof gateway.run>>;
+        if (input.runWithLaunchBarrier) {
+          const launched = await input.runWithLaunchBarrier(launchGateway);
+          if (!launched.admitted) {
+            result = {
+              status: 'rejected',
+              reason: 'cancelled by launch barrier',
+              cancelled: true,
+            };
+          } else {
+            result = await launched.result;
+          }
+        } else {
+          result = await launchGateway();
+        }
         return { command, result };
       };
 

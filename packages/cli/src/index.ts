@@ -17,6 +17,7 @@ import { commandIm } from './commands/im.js';
 import { commandInit } from './commands/init.js';
 import { commandMcp } from './commands/mcp.js';
 import { commandMemory } from './commands/memory.js';
+import { commandOrchestrator } from './commands/orchestrator.js';
 import { commandDevice, commandPair } from './commands/pair.js';
 import { commandProject } from './commands/project.js';
 import { commandRetention } from './commands/retention.js';
@@ -61,6 +62,12 @@ const COMMANDS: CommandMeta[] = [
     { name: 'create', description: '签发限定范围和项目的访问令牌' },
     { name: 'list', description: '列出令牌主体与状态' },
     { name: 'revoke', description: '吊销指定令牌主体' },
+  ] },
+  { name: 'orchestrator', description: '管理受限主控主体（orchestrator）令牌、审计与 8 条主控命令', group: '项目管理', subcommands: [
+    { name: 'token', description: '签发、列举或吊销受限 orchestrator 主体令牌（仅本机 Owner）' },
+    { name: 'audit', description: '查询或核验 Hub 审计链与主控越权拒绝记录' },
+    { name: 'answer', description: '以人类操作主体身份答复主控发起的开放提问' },
+    { name: 'cmd', description: '以 orchestrator Bearer 令牌执行 8 条受限主控命令' },
   ] },
   { name: 'pair', description: '生成零信任一次性设备配对链接（手机 PWA / 远程浏览器）', group: '项目管理', subcommands: [
     { name: 'create', description: '生成一次性短时效设备配对码与链接' },
@@ -228,6 +235,8 @@ export async function runCli(
         return await commandProject(rest, io);
       case 'token':
         return await commandToken(rest, io);
+      case 'orchestrator':
+        return await commandOrchestrator(rest, io);
       case 'pair':
         return await commandPair(rest, io);
       case 'device':

@@ -18,6 +18,7 @@ import {
   type WorkerAttentionReason,
 } from '../types/domain.js';
 import { TekonDomainError } from '../workflow/errors.js';
+import { sanitizeRemoteWorkerFailureCode } from '../workflow/orchestrator-failure-policy.js';
 import {
   computeWorkerAttemptApprovalRequired,
   markWorkerJobAttemptAdmittedInTx,
@@ -2527,7 +2528,9 @@ function mapJobRow(row: Record<string, unknown>): WorkerJobRecord {
       ? String(row.verified_write_scope_sha256)
       : null,
     queueTtlRemainingMs:
-      row.queue_ttl_remaining_ms !== null && row.queue_ttl_remaining_ms !== undefined
+      row.queue_ttl_remaining_ms !== null &&
+      row.queue_ttl_remaining_ms !== undefined &&
+      Number(row.queue_ttl_remaining_ms) >= 0
         ? Number(row.queue_ttl_remaining_ms)
         : null,
     activeExecutionToken: row.active_execution_token ? String(row.active_execution_token) : null,
@@ -2631,6 +2634,8 @@ export function enqueueWorkerJob(
     writebackAttemptGeneration?: number | null;
     /** Optional workspace DB ID frozen on project-bound manual/handoff jobs. */
     workspaceDbId?: string | null;
+    /** Optional active Run freeze epoch when admitting a project-bound job during an active Run freeze (R12-03). */
+    initialFreeze?: { freezeEpoch: number } | null;
     payload: Record<string, unknown>;
     actor: HubPrincipal;
     nowMs?: number;
@@ -2818,17 +2823,29 @@ export function enqueueWorkerJob(
       }
     }
 
+    const applyInitialFreeze =
+      Boolean(input.initialFreeze && Number(input.initialFreeze.freezeEpoch) > 0) &&
+      sanitizedPayload.standaloneManual !== true;
+    const initialQueueTtlRemainingMs = applyInitialFreeze
+      ? queueDeadlineAt !== null && queueTtlMs !== null
+        ? queueTtlMs
+        : FROZEN_NO_DEADLINE_SENTINEL
+      : null;
+    const initialFrozenInEpoch = applyInitialFreeze
+      ? Number(input.initialFreeze!.freezeEpoch)
+      : null;
+
     db.prepare(
       `insert into hub_worker_jobs
         (id, project_id, run_id, node_id, request_id, job_kind, driver, target_worker_id,
          requires_capabilities_json, requires_write, target_os,
          cross_boundary_approved, approved_worker_id, approved_trust_zone, approved_attempt,
          status, payload_json, internal_handoff_token, attempt,
-         queue_ttl_ms, queue_deadline_at, no_progress_timeout_ms,
+         queue_ttl_ms, queue_deadline_at, queue_ttl_remaining_ms, no_progress_timeout_ms,
          writeback_required, writeback_source_commit, writeback_write_scope_json, writeback_attempt_generation,
          workspace_db_id, owner_workspace_db_id,
          created_by_principal_id, created_at, updated_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.projectId,
@@ -2849,6 +2866,7 @@ export function enqueueWorkerJob(
       input.internalHandoffToken ?? null,
       queueTtlMs,
       queueDeadlineAt,
+      initialQueueTtlRemainingMs,
       noProgressTimeoutMs,
       writebackRequired ? 1 : 0,
       writebackSourceCommit,
@@ -2875,6 +2893,7 @@ export function enqueueWorkerJob(
         ),
       queueTtlMs: queueTtlMs ?? 0,
       nowIso,
+      frozenInEpoch: initialFrozenInEpoch,
     });
 
     appendHubAuditEvent(db, {
@@ -2938,7 +2957,15 @@ export function enqueueEngineWorkerJob(
 ): { job: WorkerJobRecord; created: boolean } {
   const dispatchKey = `engine:${input.workspaceDbId}:${input.projectId}:${input.runId}:${input.nodeId}:g${input.attemptGeneration}`;
   const existing = findEngineWorkerJobByDispatchKey(db, dispatchKey);
-  if (existing) {
+  // R17-08: If a prior pre-anchor aborted job was cancelled BEFORE ever being anchored (`anchorCommitted === false`),
+  // release its `dispatch_key` so a normal pause/resume at the same `attemptGeneration` creates a fresh queued job
+  // instead of binding to a dead cancelled job!
+  if (existing && existing.status === 'cancelled' && !existing.anchorCommitted) {
+    db.prepare(
+      `update hub_worker_jobs set dispatch_key = null, updated_at = ?
+       where id = ? and status = 'cancelled' and anchor_committed = 0`,
+    ).run(new Date(input.nowMs ?? Date.now()).toISOString(), existing.id);
+  } else if (existing) {
     // Re-verify immutable placement, requiredLabels, targetOs & driver identity before reusing dispatch_key! (A5-MF-06)
     const canonPlacement = nodePlacementSchema.parse(input.placement);
     const reqTarget =
@@ -3199,12 +3226,129 @@ export function commitEngineWorkerJobAnchor(
       .prepare(
         `update hub_worker_jobs
          set anchor_committed = 1, updated_at = ?
-         where id = ? and attempt = ? and managed_by = 'engine' and anchor_committed = 0`,
+         where id = ? and attempt = ? and managed_by = 'engine' and anchor_committed = 0 and status = 'queued'`,
       )
       .run(nowIso, input.jobId, input.attempt);
     return upd.changes === 1;
   });
   return tx.immediate();
+}
+
+/**
+ * R17-08: Strictly cancels ONLY an unstarted, unanchored (`anchor_committed = 0, status = 'queued'`)
+ * engine job and releases its `dispatch_key`, guaranteeing it can NEVER cancel a job that startup
+ * recovery or another flow already anchored/claimed/started, AND never poisons same-generation resume!
+ */
+export function cancelUnanchoredEngineWorkerJob(
+  db: TekonDatabase,
+  input: { jobId: string; attempt: number; reason?: string; nowIso?: string },
+): boolean {
+  const nowIso = input.nowIso ?? new Date().toISOString();
+  const tx = db.transaction(() => {
+    const upd = db
+      .prepare(
+        `update hub_worker_jobs
+         set status = 'cancelled',
+             dispatch_key = null,
+             error_message = coalesce(error_message, ?),
+             updated_at = ?
+         where id = ? and attempt = ? and managed_by = 'engine' and anchor_committed = 0 and status = 'queued'`,
+      )
+      .run(
+        input.reason ?? 'UNANCHORED_ENGINE_JOB_ABORTED: 节点未能完成项目锚定，已回收未锚定远端任务。',
+        nowIso,
+        input.jobId,
+        input.attempt,
+      );
+    return upd.changes === 1;
+  });
+  return tx.immediate();
+}
+
+export const FROZEN_NO_DEADLINE_SENTINEL = -1;
+
+// R14-S1: Strict valid JSON-object filter matching `sweepExpiredWorkerLeases` — corrupt or non-object
+// persisted payloads NEVER throw `malformed JSON` AND NEVER get resurrected into claimable `queued` state!
+const SQL_RUN_FREEZE_ELIGIBLE_PAYLOAD =
+  "json_valid(j.payload_json) = 1 and json_type(j.payload_json) = 'object' and coalesce(json_extract(j.payload_json, '$.standaloneManual'), 0) != 1";
+
+/**
+ * Unified remaining-TTL calculation when freezing a queued or unstarted-leased job (R12-S2 / R13-05 / R13-S2):
+ * - No-deadline jobs (`queueDeadlineAt === null`) receive `FROZEN_NO_DEADLINE_SENTINEL` (-1) so Hub claim
+ *   CAS & SQLite triggers block claiming while frozen, and unfreeze preserves `queue_deadline_at = NULL`.
+ * - Deadline jobs measure remaining TTL from `max(freezeRefMs, attemptCreatedMs)` and bound above by `queueTtlMs`.
+ */
+function computeFrozenRemainingTtlMs(input: {
+  queueDeadlineAt: string | null;
+  queueTtlMs: number | null;
+  freezeRefMs: number;
+  attemptCreatedAt?: string | null;
+  jobCreatedAt?: string | null;
+}): number {
+  if (!input.queueDeadlineAt) {
+    return FROZEN_NO_DEADLINE_SENTINEL;
+  }
+  const deadlineMs = Date.parse(input.queueDeadlineAt);
+  if (!Number.isFinite(deadlineMs)) {
+    return FROZEN_NO_DEADLINE_SENTINEL;
+  }
+  const parsedAttCreatedMs =
+    input.attemptCreatedAt && Number.isFinite(Date.parse(input.attemptCreatedAt))
+      ? Date.parse(input.attemptCreatedAt)
+      : input.jobCreatedAt && Number.isFinite(Date.parse(input.jobCreatedAt))
+        ? Date.parse(input.jobCreatedAt)
+        : null;
+  const validAttCreatedMs =
+    parsedAttCreatedMs !== null && parsedAttCreatedMs <= deadlineMs ? parsedAttCreatedMs : null;
+  const effectiveRefMs =
+    validAttCreatedMs !== null ? Math.max(input.freezeRefMs, validAttCreatedMs) : input.freezeRefMs;
+  const rawRemaining = Math.max(0, deadlineMs - effectiveRefMs);
+  return typeof input.queueTtlMs === 'number' &&
+    Number.isFinite(input.queueTtlMs) &&
+    input.queueTtlMs > 0
+    ? Math.min(rawRemaining, input.queueTtlMs)
+    : rawRemaining;
+}
+
+/**
+ * R20-07: Resolve the effective freeze reference timestamp for a job that may have undergone
+ * partial unfreeze (`partial_unfreeze_at > freezeRefMs`) within the same continuous freeze epoch.
+ * Always picks the EARLIEST reblock timestamp `>= partial_unfreeze_at` across all freeze outbox rows
+ * in the epoch so repeated pauses without an intervening unfreeze NEVER advance the clock or drain TTL!
+ */
+function resolveEffectiveFreezeRefMs(input: {
+  freezeRefMs: number;
+  partialUnfreezeAt: string | null | undefined;
+  reblockAtIso?: string | null;
+  reblockCandidatesIso?: readonly string[] | null;
+  nowMs: number;
+}): number {
+  const parsedPartialMs =
+    input.partialUnfreezeAt && Number.isFinite(Date.parse(input.partialUnfreezeAt))
+      ? Date.parse(input.partialUnfreezeAt)
+      : null;
+  if (parsedPartialMs === null || parsedPartialMs <= input.freezeRefMs) {
+    return input.freezeRefMs;
+  }
+  let earliestAfterPartial = Infinity;
+  if (input.reblockCandidatesIso && input.reblockCandidatesIso.length > 0) {
+    for (const iso of input.reblockCandidatesIso) {
+      const ms = Date.parse(iso);
+      if (Number.isFinite(ms) && ms >= parsedPartialMs && ms < earliestAfterPartial) {
+        earliestAfterPartial = ms;
+      }
+    }
+  }
+  if (input.reblockAtIso) {
+    const ms = Date.parse(input.reblockAtIso);
+    if (Number.isFinite(ms) && ms >= parsedPartialMs && ms < earliestAfterPartial) {
+      earliestAfterPartial = ms;
+    }
+  }
+  if (Number.isFinite(earliestAfterPartial)) {
+    return Math.min(earliestAfterPartial, input.nowMs);
+  }
+  return input.nowMs;
 }
 
 export function freezeQueuedWorkerJobsForRun(
@@ -3215,6 +3359,12 @@ export function freezeQueuedWorkerJobsForRun(
     freezeEpoch: number;
     workspaceDbId?: string;
     frozenAtIso?: string | null;
+    /** R18-S1: Exact timestamp when a continuous freeze cycle re-blocked after a partial unfreeze. */
+    reblockAtIso?: string | null;
+    /** R20-07: All reblock timestamps observed for `(runId, freezeEpoch)`; earliest `>= partial_unfreeze_at` wins. */
+    reblockCandidatesIso?: readonly string[] | null;
+    /** R14-03: When true (Run paused solely on `awaiting_external`), freeze `node_exec` jobs while keeping `handoff_claim` jobs claimable! */
+    excludeHandoffClaims?: boolean;
     nowMs?: number;
   },
 ): string[] {
@@ -3225,29 +3375,53 @@ export function freezeQueuedWorkerJobsForRun(
       ? Date.parse(input.frozenAtIso)
       : null;
   const freezeRefMs = parsedFrozenMs !== null ? Math.min(parsedFrozenMs, nowMs) : nowMs;
+  const kindFilterSql = input.excludeHandoffClaims ? "and j.job_kind != 'handoff_claim'" : '';
   const tx = db.transaction(() => {
     const wsFilterSql = input.workspaceDbId ? 'and owner_workspace_db_id = ?' : '';
     const wsParams = input.workspaceDbId ? [input.workspaceDbId] : [];
     const rows = db
       .prepare(
-        `select id, attempt, queue_deadline_at, queue_ttl_ms
-         from hub_worker_jobs
-         where project_id = ? and run_id = ? and managed_by = 'engine'
+        `select j.id, j.attempt, j.queue_deadline_at, j.queue_ttl_ms,
+                j.created_at as job_created_at, a.created_at as attempt_created_at,
+                a.partial_unfreeze_at as partial_unfreeze_at
+         from hub_worker_jobs j
+         left join hub_worker_job_attempts a on a.job_id = j.id and a.attempt = j.attempt
+         where j.project_id = ? and j.run_id = ?
+           and ${SQL_RUN_FREEZE_ELIGIBLE_PAYLOAD}
+           ${kindFilterSql}
            ${wsFilterSql}
-           and status = 'queued' and queue_ttl_remaining_ms is null`,
+           and j.status = 'queued'
+           and j.queue_ttl_remaining_ms is null
+           and (a.unfrozen_after_epoch is null or a.unfrozen_after_epoch < ?)`,
       )
-      .all(input.projectId, input.runId, ...wsParams) as Array<{
+      .all(input.projectId, input.runId, ...wsParams, input.freezeEpoch) as Array<{
       id: string;
       attempt: number;
       queue_deadline_at: string | null;
       queue_ttl_ms: number | null;
+      job_created_at: string | null;
+      attempt_created_at: string | null;
+      partial_unfreeze_at: string | null;
     }>;
     const frozenIds: string[] = [];
     for (const r of rows) {
-      // Measure remaining TTL from authoritative Project freeze timestamp (never charging cross-DB sync latency!)
-      const remaining = r.queue_deadline_at
-        ? Math.max(0, Date.parse(r.queue_deadline_at) - freezeRefMs)
-        : (r.queue_ttl_ms ?? DEFAULT_ENGINE_WORKER_QUEUE_TTL_MS);
+      // R12-S2 / R13-05 / R16-S2 / R20-07: Unified remaining TTL computation using the earliest
+      // reblock timestamp >= `partial_unfreeze_at` so repeated pauses in the same continuous freeze
+      // cycle NEVER advance the clock or drain finite TTL!
+      const effectiveFreezeRefMs = resolveEffectiveFreezeRefMs({
+        freezeRefMs,
+        partialUnfreezeAt: r.partial_unfreeze_at,
+        reblockAtIso: input.reblockAtIso,
+        reblockCandidatesIso: input.reblockCandidatesIso,
+        nowMs,
+      });
+      const remaining = computeFrozenRemainingTtlMs({
+        queueDeadlineAt: r.queue_deadline_at,
+        queueTtlMs: r.queue_ttl_ms,
+        freezeRefMs: effectiveFreezeRefMs,
+        attemptCreatedAt: r.attempt_created_at,
+        jobCreatedAt: r.job_created_at,
+      });
       const upd = db
         .prepare(
           `update hub_worker_jobs
@@ -3264,6 +3438,108 @@ export function freezeQueuedWorkerJobsForRun(
         frozenIds.push(r.id);
       }
     }
+
+    // Cross-epoch convergence (R3-01): safely adopt ANY already-frozen queued jobs from an earlier
+    // epoch (e.g., previous unfreeze outbox was delayed before a new freeze epoch started),
+    // preserving their exact `queue_ttl_remaining_ms` while advancing `frozen_in_epoch`!
+    const alreadyFrozenRows = db
+      .prepare(
+        `select j.id, j.attempt
+         from hub_worker_jobs j
+         left join hub_worker_job_attempts a on a.job_id = j.id and a.attempt = j.attempt
+         where j.project_id = ? and j.run_id = ?
+           and ${SQL_RUN_FREEZE_ELIGIBLE_PAYLOAD}
+           ${kindFilterSql}
+           ${wsFilterSql}
+           and j.status = 'queued' and j.queue_ttl_remaining_ms is not null
+           and (a.frozen_in_epoch is null or a.frozen_in_epoch < ?)
+           and (a.unfrozen_after_epoch is null or a.unfrozen_after_epoch < ?)`,
+      )
+      .all(input.projectId, input.runId, ...wsParams, input.freezeEpoch, input.freezeEpoch) as Array<{
+      id: string;
+      attempt: number;
+    }>;
+    for (const af of alreadyFrozenRows) {
+      db.prepare(
+        `update hub_worker_job_attempts
+         set frozen_in_epoch = ?, updated_at = ?
+         where job_id = ? and attempt = ?`,
+      ).run(input.freezeEpoch, nowIso, af.id, af.attempt);
+      frozenIds.push(af.id);
+    }
+
+    // R4-01 / R13-S1 / R13-S2: If Hub's periodic queue-TTL sweeper prematurely expired a queued job AFTER Project had
+    // already persisted `queue_freeze_since_at` (before the delayed freeze outbox arrived),
+    // restore it to `queued` with guarded JSON parsing and unified bounded remaining TTL!
+    const prematurelyExpiredRows = db
+      .prepare(
+        `select j.id, j.attempt, j.queue_deadline_at, j.queue_ttl_ms,
+                j.created_at as job_created_at, a.created_at as attempt_created_at,
+                a.partial_unfreeze_at as partial_unfreeze_at
+         from hub_worker_jobs j
+         left join hub_worker_job_attempts a on a.job_id = j.id and a.attempt = j.attempt
+         where j.project_id = ? and j.run_id = ?
+           and ${SQL_RUN_FREEZE_ELIGIBLE_PAYLOAD}
+           ${kindFilterSql}
+           ${wsFilterSql}
+           and j.status = 'needs_worker_attention'
+           and j.attention_reason = 'queue_ttl_expired'
+           and j.queue_ttl_remaining_ms is null
+           and j.queue_deadline_at is not null
+           and (a.frozen_in_epoch is null or a.frozen_in_epoch < ?)
+           and (a.unfrozen_after_epoch is null or a.unfrozen_after_epoch < ?)`,
+      )
+      .all(input.projectId, input.runId, ...wsParams, input.freezeEpoch, input.freezeEpoch) as Array<{
+      id: string;
+      attempt: number;
+      queue_deadline_at: string;
+      queue_ttl_ms: number | null;
+      job_created_at: string | null;
+      attempt_created_at: string | null;
+      partial_unfreeze_at: string | null;
+    }>;
+    for (const pe of prematurelyExpiredRows) {
+      const deadlineMs = Date.parse(pe.queue_deadline_at);
+      // R17-S1 / R20-07: If the job was already partially unfrozen AFTER `freezeRefMs`, use the
+      // earliest reblock timestamp >= `partial_unfreeze_at` (never resurrecting expired live windows
+      // and never letting redundant later pauses drain remaining TTL!).
+      const peFreezeRefMs = resolveEffectiveFreezeRefMs({
+        freezeRefMs,
+        partialUnfreezeAt: pe.partial_unfreeze_at,
+        reblockAtIso: input.reblockAtIso,
+        reblockCandidatesIso: input.reblockCandidatesIso,
+        nowMs,
+      });
+      if (!Number.isFinite(deadlineMs) || deadlineMs <= peFreezeRefMs) continue;
+      const remaining = computeFrozenRemainingTtlMs({
+        queueDeadlineAt: pe.queue_deadline_at,
+        queueTtlMs: pe.queue_ttl_ms,
+        freezeRefMs: peFreezeRefMs,
+        attemptCreatedAt: pe.attempt_created_at,
+        jobCreatedAt: pe.job_created_at,
+      });
+      if (remaining <= 0) continue;
+      const restore = db
+        .prepare(
+          `update hub_worker_jobs
+           set status = 'queued',
+               attention_reason = null,
+               error_message = null,
+               queue_ttl_remaining_ms = ?,
+               updated_at = ?
+           where id = ? and attempt = ? and status = 'needs_worker_attention' and attention_reason = 'queue_ttl_expired'`,
+        )
+        .run(remaining, nowIso, pe.id, pe.attempt);
+      if (restore.changes === 1) {
+        db.prepare(
+          `update hub_worker_job_attempts
+           set diagnostic_code = null, frozen_in_epoch = ?, updated_at = ?
+           where job_id = ? and attempt = ?`,
+        ).run(input.freezeEpoch, nowIso, pe.id, pe.attempt);
+        frozenIds.push(pe.id);
+      }
+    }
+
     return frozenIds;
   });
   return tx.immediate();
@@ -3276,11 +3552,21 @@ export function unfreezeQueuedWorkerJobsForRun(
     runId: string;
     freezeEpoch: number;
     workspaceDbId?: string;
+    frozenAtIso?: string | null;
+    /** R21-08: All `reblockAtIso` candidates in `(runId, freezeEpoch)` for missed-freeze compensation after partial unfreeze! */
+    reblockCandidatesIso?: readonly string[] | null;
+    /** R14-02: When true (Run returned to `awaiting_external`), unfreeze ONLY `handoff_claim` jobs while keeping `node_exec` siblings frozen! */
+    onlyHandoffClaims?: boolean;
     nowMs?: number;
   },
 ): string[] {
   const nowMs = input.nowMs ?? Date.now();
   const nowIso = new Date(nowMs).toISOString();
+  const parsedFrozenMs =
+    input.frozenAtIso && Number.isFinite(Date.parse(input.frozenAtIso))
+      ? Math.min(Date.parse(input.frozenAtIso), nowMs)
+      : null;
+  const kindFilterSql = input.onlyHandoffClaims ? "and j.job_kind = 'handoff_claim'" : '';
   const tx = db.transaction(() => {
     const wsFilterSql = input.workspaceDbId ? 'and j.owner_workspace_db_id = ?' : '';
     const wsParams = input.workspaceDbId ? [input.workspaceDbId] : [];
@@ -3289,10 +3575,12 @@ export function unfreezeQueuedWorkerJobsForRun(
         `select j.id, j.attempt, j.queue_ttl_remaining_ms
          from hub_worker_jobs j
          left join hub_worker_job_attempts a on a.job_id = j.id and a.attempt = j.attempt
-         where j.project_id = ? and j.run_id = ? and j.managed_by = 'engine'
+         where j.project_id = ? and j.run_id = ?
+           and ${SQL_RUN_FREEZE_ELIGIBLE_PAYLOAD}
+           ${kindFilterSql}
            ${wsFilterSql}
            and j.status = 'queued' and j.queue_ttl_remaining_ms is not null
-           and a.frozen_in_epoch = ?`,
+           and (a.frozen_in_epoch is null or a.frozen_in_epoch <= ?)`,
       )
       .all(input.projectId, input.runId, ...wsParams, input.freezeEpoch) as Array<{
       id: string;
@@ -3300,9 +3588,40 @@ export function unfreezeQueuedWorkerJobsForRun(
       queue_ttl_remaining_ms: number;
     }>;
     const unfrozenIds: string[] = [];
+    const alreadyUnfrozenInPass = new Set<string>();
     for (const r of rows) {
       const rem = Number(r.queue_ttl_remaining_ms);
-      if (rem <= 0) {
+      if (rem === FROZEN_NO_DEADLINE_SENTINEL || rem < 0) {
+        // R13-05 / R13-S2 / R14-02: Unfreeze a no-deadline job cleanly while preserving `queue_deadline_at = NULL`!
+        // When `onlyHandoffClaims` is true (partial unfreeze on returning to `awaiting_external` within the same
+        // freeze_epoch), clear `frozen_in_epoch` WITHOUT advancing `unfrozen_after_epoch` so a subsequent
+        // blocking pause (`user_pause` / `askHuman`) in the same epoch can re-freeze it cleanly!
+        const updNoDeadline = db
+          .prepare(
+            `update hub_worker_jobs
+             set queue_ttl_remaining_ms = null, updated_at = ?
+             where id = ? and attempt = ? and status = 'queued' and queue_ttl_remaining_ms is not null`,
+          )
+          .run(nowIso, r.id, r.attempt);
+        if (updNoDeadline.changes === 1) {
+          if (input.onlyHandoffClaims) {
+            db.prepare(
+              `update hub_worker_job_attempts
+               set frozen_in_epoch = null, updated_at = ?
+               where job_id = ? and attempt = ?`,
+            ).run(nowIso, r.id, r.attempt);
+          } else {
+            db.prepare(
+              `update hub_worker_job_attempts
+               set unfrozen_after_epoch = ?, updated_at = ?
+               where job_id = ? and attempt = ?`,
+            ).run(input.freezeEpoch, nowIso, r.id, r.attempt);
+          }
+          unfrozenIds.push(r.id);
+        }
+        continue;
+      }
+      if (rem === 0) {
         // Already expired before freeze -> transition directly to needs_worker_attention instead of resurrecting!
         db.prepare(
           `update hub_worker_jobs
@@ -3312,6 +3631,11 @@ export function unfreezeQueuedWorkerJobsForRun(
                error_message = 'WORKER_PIN_QUEUE_TIMEOUT: 排队时限在冻结前已耗尽，已转为待人工处理。',
                updated_at = ?
            where id = ? and attempt = ? and status = 'queued' and queue_ttl_remaining_ms is not null`,
+        ).run(nowIso, r.id, r.attempt);
+        db.prepare(
+          `update hub_worker_job_attempts
+           set diagnostic_code = 'queue_ttl_expired', updated_at = ?
+           where job_id = ? and attempt = ?`,
         ).run(nowIso, r.id, r.attempt);
         continue;
       }
@@ -3324,14 +3648,162 @@ export function unfreezeQueuedWorkerJobsForRun(
         )
         .run(newDeadlineIso, nowIso, r.id, r.attempt);
       if (upd.changes === 1) {
-        db.prepare(
-          `update hub_worker_job_attempts
-           set unfrozen_after_epoch = ?, updated_at = ?
-           where job_id = ? and attempt = ?`,
-        ).run(input.freezeEpoch, nowIso, r.id, r.attempt);
+        if (input.onlyHandoffClaims) {
+          db.prepare(
+            `update hub_worker_job_attempts
+             set frozen_in_epoch = null,
+                 partial_unfreeze_at = ?,
+                 claimed_queue_remaining_ms = null,
+                 updated_at = ?
+             where job_id = ? and attempt = ?`,
+          ).run(nowIso, nowIso, r.id, r.attempt);
+        } else {
+          db.prepare(
+            `update hub_worker_job_attempts
+             set unfrozen_after_epoch = ?,
+                 partial_unfreeze_at = null,
+                 claimed_queue_remaining_ms = null,
+                 updated_at = ?
+             where job_id = ? and attempt = ?`,
+          ).run(input.freezeEpoch, nowIso, r.id, r.attempt);
+        }
+        alreadyUnfrozenInPass.add(r.id);
         unfrozenIds.push(r.id);
       }
     }
+
+    // R5-01 / R6-01 / R16-S2 / R21-08: If the freeze outbox for this cycle (OR a post-partial-unfreeze
+    // re-pause within this cycle!) was NEVER delivered before answer/resume/expiry/restart, directly compensate
+    // TTL from the authoritative freeze reference (`frozenAtIso` on initial freeze, OR the earliest
+    // `reblockCandidatesIso > partial_unfreeze_at` when already partially unfrozen!) ONLY for jobs & attempts
+    // that existed at that freeze reference. Replay remains 100% idempotent because `partial_unfreeze_at`
+    // advances to `nowIso` (making all earlier reblock candidates `<= partial_unfreeze_at`)!
+    if (parsedFrozenMs !== null && input.frozenAtIso) {
+      const missedFreezeRows = db
+        .prepare(
+          `select j.id, j.attempt, j.status, j.queue_deadline_at, j.queue_ttl_ms,
+                  j.created_at as job_created_at, a.created_at as attempt_created_at,
+                  a.partial_unfreeze_at as partial_unfreeze_at
+           from hub_worker_jobs j
+           left join hub_worker_job_attempts a on a.job_id = j.id and a.attempt = j.attempt
+           where j.project_id = ? and j.run_id = ?
+             and ${SQL_RUN_FREEZE_ELIGIBLE_PAYLOAD}
+             ${kindFilterSql}
+             ${wsFilterSql}
+             and j.queue_ttl_remaining_ms is null
+             and j.queue_deadline_at is not null
+             and (
+               j.status = 'queued'
+               or (j.status = 'needs_worker_attention' and j.attention_reason = 'queue_ttl_expired')
+             )
+             and (a.unfrozen_after_epoch is null or a.unfrozen_after_epoch < ?)`,
+        )
+        .all(
+          input.projectId,
+          input.runId,
+          ...wsParams,
+          input.freezeEpoch,
+        ) as Array<{
+        id: string;
+        attempt: number;
+        status: string;
+        queue_deadline_at: string;
+        queue_ttl_ms: number | null;
+        job_created_at: string | null;
+        attempt_created_at: string | null;
+        partial_unfreeze_at: string | null;
+      }>;
+      for (const mf of missedFreezeRows) {
+        // R15-S2: Never double-compensate a finite-TTL job that Loop 1 already unfroze in this pass!
+        if (alreadyUnfrozenInPass.has(mf.id)) continue;
+        const parsedPartialMs =
+          mf.partial_unfreeze_at && Number.isFinite(Date.parse(mf.partial_unfreeze_at))
+            ? Date.parse(mf.partial_unfreeze_at)
+            : null;
+        let missedFreezeRefMs: number | null = null;
+        if (parsedPartialMs !== null && parsedPartialMs >= parsedFrozenMs) {
+          // R21-08: Already partially unfrozen at `parsedPartialMs` -> ONLY compensate if a subsequent
+          // re-blocking pause occurred strictly AFTER `parsedPartialMs` (using the EARLIEST such candidate)!
+          let earliestAfterPartial = Infinity;
+          if (input.reblockCandidatesIso && input.reblockCandidatesIso.length > 0) {
+            for (const iso of input.reblockCandidatesIso) {
+              const ms = Date.parse(iso);
+              if (Number.isFinite(ms) && ms > parsedPartialMs && ms <= nowMs && ms < earliestAfterPartial) {
+                earliestAfterPartial = ms;
+              }
+            }
+          }
+          if (Number.isFinite(earliestAfterPartial)) {
+            missedFreezeRefMs = earliestAfterPartial;
+          }
+        } else {
+          missedFreezeRefMs = parsedFrozenMs;
+        }
+        if (missedFreezeRefMs === null) continue;
+        // Verify job & attempt ALREADY existed at `missedFreezeRefMs` (never boost newly created post-freeze jobs!)
+        const jobCreatedMs =
+          mf.job_created_at && Number.isFinite(Date.parse(mf.job_created_at))
+            ? Date.parse(mf.job_created_at)
+            : null;
+        const attCreatedMs =
+          mf.attempt_created_at && Number.isFinite(Date.parse(mf.attempt_created_at))
+            ? Date.parse(mf.attempt_created_at)
+            : null;
+        if (jobCreatedMs !== null && jobCreatedMs > missedFreezeRefMs) continue;
+        if (attCreatedMs !== null && attCreatedMs > missedFreezeRefMs) continue;
+
+        const origDeadlineMs = Date.parse(mf.queue_deadline_at);
+        if (!Number.isFinite(origDeadlineMs) || origDeadlineMs <= missedFreezeRefMs) continue;
+        const rawRem = origDeadlineMs - missedFreezeRefMs;
+        const rem =
+          typeof mf.queue_ttl_ms === 'number' && Number.isFinite(mf.queue_ttl_ms) && mf.queue_ttl_ms > 0
+            ? Math.min(rawRem, mf.queue_ttl_ms)
+            : rawRem;
+        const newDeadlineIso = new Date(nowMs + rem).toISOString();
+        const updMissed = db
+          .prepare(
+            `update hub_worker_jobs
+             set status = 'queued',
+                 attention_reason = null,
+                 error_message = null,
+                 queue_ttl_remaining_ms = null,
+                 queue_deadline_at = ?,
+                 updated_at = ?
+             where id = ? and attempt = ?
+               and queue_ttl_remaining_ms is null
+               and (status = 'queued' or (status = 'needs_worker_attention' and attention_reason = 'queue_ttl_expired'))`,
+          )
+          .run(newDeadlineIso, nowIso, mf.id, mf.attempt);
+        if (updMissed.changes === 1) {
+          if (input.onlyHandoffClaims) {
+            // R15-S2 / R16-S2: Partial unfreeze records `partial_unfreeze_at` for replay idempotency
+            // WITHOUT stamping `unfrozen_after_epoch` so a later blocking pause in the same freeze_epoch can re-freeze!
+            db.prepare(
+              `update hub_worker_job_attempts
+               set diagnostic_code = case when diagnostic_code = 'queue_ttl_expired' then null else diagnostic_code end,
+                   frozen_in_epoch = null,
+                   partial_unfreeze_at = ?,
+                   claimed_queue_remaining_ms = null,
+                   updated_at = ?
+               where job_id = ? and attempt = ?`,
+            ).run(nowIso, nowIso, mf.id, mf.attempt);
+          } else {
+            db.prepare(
+              `update hub_worker_job_attempts
+               set diagnostic_code = case when diagnostic_code = 'queue_ttl_expired' then null else diagnostic_code end,
+                   frozen_in_epoch = coalesce(frozen_in_epoch, ?),
+                   unfrozen_after_epoch = ?,
+                   partial_unfreeze_at = null,
+                   claimed_queue_remaining_ms = null,
+                   updated_at = ?
+               where job_id = ? and attempt = ?`,
+            ).run(input.freezeEpoch, input.freezeEpoch, nowIso, mf.id, mf.attempt);
+          }
+          unfrozenIds.push(mf.id);
+        }
+      }
+    }
+
     return unfrozenIds;
   });
   return tx.immediate();
@@ -3762,11 +4234,25 @@ export function claimNextWorkerJob(
           .run(worker.id, leaseId, leaseExpiresAt, signatureBase64Url, nowIso, job.id, nowIso);
         if (claimed.changes !== 1) continue;
 
+        // R15-04: Snapshot actual remaining queue TTL at claim time so a later question/pause requeue
+        // never subtracts leased time from queue TTL (even if queue_deadline_at passes while leased!).
+        let claimedQueueRemainingMs = FROZEN_NO_DEADLINE_SENTINEL;
+        if (job.queueDeadlineAt) {
+          const parsedClaimDl = Date.parse(job.queueDeadlineAt);
+          if (Number.isFinite(parsedClaimDl)) {
+            const rawClaimRem = Math.max(1, parsedClaimDl - now);
+            claimedQueueRemainingMs =
+              typeof job.queueTtlMs === 'number' && Number.isFinite(job.queueTtlMs) && job.queueTtlMs > 0
+                ? Math.min(rawClaimRem, job.queueTtlMs)
+                : rawClaimRem;
+          }
+        }
         syncWorkerJobAttemptOnClaimInTx(db, {
           jobId: job.id,
           attempt: job.attempt,
           workerId: worker.id,
           leaseId,
+          claimedQueueRemainingMs,
           nowIso,
         });
 
@@ -3848,24 +4334,70 @@ function expireJobIfPastLease(
   jobId: string,
   workerId: string,
   nowIso: string,
+  options: {
+    /** R21-05: Always bind expiry CAS strictly to the caller's `leaseId` so stale old-lease requests can NEVER expire a newer lease! */
+    expectedLeaseId: string;
+    /** R21-05: When true (`/renew`, `/progress`, `/artifacts`, `/handoff`, `/writeback`, `/wip`), NEVER expire an unstarted `leased` job! */
+    onlyIfRunning?: boolean;
+    /** R21-05: Guard preventing expiry of an unstarted `leased` job when a durable requeue outbox is still pending. */
+    shouldSkipUnstartedLeaseExpiry?: () => boolean;
+  },
 ): boolean {
   const runBody = (): boolean => {
     const wipDeadlineIso = new Date(Date.parse(nowIso) + DEFAULT_WIP_UPLOAD_WINDOW_MS).toISOString();
     const existing = getWorkerJob(db, jobId);
+    if (
+      !existing ||
+      existing.assignedWorkerId !== workerId ||
+      existing.leaseId !== options.expectedLeaseId
+    ) {
+      return false;
+    }
+    if (options.onlyIfRunning && existing.status !== 'running') {
+      return false;
+    }
+    if (existing.status === 'leased') {
+      const preAtt = readWorkerJobAttempt(db, existing.id, existing.attempt);
+      const isUnstartedLease = !preAtt || Number(preAtt.executed ?? 0) !== 1;
+      if (isUnstartedLease && options.shouldSkipUnstartedLeaseExpiry?.()) {
+        return false;
+      }
+    }
+    const statusClause = options.onlyIfRunning
+      ? "status = 'running'"
+      : "status in ('leased', 'running')";
     const res = db
       .prepare(
         `update hub_worker_jobs
          set status = 'interrupted',
+             attention_reason = 'lease_expired',
              error_message = ?,
              wip_upload_deadline_at = coalesce(wip_upload_deadline_at, ?),
              updated_at = ?
-         where id = ? and assigned_worker_id = ? and status in ('leased', 'running')
+         where id = ? and assigned_worker_id = ? and lease_id = ? and ${statusClause}
            and lease_expires_at is not null and lease_expires_at <= ?
            and (handoff_commit_state is null or handoff_commit_state != 'pending')
            and (writeback_commit_state is null or writeback_commit_state not in ('pending', 'project_recorded'))`,
       )
-      .run('任务租约已过期，安全转入 interrupted。', wipDeadlineIso, nowIso, jobId, workerId, nowIso);
+      .run(
+        '任务租约已过期，安全转入 interrupted。',
+        wipDeadlineIso,
+        nowIso,
+        jobId,
+        workerId,
+        options.expectedLeaseId,
+        nowIso,
+      );
     if (res.changes === 1) {
+      // R15-06: Persist authoritative `lease_expired` diagnostic atomically alongside `interrupted`
+      // so renewal-first and sweeper-first lease expiry produce identical dual-DB diagnostics!
+      if (existing) {
+        db.prepare(
+          `update hub_worker_job_attempts
+           set diagnostic_code = 'lease_expired', updated_at = ?
+           where job_id = ? and attempt = ?`,
+        ).run(nowIso, existing.id, existing.attempt);
+      }
       db.prepare(
         `update hub_workers set active_jobs = max(0, active_jobs - 1), updated_at = ? where id = ?`,
       ).run(nowIso, workerId);
@@ -3983,6 +4515,13 @@ export function transitionInFlightJob(
     if (res.changes !== 1) {
       return { transitioned: false, workerId: null };
     }
+    if (input.attentionReason) {
+      db.prepare(
+        `update hub_worker_job_attempts
+         set diagnostic_code = ?, updated_at = ?
+         where job_id = ? and attempt = ?`,
+      ).run(input.attentionReason, nowIso, input.jobId, input.expectedAttempt);
+    }
     if (existing.assignedWorkerId) {
       db.prepare(
         `update hub_workers set active_jobs = max(0, active_jobs - 1), updated_at = ? where id = ?`,
@@ -4044,6 +4583,12 @@ export function startWorkerJobLease(
     leaseTtlMs?: number;
     /** Set true by /start when Project Run has budget limits configured, rejecting zero-reservation jobs! */
     requireBudgetReservation?: boolean;
+    /**
+     * R20-03: Synchronous guard checked before calling `expireJobIfPastLease` when start CAS misses
+     * on an unstarted `leased` job (`executed !== 1`). When returning true, preserve the unstarted lease
+     * untouched (throwing 503 `REQUEUE_OUTBOX_PENDING`) so pending durable requeue outbox can recover it!
+     */
+    shouldSkipUnstartedLeaseExpiry?: () => boolean;
     nowMs?: number;
   },
 ): WorkerJobRecord {
@@ -4118,7 +4663,22 @@ export function startWorkerJobLease(
       )
       .run(executionToken, nextExpiresAt, nowIso, nowIso, input.jobId, input.workerId, input.leaseId, nowIso);
     if (res.changes !== 1) {
-      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
+      const isMatchingUnstartedLease =
+        existing.status === 'leased' &&
+        existing.assignedWorkerId === input.workerId &&
+        existing.leaseId === input.leaseId &&
+        (!preAtt || Number(preAtt.executed ?? 0) !== 1);
+      if (isMatchingUnstartedLease && input.shouldSkipUnstartedLeaseExpiry?.()) {
+        throw new TekonDomainError(
+          'REQUEUE_OUTBOX_PENDING',
+          `REQUEUE_OUTBOX_PENDING: 任务 '${existing.id}' 存在未完成的退租出箱，拒绝提前按租约过期中断，请稍后重试。`,
+          503,
+        );
+      }
+      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso, {
+        expectedLeaseId: input.leaseId,
+        shouldSkipUnstartedLeaseExpiry: input.shouldSkipUnstartedLeaseExpiry,
+      });
       return null;
     }
     markWorkerJobAttemptExecutedInTx(db, {
@@ -4192,7 +4752,10 @@ export function renewWorkerJobLease(
       )
       .run(effectiveLeaseExpiresAt, nowIso, input.jobId, input.workerId, input.leaseId, nowIso);
     if (res.changes !== 1) {
-      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
+      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso, {
+        expectedLeaseId: input.leaseId,
+        onlyIfRunning: true,
+      });
       return null;
     }
     db.prepare(
@@ -4289,7 +4852,10 @@ export function assertWorkerJobRunningLease(
     !job.leaseExpiresAt ||
     job.leaseExpiresAt <= nowIso
   ) {
-    const expired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
+    const expired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso, {
+      expectedLeaseId: input.leaseId,
+      onlyIfRunning: true,
+    });
     if (expired) settleInterruptedWorkerJobsBudget(db, [input.jobId]);
     throw new Error('WORKER_LEASE_LOST: 任务租约已过期、未启动或被中断，拒绝操作。');
   }
@@ -4347,6 +4913,8 @@ export function completeWorkerJob(
     status: 'completed' | 'failed';
     result?: Record<string, unknown>;
     errorMessage?: string;
+    /** Optional structured deterministic/manual-attention failure hint (strictly sanitized by Hub; transient codes ignored). */
+    failureCode?: string | null;
     /** Set ONLY by Hub immediately after P1-A handoff.submit already committed, preventing split-brain. */
     allowHandoffCommitted?: boolean;
     /** Set ONLY by Hub immediately after verified Git writeback + project commit already landed. */
@@ -4487,9 +5055,27 @@ export function completeWorkerJob(
       nowIso,
       nowIso,
     ];
+    let authoritativeFailureDiag: string | null = null;
     if (input.status === 'failed') {
+      const sanitizedCode = sanitizeRemoteWorkerFailureCode(input.failureCode);
+      const workerExecUnauth =
+        existing.driver != null &&
+        worker.capabilities.executorAuth?.[existing.driver] === 'unauthenticated';
+      if (sanitizedCode === 'policy_denied') {
+        authoritativeFailureDiag = 'policy_denied';
+      } else if (sanitizedCode === 'executor_unauthenticated' || workerExecUnauth) {
+        authoritativeFailureDiag = 'executor_unauthenticated';
+      } else if (existing.attentionReason) {
+        authoritativeFailureDiag = existing.attentionReason;
+      } else {
+        authoritativeFailureDiag = 'worker_unclassified_failure';
+      }
       setClauses.push('wip_upload_deadline_at = coalesce(wip_upload_deadline_at, ?)');
       queryParams.push(wipDeadlineIso);
+      if (authoritativeFailureDiag && !existing.attentionReason) {
+        setClauses.push('attention_reason = ?');
+        queryParams.push(authoritativeFailureDiag);
+      }
     }
     if (validHandoffCommitted) {
       setClauses.push("handoff_commit_state = 'submitted'");
@@ -4515,7 +5101,10 @@ export function completeWorkerJob(
       )
       .run(...queryParams);
     if (res.changes !== 1) {
-      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
+      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso, {
+        expectedLeaseId: input.leaseId,
+        onlyIfRunning: true,
+      });
       return null;
     }
     if (existing.status === 'leased' || existing.status === 'running') {
@@ -4526,9 +5115,11 @@ export function completeWorkerJob(
     // Persist verified physical exit on clean Worker completion/failure report (removes normal-terminal exemption! C5-MF-02)
     db.prepare(
       `update hub_worker_job_attempts
-       set stop_exit_verified = 1, updated_at = ?
+       set stop_exit_verified = 1,
+           diagnostic_code = coalesce(?, diagnostic_code),
+           updated_at = ?
        where job_id = ? and attempt = ?`,
-    ).run(nowIso, existing.id, existing.attempt);
+    ).run(authoritativeFailureDiag, nowIso, existing.id, existing.attempt);
 
     // Durably persist budget settlement in the SAME Hub transaction, classifying strictly by frozen `att.executed`!
     // Unstarted `leased -> failed` MUST release reservation instead of billing an executed attempt!
@@ -5405,6 +5996,8 @@ export function resumeInterruptedWorkerJob(
     reservationId?: string | null;
     /** Internal guard set ONLY after cross-DB three-state reconciliation confirmed `not_committed`. */
     handoffReconcileVerified?: boolean;
+    /** Optional active Run freeze epoch when resuming/reassigning a project-bound job during an active Run freeze (R12-03). */
+    initialFreeze?: { freezeEpoch: number } | null;
   },
 ): WorkerJobRecord {
   if (input.actor.kind === 'worker' || !hasScope(input.actor, 'operate')) {
@@ -5601,6 +6194,17 @@ export function resumeInterruptedWorkerJob(
       ? new Date(Date.parse(nowIso) + job.queueTtlMs).toISOString()
       : null;
     const nextAnchorCommitted = job.managedBy === 'engine' ? 0 : 1;
+    const applyResumeFreeze =
+      Boolean(input.initialFreeze && Number(input.initialFreeze.freezeEpoch) > 0) &&
+      job.payload.standaloneManual !== true;
+    const nextQueueTtlRemainingMs = applyResumeFreeze
+      ? nextQueueDeadline !== null && typeof job.queueTtlMs === 'number' && job.queueTtlMs > 0
+        ? job.queueTtlMs
+        : FROZEN_NO_DEADLINE_SENTINEL
+      : null;
+    const nextFrozenInEpoch = applyResumeFreeze
+      ? Number(input.initialFreeze!.freezeEpoch)
+      : null;
     // Invalidate prior cross-boundary approval, reset ALL writeback/handoff commit state, progress/attention/WIP deadline, dispatch_admitted, recompute queue TTL!
     const upd = db
       .prepare(
@@ -5608,7 +6212,7 @@ export function resumeInterruptedWorkerJob(
          set status = 'queued', assigned_worker_id = null, lease_id = null, lease_expires_at = null,
              dispatch_admitted = 0, budget_reservation_attempted = 0,
              anchor_committed = ?,
-             queue_ttl_remaining_ms = null,
+             queue_ttl_remaining_ms = ?,
              active_execution_token = null,
              envelope_signature = null, target_worker_id = ?, attempt = attempt + 1,
              cross_boundary_approved = 0, approved_worker_id = null, approved_trust_zone = null, approved_attempt = null,
@@ -5622,7 +6226,15 @@ export function resumeInterruptedWorkerJob(
          where id = ? and attempt = ? and wip_pull_lock_id is null
            and status in ('interrupted', 'needs_worker_attention')`,
       )
-      .run(nextAnchorCommitted, nextTarget, nextQueueDeadline, nowIso, job.id, job.attempt);
+      .run(
+        nextAnchorCommitted,
+        nextQueueTtlRemainingMs,
+        nextTarget,
+        nextQueueDeadline,
+        nowIso,
+        job.id,
+        job.attempt,
+      );
     if (upd.changes !== 1) {
       throw new Error(
         'WORKER_JOB_ATTEMPT_CONFLICT: 并发恢复或 WIP 锁定导致任务状态已变化，请刷新后重试。',
@@ -5638,6 +6250,7 @@ export function resumeInterruptedWorkerJob(
       }),
       queueTtlMs: job.queueTtlMs ?? 0,
       nowIso,
+      frozenInEpoch: nextFrozenInEpoch,
     });
 
     if (job.payload.standaloneManual !== true) {
@@ -5850,6 +6463,8 @@ export function resumeOrReconcileWorkerJob(
       summary?: string | null;
       workbenchStillAwaitingExternal?: boolean;
     } | null;
+    /** Optional active Run freeze epoch when resuming/reassigning a project-bound job during an active Run freeze (R12-03). */
+    initialFreeze?: { freezeEpoch: number } | null;
   },
 ): { job: WorkerJobRecord; reconciled: boolean } {
   if (input.actor.kind === 'worker' || !hasScope(input.actor, 'operate')) {
@@ -5878,6 +6493,7 @@ export function resumeOrReconcileWorkerJob(
       expectedAttempt: input.expectedAttempt,
       reservationId: input.reservationId,
       handoffReconcileVerified: true,
+      initialFreeze: input.initialFreeze,
     });
     return { job: resumed, reconciled: false };
   }
@@ -5887,6 +6503,7 @@ export function resumeOrReconcileWorkerJob(
     targetWorkerId: input.targetWorkerId,
     expectedAttempt: input.expectedAttempt,
     reservationId: input.reservationId,
+    initialFreeze: input.initialFreeze,
   });
   return { job: resumed, reconciled: false };
 }
@@ -5979,7 +6596,10 @@ export function markWorkerJobHandoffCommitPending(
         nowIso,
       );
     if (res.changes !== 1) {
-      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
+      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso, {
+        expectedLeaseId: input.leaseId,
+        onlyIfRunning: true,
+      });
       return null;
     }
     return { job: getWorkerJob(db, input.jobId)!, commitKey };
@@ -6162,7 +6782,10 @@ export function recordWorkerArtifact(
       !job.leaseExpiresAt ||
       job.leaseExpiresAt <= nowIso
     ) {
-      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
+      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso, {
+        expectedLeaseId: input.leaseId,
+        onlyIfRunning: true,
+      });
       return null;
     }
     const attempt = job.attempt;
@@ -6570,6 +7193,8 @@ export function cancelWorkerJobsForRun(
     projectId: string;
     runId: string;
     actor: HubPrincipal;
+    /** Optional originating principal (e.g. orchestrator) when cascaded by Hub outbox or sweeper. */
+    initiatedBy?: { principalId: string; principalKind: string };
     workspaceDbId?: string;
     jobIds?: string[];
     reason?: string;
@@ -6658,6 +7283,15 @@ export function cancelWorkerJobsForRun(
             stopGeneration: input.stopGeneration,
             nowIso,
           });
+        } else if (cancelSource === 'operator') {
+          const curAtt = readWorkerJobAttempt(db, job.id, job.attempt);
+          const nextStopGen = Math.max(1, Number(curAtt?.stop_requested_generation ?? 0) + 1);
+          requestWorkerJobAttemptStopInTx(db, {
+            jobId: job.id,
+            attempt: job.attempt,
+            stopGeneration: nextStopGen,
+            nowIso,
+          });
         }
       } else {
         const upd = db
@@ -6678,10 +7312,12 @@ export function cancelWorkerJobsForRun(
         }
       }
       cancelledJobIds.push(job.id);
+      const auditPrincipalId = input.initiatedBy?.principalId ?? input.actor.id;
+      const auditPrincipalKind = input.initiatedBy?.principalKind ?? input.actor.kind;
       appendHubAuditEvent(db, {
         type: 'hub.worker.job_cancelled',
-        principalId: input.actor.id,
-        principalKind: input.actor.kind,
+        principalId: auditPrincipalId,
+        principalKind: auditPrincipalKind,
         projectId: job.projectId,
         payload: {
           jobId: job.id,
@@ -6691,10 +7327,160 @@ export function cancelWorkerJobsForRun(
           previousStatus: job.status,
           cascadedFromRun: true,
           reason: safeReason,
+          ...(input.initiatedBy
+            ? {
+                initiatedByPrincipalId: input.initiatedBy.principalId,
+                initiatedByPrincipalKind: input.initiatedBy.principalKind,
+                executedByPrincipalId: input.actor.id,
+                executedByPrincipalKind: input.actor.kind,
+              }
+            : {}),
         },
       });
     }
     return { cancelledJobIds, skippedPendingJobIds };
+  });
+  return tx.immediate();
+}
+
+/**
+ * Atomically reverts an unstarted `leased` Worker job back to `queued` frozen in `freezeEpoch`
+ * when the owning Run enters `awaiting_human_answer`:
+ * - Restores Worker concurrency slot (`active_jobs = max(0, active_jobs - 1)`);
+ * - Keeps `reservation_state = 2` if a Project budget reservation already exists, otherwise resets `1 -> 0`;
+ * - Sets `queue_ttl_remaining_ms` + `hub_worker_job_attempts.frozen_in_epoch = freezeEpoch` so the job
+ *   remains cleanly parked until `task.answerQuestion` or `sweepExpiredRunQuestions` unfreezes the epoch.
+ */
+export function requeueUnstartedLeasedJobForQuestionInTx(
+  db: TekonDatabase,
+  input: {
+    jobId: string;
+    attempt: number;
+    leaseId: string;
+    workerId: string;
+    freezeEpoch: number;
+    hasActiveProjectReservation: boolean;
+    frozenAtIso?: string | null;
+    /** R18-S1: Exact timestamp when a continuous freeze cycle re-blocked after a partial unfreeze. */
+    reblockAtIso?: string | null;
+    /** R20-07: All reblock timestamps observed for `(runId, freezeEpoch)`; earliest `>= partial_unfreeze_at` wins. */
+    reblockCandidatesIso?: readonly string[] | null;
+    nowMs?: number;
+  },
+): { requeued: boolean } {
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const parsedFrozenMs =
+    input.frozenAtIso && Number.isFinite(Date.parse(input.frozenAtIso))
+      ? Date.parse(input.frozenAtIso)
+      : null;
+  const freezeRefMs = parsedFrozenMs !== null ? Math.min(parsedFrozenMs, nowMs) : nowMs;
+
+  const tx = db.transaction(() => {
+    const row = db
+      .prepare(
+        `select id, attempt, status, lease_id, assigned_worker_id, queue_deadline_at, queue_ttl_ms, created_at
+         from hub_worker_jobs
+         where id = ? and attempt = ? and lease_id = ? and assigned_worker_id = ? and status = 'leased'`,
+      )
+      .get(input.jobId, input.attempt, input.leaseId, input.workerId) as
+      | {
+          id: string;
+          attempt: number;
+          status: string;
+          lease_id: string | null;
+          assigned_worker_id: string | null;
+          queue_deadline_at: string | null;
+          queue_ttl_ms: number | null;
+          created_at: string | null;
+        }
+      | undefined;
+    if (!row) {
+      return { requeued: false };
+    }
+    const att = readWorkerJobAttempt(db, input.jobId, input.attempt);
+    if (att && Number(att.executed ?? 0) === 1) {
+      return { requeued: false };
+    }
+    // R13-S2 / R13-05 / R15-04 / R17-S1 / R20-07: Preserve claim-time remaining queue TTL so leased time NEVER drains
+    // queue TTL when a leased job is requeued for a question or recoverable pause, and pick the earliest reblock
+    // timestamp >= `partial_unfreeze_at` across the freeze epoch!
+    const effectiveReqFreezeRefMs = resolveEffectiveFreezeRefMs({
+      freezeRefMs,
+      partialUnfreezeAt: att?.partial_unfreeze_at,
+      reblockAtIso: input.reblockAtIso,
+      reblockCandidatesIso: input.reblockCandidatesIso,
+      nowMs,
+    });
+    const computedRem = computeFrozenRemainingTtlMs({
+      queueDeadlineAt: row.queue_deadline_at,
+      queueTtlMs: row.queue_ttl_ms,
+      freezeRefMs: effectiveReqFreezeRefMs,
+      attemptCreatedAt: typeof att?.created_at === 'string' ? att.created_at : null,
+      jobCreatedAt: row.created_at,
+    });
+    const rawClaimedRem =
+      att && typeof att.claimed_queue_remaining_ms === 'number' && Number.isFinite(att.claimed_queue_remaining_ms)
+        ? att.claimed_queue_remaining_ms
+        : null;
+    let remainingMs = computedRem;
+    if (rawClaimedRem !== null) {
+      if (rawClaimedRem < 0 || computedRem < 0) {
+        remainingMs = FROZEN_NO_DEADLINE_SENTINEL;
+      } else {
+        const bestRem = Math.max(1, rawClaimedRem, computedRem);
+        remainingMs =
+          typeof row.queue_ttl_ms === 'number' && Number.isFinite(row.queue_ttl_ms) && row.queue_ttl_ms > 0
+            ? Math.min(bestRem, row.queue_ttl_ms)
+            : bestRem;
+      }
+    }
+    const nextResState = input.hasActiveProjectReservation ? 2 : 0;
+
+    const upd = db
+      .prepare(
+        `update hub_worker_jobs
+         set status = 'queued',
+             assigned_worker_id = null,
+             lease_id = null,
+             lease_expires_at = null,
+             envelope_signature = null,
+             dispatch_admitted = 0,
+             budget_reservation_attempted = ?,
+             queue_ttl_remaining_ms = ?,
+             updated_at = ?
+         where id = ? and attempt = ? and lease_id = ? and assigned_worker_id = ? and status = 'leased'`,
+      )
+      .run(
+        nextResState,
+        remainingMs,
+        nowIso,
+        input.jobId,
+        input.attempt,
+        input.leaseId,
+        input.workerId,
+      );
+    if (upd.changes !== 1) {
+      return { requeued: false };
+    }
+    db.prepare(
+      `update hub_workers
+       set active_jobs = max(0, active_jobs - 1), updated_at = ?
+       where id = ?`,
+    ).run(nowIso, input.workerId);
+    db.prepare(
+      `update hub_worker_job_attempts
+       set worker_id = null,
+           lease_id = null,
+           executed = 0,
+           dispatch_admitted = 0,
+           frozen_in_epoch = ?,
+           claimed_queue_remaining_ms = null,
+           reservation_state = ?,
+           updated_at = ?
+       where job_id = ? and attempt = ?`,
+    ).run(input.freezeEpoch, nextResState, nowIso, input.jobId, input.attempt);
+    return { requeued: true };
   });
   return tx.immediate();
 }
@@ -6786,7 +7572,10 @@ export function recordWorkerJobProgress(
       !job.leaseExpiresAt ||
       job.leaseExpiresAt <= nowIso
     ) {
-      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
+      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso, {
+        expectedLeaseId: input.leaseId,
+        onlyIfRunning: true,
+      });
       return null;
     }
 
@@ -7035,7 +7824,10 @@ export function recordWorkerWipArtifact(
 
     if (job.status === 'running') {
       if (!job.leaseExpiresAt || job.leaseExpiresAt <= nowIso) {
-        leaseExpired = expireJobIfPastLease(db, job.id, input.workerId, nowIso);
+        leaseExpired = expireJobIfPastLease(db, job.id, input.workerId, nowIso, {
+          expectedLeaseId: input.leaseId ?? job.leaseId ?? '',
+          onlyIfRunning: true,
+        });
         return null;
       }
     } else if (
@@ -7373,7 +8165,10 @@ export function markWorkerJobWritebackPending(
       !existing.leaseExpiresAt ||
       existing.leaseExpiresAt <= nowIso
     ) {
-      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
+      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso, {
+        expectedLeaseId: input.leaseId,
+        onlyIfRunning: true,
+      });
       return null;
     }
     // Exclusive commit ownership CAS: ONLY initial transition (`writebackCommitState === null`) acquires execution ownership!
@@ -7433,7 +8228,10 @@ export function markWorkerJobWritebackPending(
         nowIso,
       );
     if (res.changes !== 1) {
-      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso);
+      leaseExpired = expireJobIfPastLease(db, input.jobId, input.workerId, nowIso, {
+        expectedLeaseId: input.leaseId,
+        onlyIfRunning: true,
+      });
       return null;
     }
     appendHubAuditEvent(db, {
@@ -7495,12 +8293,17 @@ export function markWorkerJobWritebackRolledBack(
   const tx = db.transaction(() => {
     const existing = getWorkerJob(db, input.jobId);
     if (!existing || existing.attempt !== input.expectedAttempt) return null;
+    const rollbackDiag =
+      /conflict|diverg|write_scope|write-scope/iu.test(input.errorMessage)
+        ? 'writeback_conflict'
+        : 'writeback_failed';
     const res = db
       .prepare(
         `update hub_worker_jobs
          set writeback_commit_state = 'rolled_back',
              handoff_commit_state = case when handoff_commit_state = 'pending' then null else handoff_commit_state end,
              status = ?,
+             attention_reason = coalesce(attention_reason, ?),
              error_message = ?,
              wip_upload_deadline_at = coalesce(wip_upload_deadline_at, ?),
              completed_at = case when ? = 'failed' then ? else completed_at end,
@@ -7509,6 +8312,7 @@ export function markWorkerJobWritebackRolledBack(
       )
       .run(
         toStatus,
+        rollbackDiag,
         redactSecrets(input.errorMessage).content.slice(0, 1500),
         wipDeadlineIso,
         toStatus,
@@ -7518,6 +8322,11 @@ export function markWorkerJobWritebackRolledBack(
         input.expectedAttempt,
       );
     if (res.changes !== 1) return null;
+    db.prepare(
+      `update hub_worker_job_attempts
+       set diagnostic_code = coalesce(diagnostic_code, ?), updated_at = ?
+       where job_id = ? and attempt = ?`,
+    ).run(rollbackDiag, nowIso, input.jobId, input.expectedAttempt);
     if (
       existing.assignedWorkerId &&
       (existing.status === 'leased' || existing.status === 'running')
@@ -7605,6 +8414,11 @@ export function markWorkerJobWritebackConflict(
         input.expectedAttempt,
       );
     if (res.changes !== 1) return null;
+    db.prepare(
+      `update hub_worker_job_attempts
+       set diagnostic_code = 'writeback_conflict', updated_at = ?
+       where job_id = ? and attempt = ?`,
+    ).run(nowIso, input.jobId, input.expectedAttempt);
     if (
       existing.assignedWorkerId &&
       (existing.status === 'leased' || existing.status === 'running')
@@ -7692,6 +8506,11 @@ export function markWorkerJobWritebackPostCommitConflict(
         input.expectedAttempt,
       );
     if (res.changes !== 1) return null;
+    db.prepare(
+      `update hub_worker_job_attempts
+       set diagnostic_code = 'writeback_conflict', updated_at = ?
+       where job_id = ? and attempt = ?`,
+    ).run(nowIso, input.jobId, input.expectedAttempt);
     if (
       existing.assignedWorkerId &&
       (existing.status === 'leased' || existing.status === 'running')

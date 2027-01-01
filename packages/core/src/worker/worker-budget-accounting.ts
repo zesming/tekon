@@ -89,6 +89,9 @@ export interface WorkerJobAttemptRow {
   stop_acked_tokens_state: string | null;
   stop_acked_cost_state: string | null;
   stop_acked_pricing_json: string | null;
+  diagnostic_code?: string | null;
+  claimed_queue_remaining_ms?: number | null;
+  partial_unfreeze_at?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -165,7 +168,9 @@ export function toBudgetJobIdentity(rawRow: Record<string, unknown>): BudgetJobI
         : null,
     anchorCommitted: Number(rawRow.anchor_committed ?? 1) === 1,
     queueTtlRemainingMs:
-      rawRow.queue_ttl_remaining_ms !== null && rawRow.queue_ttl_remaining_ms !== undefined
+      rawRow.queue_ttl_remaining_ms !== null &&
+      rawRow.queue_ttl_remaining_ms !== undefined &&
+      Number(rawRow.queue_ttl_remaining_ms) >= 0
         ? Number(rawRow.queue_ttl_remaining_ms)
         : null,
   };
@@ -267,6 +272,7 @@ export function upsertWorkerJobAttemptOnEnqueueInTx(
     requiresApproval: boolean;
     queueTtlMs: number;
     nowIso: string;
+    frozenInEpoch?: number | null;
   },
 ): void {
   const keys = buildCanonicalExecAttemptKeys(input.jobId, input.attempt);
@@ -275,9 +281,10 @@ export function upsertWorkerJobAttemptOnEnqueueInTx(
       `insert or ignore into hub_worker_job_attempts (
          job_id, attempt, worker_id, lease_id, reservation_id,
          requires_approval, queued_at, initial_queue_ttl_ms,
+         frozen_in_epoch,
          reservation_state, dispatch_admitted, ever_dispatch_admitted, executed,
          legacy_migrated, created_at, updated_at
-       ) values (?, ?, null, null, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?)`,
+       ) values (?, ?, null, null, ?, ?, ?, ?, ?, 0, 0, 0, 0, 0, ?, ?)`,
     )
     .run(
       input.jobId,
@@ -286,6 +293,7 @@ export function upsertWorkerJobAttemptOnEnqueueInTx(
       input.requiresApproval ? 1 : 0,
       input.nowIso,
       Math.max(0, input.queueTtlMs),
+      input.frozenInEpoch ?? null,
       input.nowIso,
       input.nowIso,
     );
@@ -298,26 +306,30 @@ export function syncWorkerJobAttemptOnClaimInTx(
     attempt: number;
     workerId: string;
     leaseId: string;
+    claimedQueueRemainingMs?: number | null;
     nowIso: string;
   },
 ): void {
   const keys = buildCanonicalExecAttemptKeys(input.jobId, input.attempt);
+  const claimedRem =
+    input.claimedQueueRemainingMs !== undefined ? input.claimedQueueRemainingMs : null;
   const upd = hubDb
     .prepare(
       `update hub_worker_job_attempts
-       set worker_id = ?, lease_id = ?, updated_at = ?
+       set worker_id = ?, lease_id = ?, claimed_queue_remaining_ms = ?, updated_at = ?
        where job_id = ? and attempt = ?`,
     )
-    .run(input.workerId, input.leaseId, input.nowIso, input.jobId, input.attempt);
+    .run(input.workerId, input.leaseId, claimedRem, input.nowIso, input.jobId, input.attempt);
   if (upd.changes === 0) {
     hubDb
       .prepare(
         `insert or ignore into hub_worker_job_attempts (
            job_id, attempt, worker_id, lease_id, reservation_id,
            requires_approval, queued_at, initial_queue_ttl_ms,
+           claimed_queue_remaining_ms,
            reservation_state, dispatch_admitted, ever_dispatch_admitted, executed,
            legacy_migrated, created_at, updated_at
-         ) values (?, ?, ?, ?, ?, 0, ?, 0, 0, 0, 0, 0, 0, ?, ?)`,
+         ) values (?, ?, ?, ?, ?, 0, ?, 0, ?, 0, 0, 0, 0, 0, ?, ?)`,
       )
       .run(
         input.jobId,
@@ -326,6 +338,7 @@ export function syncWorkerJobAttemptOnClaimInTx(
         input.leaseId,
         keys.execResId,
         input.nowIso,
+        claimedRem,
         input.nowIso,
         input.nowIso,
       );

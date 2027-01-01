@@ -131,6 +131,8 @@ export function mapAuditEvent(
     runId: string;
     type: string;
     payload: Record<string, unknown>;
+    principalId?: string | null;
+    principalKind?: string | null;
     prevHash?: string | null;
     hash: string;
     createdAt: string;
@@ -152,6 +154,8 @@ export function mapAuditEvent(
     nodeId,
     gateId,
     role,
+    principalId: event.principalId ?? null,
+    principalKind: event.principalKind ?? null,
     prevHash: event.prevHash ?? null,
     hash: event.hash,
     createdAt: event.createdAt,

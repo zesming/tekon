@@ -1,5 +1,21 @@
 # 变更日志
 
+## 0.51.0 — 2027-01-01
+
+- **M4-G2 里程碑 — 主控命令接口与受限 `orchestrator` 主体**：
+  - **独立受限 `orchestrator` 主体与默认拒绝鉴权（Hub Schema v7 / Project Schema v14）**：
+    - 新增 `kind = 'orchestrator'` 专用主控主体（`tko_...` 令牌前缀、一次性明文展示、禁止 `*` 全部项目授权、单次最长 90 天、最多绑定 16 个项目）及管理接口 `orchestratorAdmin.issueToken` / `listTokens` / `revokeToken` / `listAudit` / `verifyAudit`。
+    - 控制面 RPC、`/api/worker/*` 与 `/api/sessions/*` 对 `orchestrator` 实施默认拒绝，仅放行 8 条白名单 `orchestrator.*` 命令；严禁审批检查点、确认蓝图、push/创建 PR、跨信任域批准或扩权；全部越权与吊销调用写入防篡改 Hub 哈希审计链（`hub.orchestrator.denied`）。
+  - **8 条受控主控命令、幂等裁决与正交人工提问（`@tekon/core` / `@tekon/web` / `@tekon/cli`）**：
+    - 新增 `orchestrator.queryStatus`、`proposeBlueprint`、`reviseBlueprint`、`retryNode`、`reassignNode`、`pauseRun`、`cancelRun` 与 `askHuman`（配合 `task.answerQuestion`），统一在项目生命周期锁与单事务内校验幂等键载荷哈希（`IDEMPOTENCY_CONFLICT`）、`decision_version` / `attempt_generation` CAS 及 `orchestrator_post_commit_outbox` 跨库补偿。
+    - 蓝图提议与修订落入 `blueprint_review` 人工确认并记录主体来源；`retryNode` / `reassignNode` 严格限定瞬时故障白名单（`rate-limited` / `provider-unavailable` / `network-unreachable` / `server-timeout` / `lease_expired`），拒绝一切确定性失败并计入 `maxReassignments` 预算。
+    - `askHuman` 与现有暂停/审查阻塞态正交共存，支持冻结与退租未启动 Worker 租约并在人工答复或过期清理后恢复排队与预算预留复用；新增 `tekon orchestrator token|audit|answer|cmd` CLI 子命令与 Web「设置 → 远程与 IM → 访问令牌」主控令牌管理、任务主控蓝图来源徽章及待人工答复提问卡片。
+  - **权威失败分类与执行边界统一加固**：
+    - 统一 `claude-code`、`codex`、`agy`、`dsh-headless` 与 `acp` 适配器的权威失败分类与流式完整 stderr 扫描，保留 Codex 结构化 `error.code` 与 ACP 截断前错误分类，彻底隔离普通 stdout 展示回流并确保确定性错误（权限拒绝、未安装、认证、额度耗尽、上下文超限、超时）始终优先于瞬态 429/5xx。
+    - 统一本地节点、ACP 与 DSH 启动屏障及运行态准入检查（覆盖全部非 `running` 暂停态），并在失败重放前对 worktree Git 重置加锁保护现场。
+  - **实机闭环验收**：
+    - 完成全仓构建、类型检查与全量回归测试（315 个测试文件，3,164+ passed）及隔离本地 Hub + 编译 CLI + 内置浏览器实机验收（`run_m4g2_live_01` / `prn_orch_7affbf3eb689` / `403 ORCHESTRATOR_RPC_FORBIDDEN` / `401 TOKEN_REVOKED` / 审计链 `valid: true` / 0 控制台错误），完整证据与已知限制归档于 [v0.51.0 M4-G2 验收归档](docs/reviews/2027-01-01-v0.51.0-m4-g2-acceptance.md)。
+
 ## 0.50.0 — 2026-12-31
 
 - **M4-G4 里程碑 — Worker 一等执行位置（统一本机/远端调度抽象与跨库强一致性加固）**：

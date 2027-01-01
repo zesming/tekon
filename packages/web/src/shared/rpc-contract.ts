@@ -310,6 +310,8 @@ export const apiAuditEventSchema = z
     nodeId: z.string().nullable(),
     gateId: z.string().nullable(),
     role: z.string().nullable(),
+    principalId: z.string().nullable().optional(),
+    principalKind: z.string().nullable().optional(),
     prevHash: z.string().nullable(),
     hash: z.string(),
     createdAt: z.string(),

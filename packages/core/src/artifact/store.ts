@@ -54,6 +54,9 @@ export interface WriteArtifactInput {
   docKey?: string;
   title?: string;
   pinned?: boolean;
+  originKind?: 'local' | 'remote_worker' | 'external_handoff' | 'unknown_legacy';
+  originWorkerId?: string | null;
+  originJobId?: string | null;
 }
 
 export interface ArtifactStore {
@@ -353,10 +356,10 @@ export function createArtifactStore(
           db.prepare(
             `insert into artifacts (
                id, run_id, node_id, type, version, path, sha256, size_bytes, summary,
-               doc_key, title, pinned, archived, created_at
+               doc_key, title, pinned, archived, origin_kind, origin_worker_id, origin_job_id, created_at
              ) values (
                @id, @runId, @nodeId, @type, @version, @path, @sha256, @sizeBytes, @summary,
-               @docKey, @title, @pinned, @archived, @createdAt
+               @docKey, @title, @pinned, @archived, @originKind, @originWorkerId, @originJobId, @createdAt
              )`,
           ).run({
             ...parsedArtifact,
@@ -365,6 +368,9 @@ export function createArtifactStore(
             title: parsedArtifact.title ?? null,
             pinned: parsedArtifact.pinned ? 1 : 0,
             archived: parsedArtifact.archived ? 1 : 0,
+            originKind: input.originKind ?? 'local',
+            originWorkerId: input.originWorkerId ?? null,
+            originJobId: input.originJobId ?? null,
           });
 
           db.prepare(

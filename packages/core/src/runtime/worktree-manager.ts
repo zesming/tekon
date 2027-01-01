@@ -146,11 +146,24 @@ export function createWorktreeManager(options: {
         args: ['branch', '--list', branchName],
       });
       if (existing.trim().length === 0) {
-        await runGit(options.gateway, {
-          repoPath,
-          runId: runSegment,
-          args: ['branch', branchName, input.baseRef],
-        });
+        try {
+          await runGit(options.gateway, {
+            repoPath,
+            runId: runSegment,
+            args: ['branch', branchName, input.baseRef],
+          });
+        } catch (err) {
+          // Concurrent parallel wave nodes may race to create the same delivery branch;
+          // re-check existence and return idempotently if created by a sibling!
+          const recheck = await runGit(options.gateway, {
+            repoPath,
+            runId: runSegment,
+            args: ['branch', '--list', branchName],
+          });
+          if (recheck.trim().length === 0) {
+            throw err;
+          }
+        }
       }
       return branchName;
     },

@@ -104,6 +104,8 @@ type AuditEventRow = {
   run_id: string;
   type: string;
   payload: string;
+  principal_id?: string | null;
+  principal_kind?: string | null;
   prev_hash: string | null;
   hash: string;
   created_at: string;
@@ -785,11 +787,13 @@ export function createRepositories(
       const event = auditEventSchema.parse(input);
       return writeQueue.enqueue(() => {
         db.prepare(
-          `insert into audit_events (id, run_id, type, payload, prev_hash, hash, created_at)
-           values (@id, @runId, @type, @payload, @prevHash, @hash, @createdAt)`,
+          `insert into audit_events (id, run_id, type, payload, principal_id, principal_kind, prev_hash, hash, created_at)
+           values (@id, @runId, @type, @payload, @principalId, @principalKind, @prevHash, @hash, @createdAt)`,
         ).run({
           ...event,
           payload: JSON.stringify(event.payload),
+          principalId: event.principalId ?? null,
+          principalKind: event.principalKind ?? null,
           prevHash: event.prevHash ?? null,
         });
         return event;
@@ -1259,6 +1263,8 @@ function mapAuditEvent(row: AuditEventRow): AuditEvent {
     runId: row.run_id,
     type: row.type,
     payload: JSON.parse(row.payload) as Record<string, unknown>,
+    principalId: row.principal_id ?? null,
+    principalKind: row.principal_kind ?? null,
     prevHash: row.prev_hash,
     hash: row.hash,
     createdAt: row.created_at,

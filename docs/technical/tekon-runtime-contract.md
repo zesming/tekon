@@ -1,6 +1,6 @@
 # Tekon 运行时与 Harness 集成合同
 
-2026-12-30 · 适用 `v0.48.2`（当前版本以根 `package.json` 为准）· 状态：现行维护合同（§13 为目标演进合同，未实现）；验证结果见[正式审阅入口](../reviews/current.md) · [文档总索引](../README.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)
+2027-01-01 · 适用 `v0.51.0`（当前版本以根 `package.json` 为准）· 状态：现行维护合同（§13 中 G0/G4/G2 已落地，G3/G1 为演进规划）；验证结果见[正式审阅入口](../reviews/current.md) · [文档总索引](../README.md) · [ADE 产品蓝图](../product/tekon-ade-product-blueprint.md)
 
 本文归并已落地的计划受理、Session/Job、运行控制和 Provider 边界。产品范围见[产品说明](../product/tekon-current-product-scope.md)，操作见[手册](../manual/tekon-user-manual.md)。规范描述预期不变式，不以本文代替发布验收。
 
@@ -178,13 +178,13 @@ DSH 要求 Node `^22.19.0 || >=24.0.0`，Tekon 主合同为 `^20.19.0 || >=22.12
 5. **Run 级硬熔断（Project Schema v12 / Hub Schema v5）**：每个 Run 按 token、估算费用（USD）、attempt 次数、改派次数与并行扇出数实施硬上限，覆盖本地节点、容灾链、返工循环及远端 Worker Outbox 核算。触顶自动将 Run 转入 `paused`（`pause_reason = 'budget_exceeded'`）并通知人工，永不自动放宽，仅人工显式提高预算或授权后恢复。
 6. **强容器模式与现行限制**：`sandboxMode: container` 在没有可用运行时时拒绝执行，不降级到宿主进程；容器挂载严格屏蔽宿主敏感目录与 `~/.tekon`，仅放行精确单任务代码叶子目录 `tekon-wexec-.../workspace`。默认 `--network=none`；`allowContainerNetwork: true` 时 Docker/Podman 使用 `bridge`、Apple container 使用 `default`，即不受限出网，不是端点白名单。容器内不注入任何模型凭据并拦截 `OPENAI_`、`ANTHROPIC_`、`GEMINI_`、`GOOGLE_`、`GH_` 等前缀的环境变量，因此当前只适合不调用模型 API 的执行器。宿主进程模式下，Agent 子进程与 Worker 同一用户，可以读取该用户的 `gh` 登录态（`~/.config/gh`），Tekon 不能阻止其自行推送。
 
-## 13. 双层主控与 Worker 协同目标合同（M4 后续分期规划，G0 已落地）
+## 13. 双层主控与 Worker 协同合同（G0 / G4 / G2 已落地，G3 / G1 规划中）
 
-本节是演进目标，不构成当前能力；产品方案与分期见 [ADE 产品蓝图 §9](../product/tekon-ade-product-blueprint.md)。
+本节记录双层主控协同架构合同：其中 `G0`（v0.49.0）、`G4`（v0.50.0）与 `G2`（v0.51.0，受限 `orchestrator` 主体、8 条受控命令、权威失败分类与正交人工提问）已落地；`G3`（事件驱动自动重规划与单调风险包络自动应用）与 `G1`（常驻主控薄会话与三视图工作台）为后续演进规划，产品方案与分期见 [ADE 产品蓝图 §9](../product/tekon-ade-product-blueprint.md)。
 
 ### 13.1 主控命令契约
 
-- 主控 Agent 使用独立的 `orchestrator` 主体，只能经带类型的命令访问控制面，不直接写数据库或状态。每条命令带幂等键与期望版本，复用 `decision_version` / `attempt_generation` CAS，并写审计。
+- 主控 Agent 使用独立的 `orchestrator` 主体，只能经带类型的命令访问控制面，不直接写数据库或状态。每条命令带幂等键与期望版本并写审计（变更命令须提供具体整型版本，复用 `decision_version` / `attempt_generation` CAS；首次只读状态查询允许显式传入 `expectedDecisionVersion: null` 以发现当前版本，后续受检查询传具体整型版本）。
 - 派发与改派只针对已确认蓝图中的节点；载荷由服务端从冻结计划生成，主体只能提供节点 ID 与设备偏好。`worker.enqueueJob` 不向该主体开放。
 - 该主体没有审批、push、创建 PR、跨信任域批准与扩权能力。
 - 新蓝图版本自动应用须满足风险包络单调：写域为原范围子集，不新增信任域、执行器或写权限，且在剩余预算内；否则进入人工确认。

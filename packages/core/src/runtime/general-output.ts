@@ -752,13 +752,23 @@ function extractCodexLines(
           : obj.code !== undefined
             ? String(obj.code)
             : undefined;
-      const msg =
+      const rawMsg =
         (typeof obj.message === 'string' && obj.message.trim()) ||
         (typeof errObj?.message === 'string' && errObj.message.trim()) ||
         (typeof obj.error === 'string' && obj.error.trim()) ||
-        (codeVal ? `Codex error (code ${codeVal})` : undefined) ||
-        (errObj ? JSON.stringify(errObj) : undefined) ||
-        'Codex reported an error';
+        undefined;
+      // R21-03: Preserve structured Codex `error.code` (e.g. `insufficient_quota`, `invalid_api_key`,
+      // `model_not_found`, `context_length_exceeded`) alongside `message` so deterministic codes are
+      // NEVER shadowed by generic HTTP 429 messages during authoritative failure classification!
+      const msg =
+        codeVal && rawMsg
+          ? rawMsg.toLowerCase().includes(codeVal.toLowerCase())
+            ? rawMsg
+            : `[${codeVal}] ${rawMsg}`
+          : rawMsg ||
+            (codeVal ? `Codex error (code ${codeVal})` : undefined) ||
+            (errObj ? JSON.stringify(errObj) : undefined) ||
+            'Codex reported an error';
       merged.protocolError = msg;
     }
     if (typeof obj.usage === 'object' && obj.usage !== null) {

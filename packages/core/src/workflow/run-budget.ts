@@ -114,6 +114,7 @@ export const LOCAL_BUDGET_EVENT_SOURCES = [
   'failover',
   'planning',
   'followup',
+  'orchestrator_reassign',
 ] as const;
 
 export const WORKER_BUDGET_EVENT_SOURCES = [
@@ -379,6 +380,7 @@ export type RunBudgetReservationKind =
   | 'failover'
   | 'planning'
   | 'followup'
+  | 'orchestrator_reassign'
   | 'worker_job'
   | 'worker_reassign';
 
@@ -933,6 +935,12 @@ export interface ReserveRunBudgetInput {
   driver?: string | null;
   model?: string | null;
   nowIso?: string;
+  /**
+   * Optional synchronous gate executed INSIDE the same SQLite IMMEDIATE write transaction
+   * BEFORE admitting or persisting any budget reservation (eliminates TOCTOU against cross-process cancel/pause/ownership loss).
+   * Throwing inside `preAdmitCheck` rolls back the transaction cleanly with zero side effects.
+   */
+  preAdmitCheck?: () => void;
 }
 
 export type ReserveRunBudgetResult =
@@ -1696,9 +1704,19 @@ export function reserveRunBudgetSlot(
         `BUDGET_RESERVATION_MISMATCH: worker_reassign 预留必须提供完整非空三元组 (workerJobId/workerAttempt/invocationId)，拒绝匿名预留。`,
       );
     }
+  } else if (input.kind === 'orchestrator_reassign') {
+    if (reassignmentUnits < 1 || attemptUnits !== 0 || fanoutSlots !== 0) {
+      throw new Error(
+        `BUDGET_INVALID_UNITS: orchestrator_reassign 预留必须满足 reassignmentUnits >= 1 且 attemptUnits === 0、fanoutSlots === 0 (实际 attempts=${attemptUnits}, reassignments=${reassignmentUnits}, fanout=${fanoutSlots})。`,
+      );
+    }
   }
 
   const tx = db.transaction((): ReserveRunBudgetResult => {
+    // R9-03: Run caller's atomic admission gate INSIDE the IMMEDIATE write lock BEFORE reading/reserving budget!
+    if (input.preAdmitCheck) {
+      input.preAdmitCheck();
+    }
     const row = db
       .prepare(
         `select status, pause_reason, budget_json, budget_trip_json, budget_stop_active
@@ -1856,6 +1874,7 @@ export function reserveRunBudgetSlot(
 
     const isPureReassignment =
       input.kind === 'worker_reassign' ||
+      input.kind === 'orchestrator_reassign' ||
       (attemptUnits === 0 && fanoutSlots === 0 && reassignmentUnits > 0);
 
     const failTrip = (
@@ -2495,6 +2514,11 @@ export function settleRunBudgetEvent(
   if (input.source === 'worker_reassign' && (reassignmentUnits < 1 || attemptUnits !== 0)) {
     throw new Error(
       `BUDGET_INVALID_UNITS: worker_reassign 结算必须满足 reassignmentUnits >= 1 且 attemptUnits === 0 (实际 attempts=${attemptUnits}, reassignments=${reassignmentUnits})。`,
+    );
+  }
+  if (input.source === 'orchestrator_reassign' && (reassignmentUnits < 1 || attemptUnits !== 0)) {
+    throw new Error(
+      `BUDGET_INVALID_UNITS: orchestrator_reassign 结算必须满足 reassignmentUnits >= 1 且 attemptUnits === 0 (实际 attempts=${attemptUnits}, reassignments=${reassignmentUnits})。`,
     );
   }
   if (input.source === 'worker_usage_adjustment') {

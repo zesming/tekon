@@ -3,7 +3,10 @@ import { existsSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 
-import type { TekonDatabase } from '../db/connection.js';
+import {
+  withOrchestratorAuthLockSync,
+  type TekonDatabase,
+} from '../db/connection.js';
 import { appendHubAuditEvent } from './hub-db.js';
 
 export type HubProjectStatus =
@@ -274,87 +277,98 @@ export function rebindHubProjectPath(
   projectId: string,
   newPath: string,
   actor?: ProjectAuditActor,
+  options: { userHome?: string } = {},
 ): HubProjectRecord {
-  const rec = getHubProject(db, projectId);
-  if (!rec) {
-    throw new Error(`PROJECT_NOT_FOUND: 未找到项目 ${projectId}`);
-  }
-  const abs = resolve(newPath);
-  if (!existsSync(abs)) {
-    throw new Error(`PROJECT_PATH_NOT_FOUND: 路径不存在：${abs}`);
-  }
-  const realPath = realpathSync(abs);
-  if (!isGitRepoDir(realPath)) {
-    throw new Error(`PROJECT_NOT_GIT: 目标目录不是 Git 仓库：${realPath}`);
-  }
-  const fp = computeGitRepoFingerprint(realPath);
-  const { status } = evaluateProjectStatus(realPath, fp);
-  const now = new Date().toISOString();
-  const tx = db.transaction(() => {
-    // Reject path rebind while any WIP pull commit for this project is actively holding `wip_pull_lock_id`!
-    const hasJobsTable = db
-      .prepare("select 1 from sqlite_master where type = 'table' and name = 'hub_worker_jobs'")
-      .get();
-    if (hasJobsTable) {
-      const lockedWip = db
-        .prepare(
-          `select id from hub_worker_jobs where project_id = ? and wip_pull_lock_id is not null limit 1`,
-        )
-        .get(projectId) as { id: string } | undefined;
-      if (lockedWip) {
-        throw new Error(
-          `PROJECT_REBIND_BLOCKED: 项目 '${projectId}' 正在执行 WIP 代码拉回提交 (${lockedWip.id})，请稍后再重新绑定路径。`,
-        );
-      }
+  return withOrchestratorAuthLockSync(
+    options.userHome,
+    () => {
+    const rec = getHubProject(db, projectId);
+    if (!rec) {
+      throw new Error(`PROJECT_NOT_FOUND: 未找到项目 ${projectId}`);
     }
-    db.prepare(
-      `update hub_projects
-       set repo_path = ?, git_fingerprint = ?, status = ?, last_checked_at = ?, updated_at = ?
-       where id = ?`,
-    ).run(realPath, fp, status, now, now, projectId);
-  });
-  tx.immediate();
+    const abs = resolve(newPath);
+    if (!existsSync(abs)) {
+      throw new Error(`PROJECT_PATH_NOT_FOUND: 路径不存在：${abs}`);
+    }
+    const realPath = realpathSync(abs);
+    if (!isGitRepoDir(realPath)) {
+      throw new Error(`PROJECT_NOT_GIT: 目标目录不是 Git 仓库：${realPath}`);
+    }
+    const fp = computeGitRepoFingerprint(realPath);
+    const { status } = evaluateProjectStatus(realPath, fp);
+    const now = new Date().toISOString();
+    const tx = db.transaction(() => {
+      // Reject path rebind while any WIP pull commit for this project is actively holding `wip_pull_lock_id`!
+      const hasJobsTable = db
+        .prepare("select 1 from sqlite_master where type = 'table' and name = 'hub_worker_jobs'")
+        .get();
+      if (hasJobsTable) {
+        const lockedWip = db
+          .prepare(
+            `select id from hub_worker_jobs where project_id = ? and wip_pull_lock_id is not null limit 1`,
+          )
+          .get(projectId) as { id: string } | undefined;
+        if (lockedWip) {
+          throw new Error(
+            `PROJECT_REBIND_BLOCKED: 项目 '${projectId}' 正在执行 WIP 代码拉回提交 (${lockedWip.id})，请稍后再重新绑定路径。`,
+          );
+        }
+      }
+      db.prepare(
+        `update hub_projects
+         set repo_path = ?, git_fingerprint = ?, status = ?, last_checked_at = ?, updated_at = ?
+         where id = ?`,
+      ).run(realPath, fp, status, now, now, projectId);
+    });
+    tx.immediate();
 
-  appendHubAuditEvent(db, {
-    type: 'hub.project.rebound',
-    principalId: actor?.principalId,
-    principalKind: actor?.principalKind,
-    projectId,
-    payload: { previousPath: rec.repoPath, repoPath: realPath, status },
-  });
+    appendHubAuditEvent(db, {
+      type: 'hub.project.rebound',
+      principalId: actor?.principalId,
+      principalKind: actor?.principalKind,
+      projectId,
+      payload: { previousPath: rec.repoPath, repoPath: realPath, status },
+    });
 
-  return {
-    ...rec,
-    repoPath: realPath,
-    gitFingerprint: fp,
-    status,
-    lastCheckedAt: now,
-    updatedAt: now,
-  };
+    return {
+      ...rec,
+      repoPath: realPath,
+      gitFingerprint: fp,
+      status,
+      lastCheckedAt: now,
+      updatedAt: now,
+    };
+  }, { hubDbPath: db.filenamePath });
 }
 
 export function removeHubProject(
   db: TekonDatabase,
   projectId: string,
-  options: { hasActiveRuns?: boolean; actor?: ProjectAuditActor } = {},
+  options: { hasActiveRuns?: boolean; actor?: ProjectAuditActor; userHome?: string } = {},
 ): void {
-  const rec = getHubProject(db, projectId);
-  if (!rec) {
-    throw new Error(`PROJECT_NOT_FOUND: 未找到项目 ${projectId}`);
-  }
-  if (options.hasActiveRuns) {
-    throw new Error(
-      `PROJECT_HAS_ACTIVE_RUNS: 项目 ${rec.name} 存在活跃运行，请先暂停或取消后再移出注册表。`,
-    );
-  }
-  db.prepare('delete from hub_projects where id = ?').run(projectId);
-  appendHubAuditEvent(db, {
-    type: 'hub.project.removed',
-    principalId: options.actor?.principalId,
-    principalKind: options.actor?.principalKind,
-    projectId,
-    payload: { name: rec.name, repoPath: rec.repoPath },
-  });
+  withOrchestratorAuthLockSync(
+    options.userHome,
+    () => {
+      const rec = getHubProject(db, projectId);
+      if (!rec) {
+        throw new Error(`PROJECT_NOT_FOUND: 未找到项目 ${projectId}`);
+      }
+      if (options.hasActiveRuns) {
+        throw new Error(
+          `PROJECT_HAS_ACTIVE_RUNS: 项目 ${rec.name} 存在活跃运行，请先暂停或取消后再移出注册表。`,
+        );
+      }
+      db.prepare('delete from hub_projects where id = ?').run(projectId);
+      appendHubAuditEvent(db, {
+        type: 'hub.project.removed',
+        principalId: options.actor?.principalId,
+        principalKind: options.actor?.principalKind,
+        projectId,
+        payload: { name: rec.name, repoPath: rec.repoPath },
+      });
+    },
+    { hubDbPath: db.filenamePath },
+  );
 }
 
 /**

@@ -18,7 +18,7 @@ import {
   type RawOutboxRowForCollision,
 } from './outbox-collision.js';
 
-export const HUB_SCHEMA_VERSION = 6;
+export const HUB_SCHEMA_VERSION = 7;
 
 export function resolveTekonHome(userHome?: string): string {
   const base = userHome ?? process.env.TEKON_USER_HOME ?? homedir();
@@ -620,7 +620,7 @@ export function migrateHubDatabase(
         id integer primary key check (id = 1),
         snapshot_lock_domain_id text not null,
         snapshot_lock_domain_path text not null,
-        min_writer_schema_version integer not null default 6,
+        min_writer_schema_version integer not null default 7,
         upgraded_by_version text not null,
         created_at text not null
       );
@@ -656,6 +656,9 @@ export function migrateHubDatabase(
         stop_acked_tokens_state text,
         stop_acked_cost_state text,
         stop_acked_pricing_json text,
+        diagnostic_code text,
+        claimed_queue_remaining_ms integer,
+        partial_unfreeze_at text,
         created_at text not null,
         updated_at text not null,
         primary key (job_id, attempt)
@@ -719,6 +722,23 @@ export function migrateHubDatabase(
       );
     `);
 
+    // -----------------------------------------------------------------------
+    // Hub Schema v7 (M4-G2: Orchestrator Principal, Attempt Diagnostics & Indexed Audit)
+    // -----------------------------------------------------------------------
+    addColumnIfMissing('hub_worker_job_attempts', 'diagnostic_code', 'text');
+    addColumnIfMissing('hub_worker_job_attempts', 'claimed_queue_remaining_ms', 'integer');
+    addColumnIfMissing('hub_worker_job_attempts', 'partial_unfreeze_at', 'text');
+    addColumnIfMissing('hub_audit_events', 'dedup_key', 'text');
+    db.exec(`
+      create unique index if not exists idx_hub_audit_dedup_key
+        on hub_audit_events(dedup_key)
+        where dedup_key is not null;
+      create index if not exists idx_hub_audit_principal
+        on hub_audit_events(principal_id, created_at desc, id desc);
+      create index if not exists idx_hub_audit_type_project
+        on hub_audit_events(type, project_id, created_at desc, id desc);
+    `);
+
     const nowIso = new Date().toISOString();
 
     const hubMetaExists = db.prepare('select 1 from hub_meta where id = 1').get();
@@ -731,12 +751,18 @@ export function migrateHubDatabase(
         db.snapshotLockDomainId ?? `snapdom_hub_${randomUUID()}`,
         db.snapshotLockDomainPath ?? db.filenamePath ?? ':memory:',
         HUB_SCHEMA_VERSION,
-        '0.50.0',
+        '0.51.0',
         nowIso,
       );
+    } else {
+      db.prepare(
+        `update hub_meta
+         set min_writer_schema_version = ?, upgraded_by_version = ?
+         where id = 1 and min_writer_schema_version < ?`,
+      ).run(HUB_SCHEMA_VERSION, '0.51.0', HUB_SCHEMA_VERSION);
     }
 
-    // Re-check Hub schema version INSIDE exclusive transaction before v5 -> v6 data migration!
+    // Re-check Hub schema version INSIDE exclusive transaction before historical migrations!
     const insideVerRow = db
       .prepare('select max(version) as max_ver from hub_schema_migrations')
       .get() as { max_ver: number | null } | undefined;
@@ -750,12 +776,12 @@ export function migrateHubDatabase(
       );
     }
 
-    // Strict 3-step v5 -> v6 migration (only when upgrading from < 6)
-    if (lockedPrevMaxVersion > 0 && lockedPrevMaxVersion < HUB_SCHEMA_VERSION) {
+    // Strict 3-step v5 -> v6 migration (ONLY when upgrading from < 6 — NEVER re-run on v6 -> v7!)
+    if (lockedPrevMaxVersion > 0 && lockedPrevMaxVersion < 6) {
       migrateHubV5ToV6Data(db, nowIso);
     }
 
-    // Install Hub v6 integrity & read-only quarantine triggers + universal v6 writer-protocol triggers
+    // Install Hub v7 integrity & read-only quarantine triggers + universal v7 writer-protocol triggers
     installHubV6Triggers(db);
 
     db.prepare(
@@ -1115,7 +1141,17 @@ function installHubV6Triggers(db: TekonDatabase): void {
     end;
   `);
 
-  // 3. Universal v6 writer-protocol triggers across ALL non-sqlite_* user tables
+  // 3. Universal v7 writer-protocol triggers across ALL non-sqlite_* user tables
+  // Drop legacy v6 writer triggers first while preserving all domain/quarantine triggers.
+  const oldWriterTriggers = db
+    .prepare(
+      "select name from sqlite_master where type = 'trigger' and name like 'trg_v6_writer_%'",
+    )
+    .all() as Array<{ name: string }>;
+  for (const { name } of oldWriterTriggers) {
+    db.exec(`drop trigger if exists "${name.replace(/"/gu, '""')}";`);
+  }
+
   const tables = db
     .prepare(
       "select name from sqlite_master where type = 'table' and name not like 'sqlite_%'",
@@ -1125,14 +1161,14 @@ function installHubV6Triggers(db: TekonDatabase): void {
   for (const { name } of tables) {
     const safeIdent = name.replace(/"/gu, '""');
     for (const op of ['insert', 'update', 'delete'] as const) {
-      const trigName = `trg_v6_writer_${op}_${name}`.replace(/"/gu, '""');
+      const trigName = `trg_v7_writer_${op}_${name}`.replace(/"/gu, '""');
       db.exec(`
         drop trigger if exists "${trigName}";
         create trigger "${trigName}"
         before ${op} on "${safeIdent}"
         when tekon_hub_writer_protocol_version() < ${HUB_WRITER_PROTOCOL_VERSION}
         begin
-          select raise(abort, 'HUB_SCHEMA_V6_WRITER_REQUIRED');
+          select raise(abort, 'HUB_SCHEMA_V7_WRITER_REQUIRED');
         end;
       `);
     }
@@ -1190,10 +1226,33 @@ export function appendHubAuditEvent(
     surface?: string | null;
     payload?: Record<string, unknown>;
     streamId?: string;
+    dedupKey?: string | null;
   },
 ): HubAuditEventRecord {
   const streamId = input.streamId ?? 'hub';
+  const dedupKey = input.dedupKey?.trim() || null;
   const tx = db.transaction(() => {
+    if (dedupKey) {
+      const existing = db
+        .prepare('select * from hub_audit_events where dedup_key = ?')
+        .get(dedupKey) as Record<string, unknown> | undefined;
+      if (existing) {
+        return {
+          id: String(existing.id),
+          streamId: String(existing.stream_id),
+          type: String(existing.type),
+          principalId: existing.principal_id ? String(existing.principal_id) : null,
+          principalKind: existing.principal_kind ? String(existing.principal_kind) : null,
+          projectId: existing.project_id ? String(existing.project_id) : null,
+          deviceId: existing.device_id ? String(existing.device_id) : null,
+          surface: existing.surface ? String(existing.surface) : null,
+          payload: JSON.parse(String(existing.payload ?? '{}')) as Record<string, unknown>,
+          prevHash: existing.prev_hash ? String(existing.prev_hash) : null,
+          hash: String(existing.hash),
+          createdAt: String(existing.created_at),
+        };
+      }
+    }
     const last = db
       .prepare(
         `select hash, created_at from hub_audit_events
@@ -1224,8 +1283,8 @@ export function appendHubAuditEvent(
     const ins = db
       .prepare(
         `insert into hub_audit_events
-       (id, stream_id, type, principal_id, principal_kind, project_id, device_id, surface, payload, prev_hash, hash, created_at)
-       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, stream_id, type, principal_id, principal_kind, project_id, device_id, surface, payload, dedup_key, prev_hash, hash, created_at)
+       values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         unsigned.id,
@@ -1237,6 +1296,7 @@ export function appendHubAuditEvent(
         unsigned.deviceId,
         unsigned.surface,
         JSON.stringify(unsigned.payload),
+        dedupKey,
         unsigned.prevHash,
         hash,
         unsigned.createdAt,
@@ -1253,20 +1313,64 @@ export function appendHubAuditEvent(
 
 export function listHubAuditEvents(
   db: TekonDatabase,
-  options: { streamId?: string; projectIds?: string[] | ['*']; limit?: number } = {},
+  options: {
+    streamId?: string;
+    projectId?: string;
+    projectIds?: string[] | ['*'];
+    principalId?: string;
+    principalKind?: string;
+    type?: string;
+    targetPath?: string;
+    cursor?: { createdAt: string; id: string };
+    limit?: number;
+  } = {},
 ): HubAuditEventRecord[] {
   const streamId = options.streamId ?? 'hub';
   const limit = Math.max(1, Math.min(options.limit ?? 200, 1000));
+  const where: string[] = ['stream_id = ?'];
+  const params: unknown[] = [streamId];
+
+  if (options.principalId) {
+    where.push('principal_id = ?');
+    params.push(options.principalId);
+  }
+  if (options.principalKind) {
+    where.push('principal_kind = ?');
+    params.push(options.principalKind);
+  }
+  if (options.type) {
+    where.push('type = ?');
+    params.push(options.type);
+  }
+  if (options.projectId) {
+    where.push('project_id = ?');
+    params.push(options.projectId);
+  } else if (options.projectIds && !options.projectIds.includes('*')) {
+    if (options.projectIds.length === 0) return [];
+    const placeholders = options.projectIds.map(() => '?').join(', ');
+    where.push(`project_id in (${placeholders})`);
+    params.push(...options.projectIds);
+  }
+  if (options.targetPath) {
+    where.push("json_extract(payload, '$.targetPath') = ?");
+    params.push(options.targetPath);
+  }
+  if (options.cursor) {
+    where.push('(created_at < ? or (created_at = ? and id < ?))');
+    params.push(options.cursor.createdAt, options.cursor.createdAt, options.cursor.id);
+  }
+
+  params.push(limit);
   const rows = db
     .prepare(
       `select * from hub_audit_events
-       where stream_id = ?
+       where ${where.join(' and ')}
        order by created_at desc, id desc
        limit ?`,
     )
-    .all(streamId, limit) as Array<Record<string, unknown>>;
+    .all(...params) as Array<Record<string, unknown>>;
 
-  const mapped: HubAuditEventRecord[] = rows.map((row) => ({
+  return rows.map((row) => ({
     id: String(row.id),
     streamId: String(row.stream_id),
     type: String(row.type),
@@ -1280,12 +1384,6 @@ export function listHubAuditEvents(
     hash: String(row.hash),
     createdAt: String(row.created_at),
   }));
-
-  if (options.projectIds && !options.projectIds.includes('*')) {
-    const allowed = new Set(options.projectIds);
-    return mapped.filter((e) => e.projectId !== null && allowed.has(e.projectId));
-  }
-  return mapped;
 }
 
 export function verifyHubAuditChain(

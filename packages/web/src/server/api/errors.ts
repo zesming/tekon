@@ -9,10 +9,14 @@ export type ApiErrorCode =
 
 export class ApiError extends Error {
   readonly code: ApiErrorCode;
+  readonly alreadyAudited?: boolean;
 
-  constructor(code: ApiErrorCode, message: string) {
+  constructor(code: ApiErrorCode, message: string, options?: { alreadyAudited?: boolean }) {
     super(message);
     this.name = 'ApiError';
     this.code = code;
+    if (options?.alreadyAudited) {
+      this.alreadyAudited = true;
+    }
   }
 }

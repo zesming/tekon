@@ -28,7 +28,8 @@ export interface ContextGeneralEntry {
     | 'constraint'
     | 'rework_feedback'
     | 'compaction_summary'
-    | 'followup';
+    | 'followup'
+    | 'human_answer';
   nodeId: string | null;
   content: string;
   status: 'active' | 'queued_next' | 'compacted' | 'superseded';
@@ -463,6 +464,7 @@ export function renderNodeContextPrompt(input: {
         rework_feedback: '打回修改意见',
         compaction_summary: '历史里程碑压缩摘要',
         followup: '后续追问',
+        human_answer: '人类答复',
       };
       sections.push(
         `# 增量通用上下文\n\n${deltaGeneral
@@ -548,6 +550,7 @@ export function renderNodeContextPrompt(input: {
       rework_feedback: '打回修改意见',
       compaction_summary: '历史里程碑压缩摘要',
       followup: '后续追问',
+      human_answer: '人类答复',
     };
     sections.push(
       `# 通用上下文（沟通流）\n\n${nonGoalGeneral

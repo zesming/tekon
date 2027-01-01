@@ -525,6 +525,8 @@ export interface ExternalHandoffManager {
     contextManifest: Record<string, unknown>;
     sourceCommit?: string | null;
     ttlMs?: number;
+    /** Optional atomic same-transaction commit hook (R7-04): return `false` to roll back the `offered` INSERT completely. */
+    commitInTx?: (meta: { requestId: string; nowIso: string }) => boolean;
   }): Promise<{
     task: ExternalTaskRecord;
     handoffToken: string;
@@ -820,28 +822,34 @@ export function createExternalHandoffManager(options: {
 
       const nowIso = createdAt.toISOString();
       await writeQueue.enqueue(() => {
-        db.prepare(
-          `insert into external_tasks (
-             id, run_id, node_id, attempt_id, request_id, status, target_agent,
-             required_capabilities, bundle_dir, input_digest, source_commit,
-             handoff_token_sha256, expires_at, created_at, updated_at
-           ) values (?, ?, ?, ?, ?, 'offered', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(
-          id,
-          input.runId,
-          input.nodeId,
-          input.attemptId,
-          requestId,
-          input.targetAgent ?? null,
-          JSON.stringify(input.requiredCapabilities),
-          bundleDir,
-          inputDigest,
-          input.sourceCommit ?? null,
-          tokenHash,
-          expiresAt.toISOString(),
-          nowIso,
-          nowIso,
-        );
+        const tx = db.transaction(() => {
+          db.prepare(
+            `insert into external_tasks (
+               id, run_id, node_id, attempt_id, request_id, status, target_agent,
+               required_capabilities, bundle_dir, input_digest, source_commit,
+               handoff_token_sha256, expires_at, created_at, updated_at
+             ) values (?, ?, ?, ?, ?, 'offered', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ).run(
+            id,
+            input.runId,
+            input.nodeId,
+            input.attemptId,
+            requestId,
+            input.targetAgent ?? null,
+            JSON.stringify(input.requiredCapabilities),
+            bundleDir,
+            inputDigest,
+            input.sourceCommit ?? null,
+            tokenHash,
+            expiresAt.toISOString(),
+            nowIso,
+            nowIso,
+          );
+          if (input.commitInTx && !input.commitInTx({ requestId, nowIso })) {
+            throw new Error('HANDOFF_COMMIT_ABORTED: 外部交接发布时节点所有权或运行状态已失效，已原子回滚。');
+          }
+        });
+        tx.immediate();
       });
 
       const task = this.getTask(input.runId, requestId)!;

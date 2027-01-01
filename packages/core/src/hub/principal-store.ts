@@ -1,9 +1,17 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 
-import type { TekonDatabase } from '../db/connection.js';
+import {
+  withOrchestratorAuthLockSync,
+  type TekonDatabase,
+} from '../db/connection.js';
 import { appendHubAuditEvent } from './hub-db.js';
 
-export type PrincipalKind = 'owner-local' | 'owner-session' | 'issued-token' | 'worker';
+export type PrincipalKind =
+  | 'owner-local'
+  | 'owner-session'
+  | 'issued-token'
+  | 'worker'
+  | 'orchestrator';
 export type PrincipalScope = 'read' | 'operate' | 'approve' | 'admin';
 
 export const ALL_PRINCIPAL_SCOPES: readonly PrincipalScope[] = [
@@ -237,34 +245,56 @@ export function issueScopedToken(
   };
 }
 
-export function verifyPrincipalToken(
+export type InspectedPrincipalTokenResult =
+  | { state: 'active'; principal: HubPrincipal }
+  | { state: 'revoked'; principal: HubPrincipal }
+  | { state: 'expired'; principal: HubPrincipal }
+  | { state: 'user_disabled'; principal: HubPrincipal }
+  | { state: 'unknown' };
+
+/**
+ * Inspects a raw bearer token in constant time without discarding attribution
+ * when the principal is revoked, expired, or disabled (used by access-denial auditing).
+ */
+export function inspectPrincipalToken(
   db: TekonDatabase,
   rawToken: string,
-): HubPrincipal | null {
-  if (!rawToken || rawToken.length < 16) return null;
+): InspectedPrincipalTokenResult {
+  if (!rawToken || rawToken.length < 16) return { state: 'unknown' };
   const digest = hashBearerToken(rawToken);
   const row = db
     .prepare('select * from hub_principals where token_sha256 = ?')
     .get(digest) as Record<string, unknown> | undefined;
-  if (!row) return null;
-  if (!timingSafeHexEquals(String(row.token_sha256), digest)) return null;
+  if (!row) return { state: 'unknown' };
+  if (!timingSafeHexEquals(String(row.token_sha256), digest)) return { state: 'unknown' };
 
   const principal = mapPrincipalRow(row);
-  if (principal.revokedAt) return null;
-  if (Date.now() >= Date.parse(principal.expiresAt)) return null;
+  if (principal.revokedAt) return { state: 'revoked', principal };
+  if (Date.now() >= Date.parse(principal.expiresAt)) return { state: 'expired', principal };
   if (principal.userId) {
     const userRow = db
       .prepare('select status from hub_users where id = ?')
       .get(principal.userId) as { status?: string } | undefined;
-    if (!userRow || userRow.status !== 'active') return null;
+    if (!userRow || userRow.status !== 'active') {
+      return { state: 'user_disabled', principal };
+    }
   }
+  return { state: 'active', principal };
+}
+
+export function verifyPrincipalToken(
+  db: TekonDatabase,
+  rawToken: string,
+): HubPrincipal | null {
+  const inspected = inspectPrincipalToken(db, rawToken);
+  if (inspected.state !== 'active') return null;
 
   const now = new Date().toISOString();
   db.prepare('update hub_principals set last_used_at = ? where id = ?').run(
     now,
-    principal.id,
+    inspected.principal.id,
   );
-  return { ...principal, lastUsedAt: now };
+  return { ...inspected.principal, lastUsedAt: now };
 }
 
 export function isPrincipalActive(db: TekonDatabase, principalId: string): boolean {
@@ -298,6 +328,14 @@ export function listHubPrincipals(
   if (options.kind) {
     items = items.filter((p) => p.kind === options.kind);
   }
+  // M4-G2: Only true Hub Global Admin (Owner, non-legacy) may view `orchestrator` principals!
+  const viewerIsTrueHubOwner =
+    Boolean(options.viewer) &&
+    isHubGlobalAdmin(options.viewer!) &&
+    !options.viewer!.id.startsWith('prn_legacy_');
+  if (options.viewer && !viewerIsTrueHubOwner) {
+    items = items.filter((p) => p.kind !== 'orchestrator');
+  }
   if (options.viewer && !options.viewer.projectIds.includes('*')) {
     const allowed = new Set(options.viewer.projectIds);
     items = items.filter(
@@ -307,6 +345,108 @@ export function listHubPrincipals(
     );
   }
   return items;
+}
+
+/**
+ * M4-G2: Issues a dedicated `kind: 'orchestrator'` Principal strictly scoped to explicit Hub projects:
+ * - Only true Hub Global Admin (Owner, non-legacy) may issue.
+ * - Forbids `'*'` wildcard project scope and requires every projectId to exist in `hub_projects`.
+ * - Caps TTL to 1..90 days and issuer's own expiry.
+ * - Persists `scopes = []` as defense-in-depth so generic scope-based RPCs can never match.
+ */
+export function issueOrchestratorPrincipal(
+  db: TekonDatabase,
+  input: {
+    label: string;
+    projectIds: string[];
+    ttlDays?: number;
+    issuer: HubPrincipal;
+  },
+): IssuedTokenResult {
+  if (!isHubGlobalAdmin(input.issuer) || input.issuer.id.startsWith('prn_legacy_')) {
+    throw new Error('HUB_OWNER_REQUIRED: 签发主控 Agent (orchestrator) 令牌仅允许本机 Hub Owner 执行。');
+  }
+  const label = input.label.trim();
+  if (!label || label.length > 100) {
+    throw new Error('TOKEN_LABEL_INVALID: 令牌名称须为 1–100 个字符。');
+  }
+
+  const dedupProjects = [...new Set(input.projectIds.map((p) => p.trim()).filter(Boolean))];
+  if (dedupProjects.length === 0) {
+    throw new Error('TOKEN_PROJECT_EMPTY: 主控令牌必须明确绑定至少一个项目 ID。');
+  }
+  if (dedupProjects.includes('*')) {
+    throw new Error('ORCHESTRATOR_WILDCARD_PROJECT_FORBIDDEN: 主控令牌禁止绑定全局 "*" 项目范围，请显式指定项目 ID。');
+  }
+  for (const pid of dedupProjects) {
+    const exists = db.prepare('select 1 from hub_projects where id = ?').get(pid);
+    if (!exists) {
+      throw new Error(`PROJECT_NOT_FOUND: 指定的项目 '${pid}' 未在 Hub 注册。`);
+    }
+    if (!canAccessProject(input.issuer, pid)) {
+      throw new Error(`TOKEN_ESCALATION_DENIED: 签发主体无权访问项目 '${pid}'。`);
+    }
+  }
+
+  const ttlDays = input.ttlDays ?? 7;
+  if (!Number.isFinite(ttlDays) || ttlDays <= 0 || ttlDays > MAX_ISSUED_TOKEN_TTL_DAYS) {
+    throw new Error(
+      `TOKEN_TTL_INVALID: 令牌有效期必须在 1–${MAX_ISSUED_TOKEN_TTL_DAYS} 天之间。`,
+    );
+  }
+
+  const now = Date.now();
+  const requestedExpiry = now + ttlDays * 86400_000;
+  const issuerExpiry = Date.parse(input.issuer.expiresAt);
+  if (Number.isFinite(issuerExpiry) && issuerExpiry <= now) {
+    throw new Error('TOKEN_ISSUER_EXPIRED: 签发主体已过期，无法签发新令牌。');
+  }
+  const effectiveExpiry = Number.isFinite(issuerExpiry)
+    ? Math.min(requestedExpiry, issuerExpiry)
+    : requestedExpiry;
+  if (effectiveExpiry <= now) {
+    throw new Error('TOKEN_ISSUER_EXPIRED: 签发主体已过期，无法签发新令牌。');
+  }
+
+  const plaintextToken = `tko_${randomBytes(24).toString('hex')}`;
+  const tokenHash = hashBearerToken(plaintextToken);
+  const id = `prn_orch_${randomUUID().replace(/-/gu, '').slice(0, 12)}`;
+  const createdAt = new Date(now).toISOString();
+  const expiresAt = new Date(effectiveExpiry).toISOString();
+
+  db.prepare(
+    `insert into hub_principals
+     (id, kind, label, user_id, token_sha256, scopes_json, project_ids_json, expires_at, revoked_at, last_used_at, created_by_principal_id, created_at)
+     values (?, 'orchestrator', ?, null, ?, '[]', ?, ?, null, null, ?, ?)`,
+  ).run(
+    id,
+    label,
+    tokenHash,
+    JSON.stringify(dedupProjects),
+    expiresAt,
+    input.issuer.id,
+    createdAt,
+  );
+
+  appendHubAuditEvent(db, {
+    type: 'hub.orchestrator.token_created',
+    principalId: input.issuer.id,
+    principalKind: input.issuer.kind,
+    projectId: dedupProjects.length === 1 ? dedupProjects[0] : null,
+    payload: {
+      issuedPrincipalId: id,
+      label,
+      projectIds: dedupProjects,
+      expiresAt,
+    },
+  });
+
+  return {
+    principal: mapPrincipalRow(
+      db.prepare('select * from hub_principals where id = ?').get(id) as Record<string, unknown>,
+    ),
+    plaintextToken,
+  };
 }
 
 /**
@@ -351,32 +491,43 @@ export function revokeHubPrincipal(
   db: TekonDatabase,
   principalId: string,
   actor: HubPrincipal,
+  options: { userHome?: string } = {},
 ): HubPrincipal {
   if (!hasScope(actor, 'admin')) {
     throw new Error('SCOPE_DENIED: 吊销令牌需要 admin 权限。');
   }
-  const now = new Date().toISOString();
-  const tx = db.transaction(() => {
-    const row = db
-      .prepare('select * from hub_principals where id = ?')
-      .get(principalId) as Record<string, unknown> | undefined;
-    if (!row) {
-      throw new Error(`TOKEN_NOT_FOUND: 未找到令牌 ${principalId}`);
-    }
-    const target = mapPrincipalRow(row);
-    if (
-      target.kind === 'owner-session' &&
-      actor.kind !== 'owner-session' &&
-      actor.kind !== 'owner-local'
-    ) {
-      throw new Error('OWNER_SESSION_REQUIRED: 仅本机 owner 可吊销 owner-session。');
-    }
-    if (!actor.projectIds.includes('*')) {
-      const allowed = new Set(actor.projectIds);
-      if (target.projectIds.includes('*') || !target.projectIds.every((pid) => allowed.has(pid))) {
-        throw new Error('PROJECT_SCOPE_DENIED: 无权吊销超出自身项目范围的令牌。');
+  const peekRow = db
+    .prepare('select kind from hub_principals where id = ?')
+    .get(principalId) as { kind?: string } | undefined;
+  const runRevoke = (): HubPrincipal => {
+    const now = new Date().toISOString();
+    const tx = db.transaction(() => {
+      const row = db
+        .prepare('select * from hub_principals where id = ?')
+        .get(principalId) as Record<string, unknown> | undefined;
+      if (!row) {
+        throw new Error(`TOKEN_NOT_FOUND: 未找到令牌 ${principalId}`);
       }
-    }
+      const target = mapPrincipalRow(row);
+      if (
+        target.kind === 'owner-session' &&
+        actor.kind !== 'owner-session' &&
+        actor.kind !== 'owner-local'
+      ) {
+        throw new Error('OWNER_SESSION_REQUIRED: 仅本机 owner 可吊销 owner-session。');
+      }
+      if (
+        target.kind === 'orchestrator' &&
+        (!isHubGlobalAdmin(actor) || actor.id.startsWith('prn_legacy_'))
+      ) {
+        throw new Error('HUB_OWNER_REQUIRED: 吊销主控 Agent (orchestrator) 令牌仅允许本机 Hub Owner 执行。');
+      }
+      if (!actor.projectIds.includes('*')) {
+        const allowed = new Set(actor.projectIds);
+        if (target.projectIds.includes('*') || !target.projectIds.every((pid) => allowed.has(pid))) {
+          throw new Error('PROJECT_SCOPE_DENIED: 无权吊销超出自身项目范围的令牌。');
+        }
+      }
 
     db.prepare('update hub_principals set revoked_at = ? where id = ?').run(now, principalId);
 
@@ -491,8 +642,16 @@ export function revokeHubPrincipal(
       payload: { revokedPrincipalId: principalId, label: target.label, kind: target.kind },
     });
     return { ...target, revokedAt: now };
-  });
-  return tx.immediate();
+    });
+    return tx.immediate();
+  };
+
+  if (peekRow?.kind === 'orchestrator') {
+    return withOrchestratorAuthLockSync(options.userHome, runRevoke, {
+      hubDbPath: db.filenamePath,
+    });
+  }
+  return runRevoke();
 }
 
 export function hasScope(principal: HubPrincipal, required: PrincipalScope): boolean {

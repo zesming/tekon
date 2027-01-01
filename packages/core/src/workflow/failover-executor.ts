@@ -78,8 +78,38 @@ export function classifyAvailabilityDiagnostic(input: {
     return null;
   }
 
+  // R17-04: Deterministic-over-transient precedence aligned with `orchestrator-failure-policy.ts`:
+  // Explicit auth failures and quota/billing exhaustion MUST NEVER be classified as transient `rate-limited`!
   if (
-    /\b429\b|rate[_ -]?limit|quota[_ -]?exceeded|too many requests|RESOURCE_EXHAUSTED|insufficient_quota/iu.test(
+    /not logged in|please run \/login|run `?codex login|run `?agy login|unauthenticated|authentication_error|authentication[ _-]?failed|auth[ _-]?failed|auth_error|unauthorized_error|invalid[ _-]?api[ _-]?key|incorrect[ _-]?api[ _-]?key|expired[ _-]?api[ _-]?key|api[ _-]?key.{0,20}expired|key.{0,15}expired|credentials?.{0,15}expired|invalid[ _-]?x-api-key|missing (an )?api[ _-]?key|invalid[ _-]?token|token[ _-]?expired|oauth token has expired|invalid credentials|login required|401 unauthorized|\bhttp\s+401\b|\bstatus(?:\s+code)?[:\s]+401\b|\b401\b[^\n]{0,40}(?:unauthori[sz]ed|auth|token|key|credential|forbidden)/iu.test(
+      source,
+    )
+  ) {
+    return 'not-authenticated';
+  }
+
+  if (
+    /insufficient_quota|quota.{0,30}(?:exhausted|exceeded|depleted|reached|limit)|(?:exhausted|exceeded|depleted).{0,20}quota|billing|credit balance|hard limit|out of credits|spending limit|third-party quota reached/iu.test(
+      source,
+    )
+  ) {
+    return null;
+  }
+
+  if (
+    /model[_ -]?not[_ -]?found|model.*unavailable|does not exist.*model|unknown model|not authorized.*model/iu.test(
+      source,
+    )
+  ) {
+    return 'model-unavailable';
+  }
+
+  if (/ENOENT|command not found|not installed/iu.test(source)) {
+    return 'not-installed';
+  }
+
+  if (
+    /\b429\b|rate[_ -]?limit|too many requests|RESOURCE_EXHAUSTED/iu.test(
       source,
     )
   ) {
@@ -100,26 +130,6 @@ export function classifyAvailabilityDiagnostic(input: {
     )
   ) {
     return 'network-unreachable';
-  }
-
-  if (
-    /model[_ -]?not[_ -]?found|model.*unavailable|does not exist.*model|unknown model|not authorized.*model/iu.test(
-      source,
-    )
-  ) {
-    return 'model-unavailable';
-  }
-
-  if (/ENOENT|command not found|not installed/iu.test(source)) {
-    return 'not-installed';
-  }
-
-  if (
-    /\b401\b|unauthenticated|not logged in|authentication failed|invalid api key|token expired/iu.test(
-      source,
-    )
-  ) {
-    return 'not-authenticated';
   }
 
   return null;

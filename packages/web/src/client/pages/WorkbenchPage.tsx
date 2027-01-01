@@ -391,6 +391,9 @@ export function WorkbenchPage() {
     [],
   );
   const [bpReplanHint, setBpReplanHint] = useState('');
+  const [questionDrafts, setQuestionDrafts] = useState<
+    Record<string, { text: string; option?: string; manualEdited?: boolean }>
+  >({});
   const [bpSaveName, setBpSaveName] = useState('');
   const [bpSaveOpen, setBpSaveOpen] = useState(false);
   const [busyControl, setBusyControl] = useState(false);
@@ -2169,6 +2172,157 @@ export function WorkbenchPage() {
                     {/* User goal bubble */}
                     <div className="wb-user-bubble">{currentTask.prompt}</div>
 
+                    {/* M4-G2: Persistent Blueprint Orchestrator Attribution (visible both before AND after blueprint confirmation!) */}
+                    {currentTask.executor === 'workbench' &&
+                    currentTask.mode === 'dynamic' &&
+                    (currentTask.blueprintOriginSource === 'orchestrator_propose' ||
+                      currentTask.blueprintOriginSource === 'orchestrator_revise') ? (
+                      <div
+                        style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, flexWrap: 'wrap' }}
+                        data-testid="blueprint-orchestrator-origin-summary"
+                      >
+                        <span
+                          className="wb-pill"
+                          data-testid="blueprint-orchestrator-origin-badge"
+                          style={{ fontSize: 11, background: 'var(--indigo-bg, rgba(99,102,241,0.12))', color: 'var(--indigo-t, #6366f1)' }}
+                        >
+                          {currentTask.blueprintOriginSource === 'orchestrator_revise'
+                            ? '主控修订蓝图'
+                            : '主控提议蓝图'}
+                          {currentTask.blueprintOriginPrincipalId
+                            ? ` · ${currentTask.blueprintOriginPrincipalId}`
+                            : ''}
+                        </span>
+                        {currentTask.blueprintStatus === 'locked' ? (
+                          <span style={{ fontSize: 11.5, color: 'var(--text-t)' }}>已确认锁定</span>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {/* M4-G2: Open Orchestrator Questions awaiting human answer */}
+                    {currentTask.executor === 'workbench' &&
+                    (currentTask.questions?.filter((q) => q.status === 'open').length ?? 0) > 0 ? (
+                      <div className="wb-card" data-testid="orchestrator-questions-card" style={{ marginBottom: 10 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
+                          <strong style={{ fontSize: 13.5 }}>主控提问 · 待人工答复</strong>
+                          {currentTask.pauseReason &&
+                          currentTask.pauseReason !== 'awaiting_human_answer' ? (
+                            <span style={{ fontSize: 11.5, color: 'var(--text-t)' }}>
+                              答复后将保留当前更高优先级阻塞（{currentTask.pauseReason}），不会自动解除审批/暂停
+                            </span>
+                          ) : null}
+                        </div>
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                          {currentTask.questions!
+                            .filter((q) => q.status === 'open')
+                            .map((q) => {
+                              const draft = questionDrafts[q.id] ?? { text: '' };
+                              return (
+                                <div
+                                  key={q.id}
+                                  data-testid={`orch-question-${q.id}`}
+                                  style={{
+                                    padding: '10px 12px',
+                                    borderRadius: 8,
+                                    border: '1px solid var(--border-s)',
+                                    background: 'var(--bg-subtle, rgba(127,127,127,0.04))',
+                                  }}
+                                >
+                                  <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 6 }}>
+                                    {q.questionText}
+                                  </div>
+                                  <div style={{ fontSize: 11.5, color: 'var(--text-t)', marginBottom: 8 }}>
+                                    发起主体：<span className="wb-mono">{q.askedByPrincipalKind}:{q.askedByPrincipalId}</span>
+                                    {q.expiresAt ? ` · 截止 ${q.expiresAt.slice(0, 19).replace('T', ' ')}` : ''}
+                                  </div>
+                                  {q.options.length > 0 ? (
+                                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
+                                      {q.options.map((opt) => (
+                                        <button
+                                          key={opt}
+                                          type="button"
+                                          className={`wb-btn wb-btn-xs ${draft.option === opt ? 'wb-btn-primary' : ''}`}
+                                          onClick={() =>
+                                            setQuestionDrafts((prev) => {
+                                              const cur = prev[q.id];
+                                              const nextText = cur?.manualEdited && cur.text.trim() ? cur.text : opt;
+                                              return {
+                                                ...prev,
+                                                [q.id]: {
+                                                  text: nextText,
+                                                  option: opt,
+                                                  manualEdited: Boolean(cur?.manualEdited && cur.text.trim()),
+                                                },
+                                              };
+                                            })
+                                          }
+                                        >
+                                          {opt}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  ) : null}
+                                  <div style={{ display: 'flex', gap: 8 }}>
+                                    <input
+                                      className="wb-input"
+                                      style={{ flex: 1 }}
+                                      placeholder="输入答复内容…"
+                                      value={draft.text}
+                                      onChange={(e) =>
+                                        setQuestionDrafts((prev) => ({
+                                          ...prev,
+                                          [q.id]: {
+                                            ...prev[q.id],
+                                            text: e.target.value,
+                                            manualEdited: e.target.value.trim().length > 0,
+                                          },
+                                        }))
+                                      }
+                                    />
+                                    <button
+                                      type="button"
+                                      className="wb-btn wb-btn-xs wb-btn-primary"
+                                      disabled={busyControl || !draft.text.trim()}
+                                      onClick={async () => {
+                                        if (!currentTask || busyControl) return;
+                                        setBusyControl(true);
+                                        try {
+                                          const res = await rpc.call('task.answerQuestion', {
+                                            runId: currentTask.runId,
+                                            questionId: q.id,
+                                            answerText: draft.text.trim(),
+                                            ...(draft.option ? { selectedOption: draft.option } : {}),
+                                            expectedDecisionVersion: currentTask.decisionVersion,
+                                          });
+                                          setActiveTask(res.task);
+                                          setQuestionDrafts((prev) => {
+                                            const next = { ...prev };
+                                            delete next[q.id];
+                                            return next;
+                                          });
+                                          await refreshTaskList();
+                                          notify(
+                                            res.resumed
+                                              ? '已提交答复，任务继续执行'
+                                              : '已提交答复（其他阻塞条件保持不变）',
+                                          );
+                                        } catch (err) {
+                                          notify(err instanceof Error ? err.message : '提交答复失败');
+                                        } finally {
+                                          setBusyControl(false);
+                                        }
+                                      }}
+                                    >
+                                      提交答复
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                        </div>
+                      </div>
+                    ) : null}
+
                     {/* Dynamic Blueprint Planning / Confirmation / Failure Card (never shown after cancel/pass) */}
                     {currentTask.executor === 'workbench' &&
                     currentTask.mode === 'dynamic' &&
@@ -2224,7 +2378,9 @@ export function WorkbenchPage() {
                           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
                               <div>
-                                <strong style={{ fontSize: 13.5 }}>动态编排计划（确认后执行）</strong>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                  <strong style={{ fontSize: 13.5 }}>动态编排计划（确认后执行）</strong>
+                                </div>
                                 {currentTask.blueprint?.summary ? (
                                   <div style={{ fontSize: 12, color: 'var(--text-t)' }}>
                                     {currentTask.blueprint.summary}
@@ -2483,20 +2639,27 @@ export function WorkbenchPage() {
                       </div>
                     ) : null}
 
-                    {/* M4-G4: Budget Exceeded Recovery Card (C5-MF-16) */}
-                    {currentTask.status === 'paused' &&
-                    currentTask.pauseReason === 'budget_exceeded' &&
+                    {/* M4-G4 / R8-06: Budget Exceeded Recovery Card (supports both paused/budget_exceeded AND failed + budgetStopActive) */}
+                    {((currentTask.status === 'paused' && currentTask.pauseReason === 'budget_exceeded') ||
+                      (currentTask.status === 'failed' && currentTask.budget?.budgetStopActive)) &&
                     currentTask.budget ? (
                       <div className="wb-action-strip amber" style={{ marginBottom: 12 }} data-testid="budget-exceeded-card">
                         <div className="wb-as-row" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
                           <div>
-                            <strong className="wb-as-title">预算上限触发停机</strong>
+                            <strong className="wb-as-title">
+                              {currentTask.status === 'failed'
+                                ? '失败任务存在未解除的预算熔断停机'
+                                : '预算上限触发停机'}
+                            </strong>
                             <div style={{ fontSize: 12, color: 'var(--text-s)', marginTop: 2 }}>
                               {currentTask.budget.trip?.reason
                                 ? `触发原因：${currentTask.budget.trip.reason}（维度 ${currentTask.budget.trip.dimension}） · `
                                 : ''}
                               当前已用：{currentTask.budget.usage.tokens} tokens / $
                               {currentTask.budget.usage.costUsd.toFixed(4)} / {currentTask.budget.usage.attempts} 次尝试
+                              {currentTask.status === 'failed'
+                                ? ' · 解除熔断后任务将保持失败态，请随后点击重试失败节点。'
+                                : ''}
                             </div>
                           </div>
                           {((currentTask.budget?.usage?.unknownTokensCount ?? 0) > 0 ||
@@ -2608,7 +2771,11 @@ export function WorkbenchPage() {
                                   setBudgetAckUnknownCost(false);
                                   setBudgetFanoutInput('');
                                   await refreshTaskList();
-                                  notify('已调高预算并恢复运行');
+                                  notify(
+                                    resRes.task.status === 'failed'
+                                      ? '已调高预算并解除预算熔断，请重试失败节点继续执行'
+                                      : '已调高预算并恢复运行',
+                                  );
                                 } catch (err) {
                                   if (gen === authContextGenRef.current) {
                                     notify(err instanceof Error ? err.message : '预算恢复失败');
@@ -2618,7 +2785,7 @@ export function WorkbenchPage() {
                                 }
                               }}
                             >
-                              调高预算并恢复运行
+                              {currentTask.status === 'failed' ? '调高预算并解除熔断' : '调高预算并恢复运行'}
                             </button>
                             <button
                               type="button"
@@ -2654,7 +2821,11 @@ export function WorkbenchPage() {
                                   setBudgetAckUnknownCost(false);
                                   setBudgetFanoutInput('');
                                   await refreshTaskList();
-                                  notify('已解除预算限制并恢复运行');
+                                  notify(
+                                    resRes.task.status === 'failed'
+                                      ? '已解除预算限制与熔断标记，请重试失败节点继续执行'
+                                      : '已解除预算限制并恢复运行',
+                                  );
                                 } catch (err) {
                                   if (gen === authContextGenRef.current) {
                                     notify(err instanceof Error ? err.message : '解除预算失败');
@@ -2664,7 +2835,7 @@ export function WorkbenchPage() {
                                 }
                               }}
                             >
-                              解除预算限制并恢复
+                              {currentTask.status === 'failed' ? '解除预算限制并解除熔断' : '解除预算限制并恢复'}
                             </button>
                           </div>
                         </div>
@@ -2679,15 +2850,17 @@ export function WorkbenchPage() {
                           <div>
                             <strong className="wb-as-title">远端执行位置需要处理</strong>
                             <div style={{ fontSize: 12, color: 'var(--text-s)', marginTop: 2 }}>
-                              {currentTask.nodes
-                                .filter((n) => n.attentionMessage)
-                                .map((n) => `${n.name}: ${n.attentionMessage}`)
-                                .join('；') || '请检查目标 Worker 在线状态或执行结果后重试。'}
+                              {[
+                                ...(currentTask.runAttentionMessage ? [currentTask.runAttentionMessage] : []),
+                                ...currentTask.nodes
+                                  .filter((n) => n.attentionMessage)
+                                  .map((n) => `${n.name}: ${n.attentionMessage}`),
+                              ].join('；') || '请检查目标 Worker 在线状态或执行结果后重试。'}
                             </div>
                           </div>
                           {currentTask.nodes.some((n) =>
                             n.attentionMessage?.startsWith('PLACEMENT_BLOCKED:'),
-                          ) ? (
+                          ) || Boolean(currentTask.runAttentionMessage) ? (
                             <div className="wb-as-btns">
                               <button
                                 type="button"

@@ -2741,7 +2741,18 @@ export class TekonWorkerDaemon {
         rawMsg.startsWith('WORKER_JOB_CANCELLED') ||
         rawMsg.startsWith('WORKER_COMPLETE_REJECTED') ||
         rawMsg.startsWith('WORKER_JOB_COMMIT_PENDING') ||
-        rawMsg.startsWith('WRITEBACK_COMMIT_OUTCOME_UNKNOWN');
+        rawMsg.startsWith('WRITEBACK_COMMIT_OUTCOME_UNKNOWN') ||
+        rawMsg.startsWith('RUN_AWAITING_HUMAN_ANSWER') ||
+        rawMsg.startsWith('RUN_PAUSED_REQUEUED');
+      const isLocalPolicyDeniedError =
+        rawMsg.startsWith('WORKER_POLICY_DENIED') ||
+        (err instanceof WorkerExecutorError && err.diagnosticCode === 'policy_denied');
+      const failureCode: 'executor_unauthenticated' | 'policy_denied' | undefined =
+        isLocalPolicyDeniedError
+          ? 'policy_denied'
+          : isExecutorAuthError
+            ? 'executor_unauthenticated'
+            : undefined;
       if (verifiedJobId && verifiedLeaseId && !isHubCommitOrLeaseError) {
         try {
           const failResp = await this.doFetch(`${this.hubBaseUrl}/api/worker/job/complete`, {
@@ -2756,6 +2767,7 @@ export class TekonWorkerDaemon {
               ...(executionToken ? { executionToken } : {}),
               status: 'failed',
               errorMessage: safeMsg,
+              ...(failureCode ? { failureCode } : {}),
               ...(failureUsage ? { result: { usage: failureUsage } } : {}),
             }),
           });
