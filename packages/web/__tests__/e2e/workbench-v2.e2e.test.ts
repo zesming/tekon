@@ -3,11 +3,12 @@ import { join } from 'node:path';
 import { expect, test, type Locator } from '@playwright/test';
 import {
   addHubProject,
+  createOwnerLocalPrincipal,
+  createOwnerSessionPrincipal,
   createProviderAdapterResolver,
   createWorkerEnrollment,
   enqueueWorkerJob,
   getWorkerJob,
-  createOwnerLocalPrincipal,
   redeemWorkerEnrollment,
   type AgentAdapter,
   type AgentDiscoveryRegistry,
@@ -22,6 +23,7 @@ interface HarnessOptions {
   failOnceNodeRole?: string;
   planFailOnce?: boolean;
   slowFirstNodeMs?: number;
+  hubOwnerSession?: boolean;
 }
 
 async function startWorkbenchHarness(opts: HarnessOptions = {}) {
@@ -220,11 +222,16 @@ async function startWorkbenchHarness(opts: HarnessOptions = {}) {
   });
   await server.listen();
 
-  const token = (
-    JSON.parse(
-      readFileSync(join(fixture.projectRoot, '.tekon', 'web-session.json'), 'utf8'),
-    ) as { token: string }
-  ).token;
+  const token = opts.hubOwnerSession
+    ? createOwnerSessionPrincipal(server.hub.hubDb, {
+        label: 'Workbench E2E Hub Owner',
+        projectIds: ['*'],
+      }).plaintextToken
+    : (
+        JSON.parse(
+          readFileSync(join(fixture.projectRoot, '.tekon', 'web-session.json'), 'utf8'),
+        ) as { token: string }
+      ).token;
 
   if (!ready) {
     // Explicitly bind explorer to unauthenticated claude-code so preflight blocker triggers
@@ -585,15 +592,23 @@ test.describe('Tekon v2 Workbench E2E', () => {
   });
 
   test('M4-G1 clears a private conversation draft when switching projects', async ({ page }) => {
-    const h = await startWorkbenchHarness();
+    const h = await startWorkbenchHarness({ hubOwnerSession: true });
     const other = await createWebFixtureProject();
     try {
       addHubProject(h.server.hub.hubDb, { repoPath: other.projectRoot, name: 'Second project' });
       await page.setViewportSize({ width: 1280, height: 860 });
+      const defaultProjectReady = page.waitForResponse(
+        (res) =>
+          res.url().endsWith('/api/rpc') &&
+          res.request().postData()?.includes('"orchestratorSession.get"') === true &&
+          res.request().postData()?.includes(h.server.hub.defaultProjectId) === true,
+      );
       await page.goto(h.urlWithToken);
+      await defaultProjectReady;
       const draft = page.getByTestId('orchestrator-session-input');
       await expect(page.locator('.wb-orch-empty')).toBeVisible();
       await draft.fill('只属于第一个项目的草稿');
+      await expect(draft).toHaveValue('只属于第一个项目的草稿');
       await page.getByTestId('project-switcher-btn').click();
       await page.getByTestId('project-switcher-popover').getByText('Second project').click();
       await expect(page.getByTestId('project-switcher-btn')).toContainText('Second project');
@@ -657,7 +672,10 @@ test.describe('Tekon v2 Workbench E2E', () => {
       });
       hubDb.prepare("update hub_worker_jobs set status = 'interrupted' where id = ?").run(job.id);
       const expectReachable = async (control: Locator) => {
-        await control.scrollIntoViewIfNeeded();
+        await control.waitFor({ state: 'visible' });
+        await control.evaluate((element) => {
+          element.scrollIntoView({ block: 'center', inline: 'nearest' });
+        });
         await expect(control).toBeInViewport({ ratio: 1 });
         await expect.poll(() => control.evaluate((element) => {
           const rect = element.getBoundingClientRect();

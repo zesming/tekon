@@ -431,7 +431,11 @@ button { font-family: inherit; }
   flex-direction: column;
   gap: 18px;
   overflow-y: auto;
+  scroll-padding-block: 24px;
   padding: 24px clamp(14px, 3vw, 34px) 84px;
+}
+.wb-view-page :is(button, input, select, textarea) {
+  scroll-margin-block: 16px;
 }
 .wb-view-heading {
   display: flex;
@@ -1540,7 +1544,7 @@ html[data-theme="dark"] .wb-toast {
   .wb-diff-modal-embedded .wb-diff-comment,
   .wb-diff-modal-embedded .wb-diff-composer { margin-left: 12px; margin-right: 12px; }
   .wb-diff-modal-embedded .wb-diff-foot { align-items: stretch; flex-direction: column; }
-  .wb-diff-modal-embedded .wb-diff-foot > div { min-width: 0; width: 100%; }
+  .wb-diff-modal-embedded .wb-diff-foot > div { min-width: 0; width: 100%; flex-wrap: wrap; }
 }
 
 @media (max-width: 600px) {
@@ -1561,9 +1565,10 @@ html[data-theme="dark"] .wb-toast {
   .wb-delivery-actions > div { flex-direction: column; }
   .wb-delivery-actions .wb-btn { width: 100%; }
   .wb-diff-modal-embedded { min-height: 360px; }
+  .wb-diff-modal-embedded .wb-diff-body { min-height: 200px; }
   .wb-diff-modal-embedded .wb-diff-head { align-items: flex-start; flex-wrap: wrap; }
   .wb-diff-modal-embedded .wb-diff-head > div { max-width: 100%; flex-wrap: wrap; }
-  .wb-diff-modal-embedded .wb-diff-foot { padding: 8px; }
+  .wb-diff-modal-embedded .wb-diff-foot { padding: 10px 10px 12px; }
 }
 
 @media (max-width: 768px) {

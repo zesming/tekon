@@ -58,6 +58,10 @@ export function OrchestratorSessionPanel({
   }, [projectId, runId]);
 
   useEffect(() => {
+    setText('');
+  }, [projectId]);
+
+  useEffect(() => {
     setSession(null);
     setTurns([]);
     void refresh();
